@@ -86,7 +86,18 @@ fn split_group(flat: &Flat, idx: &[usize], scale: f64) -> Vec<Vec<usize>> {
         if keep.is_empty() { keep.push((v, b)); } else { keep[k].0.extend(v); }
     }
     for i in loose {
-        let m = flat.prims[i].mid();
+        let p = &flat.prims[i];
+        let m = p.mid();
+        if let Some(lb) = bbox(p.points()) {
+            let mut matched = false;
+            for k in 0..keep.len() {
+                if box_gap(keep[k].1, lb) <= 1500.0 {
+                    keep[k].0.push(i);
+                    matched = true;
+                }
+            }
+            if matched { continue; }
+        }
         let k = (0..keep.len()).min_by(|&x, &y| box_gap(keep[x].1, [m[0], m[1], m[0], m[1]]).partial_cmp(&box_gap(keep[y].1, [m[0], m[1], m[0], m[1]])).unwrap());
         match k { Some(k) => keep[k].0.push(i), None => keep.push((vec![i], [m[0], m[1], m[0], m[1]])) }
     }
@@ -95,8 +106,35 @@ fn split_group(flat: &Flat, idx: &[usize], scale: f64) -> Vec<Vec<usize>> {
     keep.into_iter().map(|mut c| { c.0.sort_unstable(); c.0 }).collect()
 }
 
-pub const ROOM_WORDS: &[&str] = &["LDK", "DK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "寝室", "子供室", "書斎", "玄関", "ホール", "廊下", "洗面", "脱衣",
-    "浴室", "トイレ", "便所", "収納", "押入", "物入", "納戸", "SIC", "WIC", "クローゼット", "ポーチ", "パントリー", "ランドリー", "居間", "台所", "UB"];
+pub const ROOM_WORDS: &[&str] = &[
+    "LDK", "DK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "寝室", "主寝室", "子供室", "子供部屋", "書斎",
+    "ファミリールーム", "フリースペース", "玄関", "ホール", "廊下", "洗面", "脱衣", "浴室", "トイレ", "便所",
+    "収納", "押入", "物入", "納戸", "SIC", "WIC", "FCL", "SCL", "クローゼット", "ファミリークローク", "シューズクローク",
+    "ポーチ", "バルコニー", "ベランダ", "テラス", "パントリー", "ランドリー", "居間", "台所", "UB",
+    "吹抜", "吹き抜け", "VOID", "階段", "階段室", "ロフト", "小屋裏", "土間",
+];
+
+/// Functional thermal/spatial zone classification for room polygons.
+pub fn classify_room_zone(names: &[String]) -> &'static str {
+    let joined = names.join(" ");
+    let upper = joined.to_ascii_uppercase();
+    if joined.contains("吹抜") || joined.contains("吹き抜け") || upper.contains("VOID") {
+        "void"
+    } else if joined.contains("階段") {
+        "stair"
+    } else if joined.contains("バルコニー") || joined.contains("ベランダ") || joined.contains("テラス") || joined.contains("ポーチ") {
+        "exterior"
+    } else if joined.contains("浴室") || upper.contains("UB") {
+        "bath"
+    } else if ["LDK", "DK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "寝室", "主寝室", "子供", "書斎", "居間", "台所", "ファミリールーム", "フリースペース"]
+        .iter()
+        .any(|w| joined.contains(w) || upper.contains(w))
+    {
+        "habitable"
+    } else {
+        "non-habitable"
+    }
+}
 pub fn is_room_name(t: &str) -> bool {
     let n = t.chars().count();
     // "UB1616" is the size code of a unit bath, written inside the 浴室

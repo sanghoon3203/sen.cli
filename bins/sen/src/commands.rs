@@ -4,7 +4,7 @@ use sen_codec::jwc;
 use sen_core::error::{fail, fail_with, Fail, R};
 use sen_core::fsx;
 use sen_core::json::{self, Obj, Value};
-use sen_engine::companion::{create_companion_file, CompanionMode};
+use sen_engine::companion::{create_companion_file_with_extras, CompanionMode};
 use sen_engine::draft::{draft_file, DraftStep};
 use sen_plugin::{run_loop, LoopConfig};
 use sen_understand::{ir, query, understand};
@@ -26,12 +26,14 @@ const VALUES: &[&str] = &[
     "--companion-dir",
     "--report",
     "--max-iter",
+    "--extra",
 ];
 
 #[derive(Debug, Default)]
 struct ParsedArgs {
     command: Option<String>,
     pos: Vec<String>,
+    extras: Vec<String>,
     flags: HashMap<String, String>,
     steps: Vec<DraftStep>,
 }
@@ -106,7 +108,11 @@ fn parse_args(argv: &[String]) -> R<ParsedArgs> {
                 if n.is_empty() || n.starts_with("--") {
                     return fail("E_CLI_USAGE");
                 }
-                a.flags.insert(v.clone(), n.clone());
+                if v == "--extra" {
+                    a.extras.push(n.clone());
+                } else {
+                    a.flags.insert(v.clone(), n.clone());
+                }
                 i += 1;
             } else {
                 return fail_with("E_CLI_USAGE", format!("unknown flag {v}"));
@@ -128,11 +134,11 @@ fn help_json() -> Value {
             "commands",
             Value::Arr(vec![
                 "inspect <file.jww|file.jwc>".into(),
-                "understand <file.jww|file.jwc> [--svg <out.svg>] [--ir <out.json>] [--data <json|@file>]".into(),
+                "understand <file.jww|file.jwc> [--extra <file.jww|file.jwc>]... [--svg <out.svg>] [--ir <out.json>] [--data <json|@file>]".into(),
                 "query <summary|objects|find_text|entities_in_box|entity_details|layer_summary|nearby|measure> <file.jww|file.jwc> [--data <json|@file>]".into(),
                 "draft <file.jww|file.jwc> --out <new.jww|new.jwc> --cmd <patch|jw|hatch.insulation|hatch.lines|pen.recolor> [--params <json|@file>]".into(),
-                "companion <file.jww|file.jwc> --out <new.jww|new.jwc> [--mode <clone|blank>] [--extract-base] [--title <text>] [--ops <json|@file>]".into(),
-                "loop <file.jww|file.jwc> --plugin <cmd> [--out <new.jww|new.jwc>] [--companion-dir <dir>] [--report <report.json>] [--params <json|@file>] [--max-iter <N>]".into(),
+                "companion <file.jww|file.jwc> --out <new.jww|new.jwc> [--extra <file.jww|file.jwc>]... [--mode <clone|blank|overlay>] [--extract-base] [--title <text>] [--ops <json|@file>]".into(),
+                "loop <file.jww|file.jwc> --plugin <cmd> [--extra <file.jww|file.jwc>]... [--out <new.jww|new.jwc>] [--companion-dir <dir>] [--report <report.json>] [--params <json|@file>] [--max-iter <N>]".into(),
                 "mcp".into(),
                 "version".into(),
             ]),
@@ -150,11 +156,34 @@ pub fn cmd_inspect(file: &str) -> R<Value> {
     Ok(out)
 }
 
-pub fn cmd_understand(file: &str, svg_out: Option<&str>, ir_out: Option<&str>, data: &Obj) -> R<Value> {
+pub fn cmd_understand(file: &str, extras: &[String], svg_out: Option<&str>, ir_out: Option<&str>, data: &Obj) -> R<Value> {
     let resolved = fsx::realpath(&fsx::cad_path(file)?)?;
     let bytes = fsx::read(&fsx::path_buf(&resolved))?;
     let name = Path::new(&resolved).file_name().and_then(|n| n.to_str());
+
+    let mut loaded_extras: Vec<(String, Vec<u8>)> = Vec::with_capacity(extras.len());
+    for ef in extras {
+        let ep = fsx::realpath(&fsx::cad_path(ef)?)?;
+        let ebytes = fsx::read(&fsx::path_buf(&ep))?;
+        let ename = Path::new(&ep)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("extra.jww")
+            .to_owned();
+        loaded_extras.push((ename, ebytes));
+    }
+    let extra_refs: Vec<(&[u8], Option<&str>)> = loaded_extras
+        .iter()
+        .map(|(n, b)| (b.as_slice(), Some(n.as_str())))
+        .collect();
+
     let mut res = understand::outline(&bytes, name, data)?;
+    if !extra_refs.is_empty() {
+        let building = ir::build_building_ir_with_extras(&bytes, name, &extra_refs)?;
+        if let (Value::Obj(o), Some(asm)) = (&mut res, building.get("assembly")) {
+            o.set("assembly", asm.clone());
+        }
+    }
 
     if let Some(svg_path) = svg_out {
         if !svg_path.to_ascii_lowercase().ends_with(".svg") {
@@ -168,7 +197,7 @@ pub fn cmd_understand(file: &str, svg_out: Option<&str>, ir_out: Option<&str>, d
     }
 
     if let Some(ir_path) = ir_out {
-        let building = ir::build_building_ir(&bytes, name)?;
+        let building = ir::build_building_ir_with_extras(&bytes, name, &extra_refs)?;
         let mut txt = building.stringify();
         txt.push('\n');
         fsx::write_new(&fsx::path_buf(&fsx::resolve(ir_path)), txt.as_bytes())?;
@@ -210,7 +239,7 @@ pub fn main_argv(argv: &[String]) -> R<Value> {
                 return fail("E_CLI_USAGE");
             }
             let data = parse_data_obj(a.value("--data"))?;
-            cmd_understand(&a.pos[0], a.value("--svg"), a.value("--ir"), &data)
+            cmd_understand(&a.pos[0], &a.extras, a.value("--svg"), a.value("--ir"), &data)
         }
         Some("query") => {
             if a.pos.len() != 2 {
@@ -240,9 +269,10 @@ pub fn main_argv(argv: &[String]) -> R<Value> {
                     _ => return fail_with("E_CLI_DATA", "--ops must be a JSON array"),
                 },
             };
-            create_companion_file(
+            create_companion_file_with_extras(
                 &a.pos[0],
                 out,
+                &a.extras,
                 mode,
                 a.flag("--extract-base"),
                 a.value("--title"),
@@ -268,6 +298,7 @@ pub fn main_argv(argv: &[String]) -> R<Value> {
             };
             run_loop(&LoopConfig {
                 input_file: &a.pos[0],
+                extra_files: &a.extras,
                 plugin_cmd: plugin,
                 out_jww: a.value("--out"),
                 companion_dir: a.value("--companion-dir"),

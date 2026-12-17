@@ -10,10 +10,17 @@ use super::prim::{dist, Flat, Prim, Shape, B, P};
 use super::view::{is_room_name, View};
 use std::collections::HashMap;
 
-pub struct Wall { pub a: P, pub b: P, pub thickness: f64, pub faces: Vec<usize>, pub exterior: Option<bool>, pub confidence: f64, dir: usize, o0: f64, o1: f64, t0: f64, t1: f64 }
+pub struct Wall {
+    pub a: P, pub b: P, pub thickness: f64, pub faces: Vec<usize>, pub exterior: Option<bool>, pub confidence: f64,
+    pub grid_axis: Option<char>, pub grid_coord: Option<f64>, pub on_module: bool,
+    dir: usize, o0: f64, o1: f64, t0: f64, t1: f64,
+}
 pub struct Opening { pub kind: &'static str, pub at: P, pub width: f64, pub walls: Vec<usize>, pub sides: [Option<usize>; 2], pub exterior: bool, pub evidence: Vec<usize>, pub confidence: f64,
     dir: usize, o0: f64, o1: f64, t0: f64, t1: f64 }
-pub struct Room { pub names: Vec<String>, pub labels: Vec<usize>, pub area: f64, pub label_area: Option<f64>, pub bbox: B, pub polygon: Vec<P>, pub openings: Vec<usize>, pub neighbours: Vec<usize> }
+pub struct Room {
+    pub names: Vec<String>, pub zone_kind: &'static str, pub labels: Vec<usize>, pub area: f64, pub label_area: Option<f64>,
+    pub bbox: B, pub polygon: Vec<P>, pub openings: Vec<usize>, pub neighbours: Vec<usize>,
+}
 pub struct Stair { pub steps: usize, pub pitch: f64, pub width: f64, pub bbox: B, pub lines: Vec<usize> }
 pub struct GridLine { pub axis: char, pub pos: f64, pub a: P, pub b: P, pub label: Option<String>, pub prim: usize }
 pub struct DimCheck { pub prim: usize, pub text: String, pub measured: f64 }
@@ -21,6 +28,7 @@ pub struct Plan {
     /// "layers": faces taken from the wall layers; "geometry": from every layer that is not hatch, text, dimension...
     pub basis: &'static str,
     pub walls: Vec<Wall>, pub openings: Vec<Opening>, pub rooms: Vec<Room>, pub stairs: Vec<Stair>, pub grid: Vec<GridLine>,
+    pub module_grid: super::grid::ModuleGrid,
     pub dims: usize, pub dim_mismatch: Vec<DimCheck>, pub loose_labels: Vec<usize>, pub cell: f64,
     /// room labels that fell in the region open to the outside (the walls leak there)
     pub labels_outside: usize,
@@ -326,7 +334,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
                     if g <= MAX_GAP { gaps.push((d, walls[pi].o0.min(b.o0), walls[pi].o1.max(b.o1), walls[pi].t1, b.t0, pi, walls.len())); }
                 }
                 prev = Some(walls.len());
-                walls.push(Wall { a: [0.0; 2], b: [0.0; 2], thickness: 0.0, faces: vec![b.fa, b.fb], exterior: None, confidence: 0.0, dir: d, o0: b.o0, o1: b.o1, t0: b.t0, t1: b.t1 });
+                walls.push(Wall { a: [0.0; 2], b: [0.0; 2], thickness: 0.0, faces: vec![b.fa, b.fb], exterior: None, confidence: 0.0, grid_axis: None, grid_coord: None, on_module: false, dir: d, o0: b.o0, o1: b.o1, t0: b.t0, t1: b.t1 });
             }
         }
     }
@@ -478,7 +486,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
             Some(r) if r != 0 => {
                 let k = *room_of.entry(r).or_insert_with(|| {
                     let b = boxes[r as usize];
-                    rooms.push(Room { names: Vec::new(), labels: Vec::new(), area: sizes[r as usize] as f64 * cell * cell / 1.0e6,
+                    rooms.push(Room { names: Vec::new(), zone_kind: "non-habitable", labels: Vec::new(), area: sizes[r as usize] as f64 * cell * cell / 1.0e6,
                         label_area: None, bbox: [ras.x0 + b[0] as f64 * cell, ras.y0 + b[1] as f64 * cell, ras.x0 + (b[2] + 1) as f64 * cell, ras.y0 + (b[3] + 1) as f64 * cell],
                         polygon: ras.outline(r, b), openings: Vec::new(), neighbours: Vec::new() });
                     rooms.len() - 1
@@ -491,6 +499,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         }
     }
     for (r, a) in area_texts { if let Some(&k) = room_of.get(&r) { let room = &mut rooms[k]; room.label_area = Some(room.label_area.unwrap_or(0.0) + a); } }
+    for r in &mut rooms { r.zone_kind = super::view::classify_room_zone(&r.names); }
 
     // relations: which rooms an opening joins, which walls face the outside
     let side = |f: Frame, t: f64, o: f64| ras.region(f.from(t, o));
@@ -514,53 +523,14 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         w.exterior = Some(out * 2 > n);
     }
 
-    // grid lines: a bubble (circle with a short label) at the end of a line, or long chain lines in the wall directions
-    let mut grid: Vec<GridLine> = Vec::new();
-    let scale = v.scale;
+    // grid lines & Japanese residential module inference (`通り芯`, 910/1000mm)
     let walls_box = super::prim::bbox(walls.iter().flat_map(|w| [w.a, w.b])).unwrap_or(v.bbox);
-    let labels: Vec<(P, &str)> = v.prims.iter().filter_map(|&i| match &flat.prims[i].shape { Shape::Text { at, end, text, .. } if (1..=4).contains(&text.chars().count()) => Some(([(at[0] + end[0]) / 2.0, (at[1] + end[1]) / 2.0], text.as_str())), _ => None }).collect();
-    let lines_all: Vec<usize> = v.prims.iter().copied().filter(|&i| matches!(flat.prims[i].shape, Shape::Line { .. }) && !["hatch", "insulation", "added-insulation", "dimension", "text"].contains(&role_of(&flat.prims[i]))).collect();
-    for &i in &v.prims {
-        let Shape::Arc { c, r, full: true, .. } = &flat.prims[i].shape else { continue };
-        if *r < 1.5 * scale || *r > 9.0 * scale { continue; }
-        let Some(label) = labels.iter().find(|(p, _)| dist(*p, *c) < r * 0.9).map(|x| x.1.to_owned()) else { continue };
-        if super::prim::inside([walls_box[0] + 10.0, walls_box[1] + 10.0, walls_box[2] - 10.0, walls_box[3] - 10.0], *c) { continue; }
-        // the leader: a line starting at the circle, pointing away from it, in a wall direction
-        let mut leader: Option<(usize, P, P)> = None;
-        for &j in &lines_all {
-            let Shape::Line { a, b } = &flat.prims[j].shape else { continue };
-            for (near, far) in [(*a, *b), (*b, *a)] {
-                if (dist(near, *c) - r).abs() < r * 0.25 && dist(far, *c) > r * 1.5 { leader = Some((j, near, far)); }
-            }
-            if leader.is_some() { break; }
-        }
-        let (axis, pos, a, b, prim) = match leader {
-            Some((j, near, far)) => {
-                let vertical = (far[0] - near[0]).abs() < (far[1] - near[1]).abs();
-                if vertical { ('X', c[0], *c, far, j) } else { ('Y', c[1], *c, far, j) }
-            }
-            None => {
-                let below_above = c[1] < walls_box[1] || c[1] > walls_box[3];
-                if below_above { ('X', c[0], *c, [c[0], (walls_box[1] + walls_box[3]) / 2.0], i) } else { ('Y', c[1], *c, [(walls_box[0] + walls_box[2]) / 2.0, c[1]], i) }
-            }
-        };
-        if grid.iter().any(|g| g.axis == axis && (g.pos - pos).abs() < 5.0) { continue; }
-        grid.push(GridLine { axis, pos, a, b, label: Some(label), prim });
+    let (grid, module_grid, wall_snaps) = super::grid::analyze_plan_grid(flat, v, roles, &walls, walls_box);
+    for (w, snap) in walls.iter_mut().zip(wall_snaps) {
+        w.grid_axis = snap.axis;
+        w.grid_coord = snap.grid_coord;
+        w.on_module = snap.on_module;
     }
-    for (d, f) in frames.iter().enumerate().take(2) {
-        let extent = { let c = [[walls_box[0], walls_box[1]], [walls_box[2], walls_box[1]], [walls_box[2], walls_box[3]], [walls_box[0], walls_box[3]]].map(|p| f.to(p).0); c.iter().copied().fold(f64::MIN, f64::max) - c.iter().copied().fold(f64::MAX, f64::min) };
-        let cand: Vec<usize> = v.prims.iter().copied().filter(|&i| { let p = &flat.prims[i]; matches!(p.shape, Shape::Line { .. }) && ((4..=8).contains(&p.style) || ["grid", "aux-grid"].contains(&role_of(p))) }).collect();
-        for s in segs(flat, &cand, dirs[d], *f, extent * 0.6) {
-            let (a, b) = (f.from(s.t0, s.o), f.from(s.t1, s.o));
-            let horizontal = f.c.abs() >= f.s.abs();
-            let (axis, pos) = if horizontal { ('Y', (a[1] + b[1]) / 2.0) } else { ('X', (a[0] + b[0]) / 2.0) };
-            match grid.iter_mut().find(|g| g.axis == axis && (g.pos - pos).abs() < 5.0) {
-                Some(g) => { g.a = a; g.b = b; g.prim = s.prim; }
-                None => grid.push(GridLine { axis, pos, a, b, label: None, prim: s.prim }),
-            }
-        }
-    }
-    grid.sort_by(|a, b| a.axis.cmp(&b.axis).then(a.pos.partial_cmp(&b.pos).unwrap()));
 
     // dimensions: the stated value against the measured length
     let mut dims = 0;
@@ -573,5 +543,5 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         if let Ok(val) = digits.parse::<f64>() { let m = dist(*a, *b); if (val - m).abs() > (m * 0.005).max(2.0) { dim_mismatch.push(DimCheck { prim: i, text: text.clone(), measured: m }); } }
     }
     let basis = if single_line { "single-line" } else { basis };
-    Plan { basis, walls, openings, rooms, stairs, grid, dims, dim_mismatch, loose_labels: loose, cell, labels_outside: outside }
+    Plan { basis, walls, openings, rooms, stairs, grid, module_grid, dims, dim_mismatch, loose_labels: loose, cell, labels_outside: outside }
 }

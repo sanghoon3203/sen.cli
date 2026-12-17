@@ -9,6 +9,8 @@
 //! Geometry is decided here, deterministically, with the entity ids as evidence; a model reading the answer only has to
 //! judge what stays ambiguous.
 
+pub mod assembly;
+pub mod grid;
 pub mod layers;
 pub mod plan;
 pub mod render;
@@ -44,11 +46,14 @@ fn ids(flat: &prim::Flat, v: &[usize]) -> Value { Value::Arr(v.iter().map(|&i| V
 fn plan_elements(flat: &prim::Flat, p: &plan::Plan) -> Value {
     let refs = |k: &str, v: &[usize]| Value::Arr(v.iter().map(|i| Value::from(format!("{}:{}", k, i + 1))).collect());
     let walls: Vec<Value> = p.walls.iter().enumerate().map(|(i, w)| Obj::new().with("ref", format!("wall:{}", i + 1)).with("a", pt(w.a)).with("b", pt(w.b))
-        .with("length", r0(prim::dist(w.a, w.b))).with("thickness", r0(w.thickness)).with("exterior", w.exterior).with("confidence", w.confidence).with("faces", ids(flat, &w.faces)).into()).collect();
+        .with("length", r0(prim::dist(w.a, w.b))).with("thickness", r0(w.thickness)).with("exterior", w.exterior).with("confidence", w.confidence)
+        .with("gridAxis", w.grid_axis.map(|c| c.to_string())).with("gridCoord", w.grid_coord).with("onModule", w.on_module)
+        .with("faces", ids(flat, &w.faces)).into()).collect();
     let openings: Vec<Value> = p.openings.iter().enumerate().map(|(i, o)| Obj::new().with("ref", format!("opening:{}", i + 1)).with("kind", o.kind).with("at", pt(o.at))
         .with("width", r0(o.width)).with("exterior", o.exterior).with("walls", refs("wall", &o.walls))
         .with("rooms", refs("room", &o.sides.iter().flatten().copied().collect::<Vec<_>>())).with("confidence", o.confidence).with("evidence", ids(flat, &o.evidence)).into()).collect();
     let rooms: Vec<Value> = p.rooms.iter().enumerate().map(|(i, r)| Obj::new().with("ref", format!("room:{}", i + 1)).with("names", Value::Arr(r.names.iter().map(|n| Value::from(n.as_str())).collect()))
+        .with("zoneKind", r.zone_kind)
         .with("area", r2(r.area)).with("labelArea", r.label_area.map(r2)).with("bbox", boxv(r.bbox)).with("polygon", Value::Arr(r.polygon.iter().map(|q| pt(*q)).collect()))
         .with("openings", refs("opening", &r.openings)).with("neighbours", refs("room", &r.neighbours)).with("labels", ids(flat, &r.labels)).into()).collect();
     let stairs: Vec<Value> = p.stairs.iter().enumerate().map(|(i, s)| Obj::new().with("ref", format!("stair:{}", i + 1)).with("steps", s.steps).with("pitch", r0(s.pitch))
@@ -67,6 +72,7 @@ fn plan_elements(flat: &prim::Flat, p: &plan::Plan) -> Value {
     for d in p.dim_mismatch.iter().take(20) { find("dimension", format!("dimension reads {} but measures {:.0}", d.text, d.measured), vec![flat.prims[d.prim].id.clone()]); }
     if p.basis != "layers" { find("basis", format!("walls read from {} (the wall layers did not hold them): check the result", p.basis), vec![]); }
     Obj::new().with("basis", p.basis).with("findings", findings).with("walls", walls).with("openings", openings).with("rooms", rooms).with("stairs", stairs).with("grid", grid)
+        .with("moduleGrid", assembly::module_grid_json(&p.module_grid))
         .with("dimensions", Obj::new().with("count", p.dims).with("mismatch", p.dim_mismatch.len()).with("mismatchItems", mismatch))
         .with("unplacedRoomLabels", ids(flat, &p.loose_labels)).with("labelsOutside", p.labels_outside).into()
 }
@@ -81,7 +87,9 @@ fn section_elements(flat: &prim::Flat, s: &section::Section) -> Value {
     let findings: Vec<Value> = s.mismatch.iter().map(|&k| { let l = &s.levels[k];
         Obj::new().with("kind", "level-height").with("text", format!("{} is labelled {:+.0} but drawn at {:+.0} from the design GL", l.name, l.stated.unwrap_or(0.0), l.measured.unwrap_or(0.0)))
             .with("refs", Value::Arr(vec![Value::from(format!("level:{}", k + 1))])).into() }).collect();
+    let chs: Vec<Value> = s.ceiling_heights.iter().map(|c| Obj::new().with("story", c.story.as_deref()).with("chMm", c.ch_mm).with("text", c.text.as_str()).with("entity", flat.prims[c.prim].id.as_str()).into()).collect();
     Obj::new().with("kind", "heights").with("findings", findings).with("designGL", s.gl.map(r0)).with("levels", levels).with("pitches", pitches)
+        .with("ceilingHeights", chs)
         .with("mismatch", refs_of("level", &s.mismatch)).into()
 }
 fn refs_of(k: &str, v: &[usize]) -> Value { Value::Arr(v.iter().map(|i| Value::from(format!("{}:{}", k, i + 1))).collect()) }
@@ -179,12 +187,13 @@ pub fn outline(bytes: &[u8], file_name: Option<&str>, args: &Obj) -> R<Value> {
             .with("layers", layers)
             .with("blocks", view_blocks).with("elements", elements(&m, i)).into());
     }
+    let asm = assembly::assemble_models(&[(file_name, &m)]).map(|a| a.to_json()).unwrap_or(Value::Null);
     Ok(Obj::new().with("schema", "sen-understand/1").with("format", fmt.as_str()).with("sourceHash", source_hash).with("units", "model-mm")
         .with("entityCount", doc.entities.len()).with("primitives", m.flat.prims.len()).with("truncated", m.flat.truncated).with("offSheet", m.off_sheet.len())
         .with("paper", m.flat.paper.map(|(name, b)| Value::from(Obj::new().with("size", name).with("box", boxv(b)))))
         .with("groups", Value::Arr(m.groups.iter().map(|g| Obj::new().with("group", format!("{:X}", g.group)).with("scale", g.scale).with("entityCount", g.count)
             .with("inSheet", g.inside).with("paperBbox", boxv(g.paper)).into()).collect()))
-        .with("views", views).with("blocks", blocks(&doc))
+        .with("views", views).with("assembly", asm).with("blocks", blocks(&doc))
         .with("debug", match args.get("debugLayer") { Some(Value::Str(l)) => Value::Arr(m.flat.prims.iter().filter(|p| &p.layer_id() == l).take(400)
             .map(|p| Value::from(format!("{} {} s{} c{} {:?}", p.id, p.kind(), p.style, p.color, p.points().iter().map(|q| [q[0].round(), q[1].round()]).collect::<Vec<_>>()))).collect()), _ => Value::Null })
         .into())

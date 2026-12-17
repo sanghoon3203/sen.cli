@@ -6,7 +6,46 @@ use super::view::View;
 
 pub struct Level { pub name: String, pub stated: Option<f64>, pub measured: Option<f64>, pub y: f64, pub text: usize, pub line: Option<usize>, x0: f64, x1: f64 }
 pub struct Pitch { pub text: String, pub rise_per_10: f64, pub at: P, pub prim: usize }
-pub struct Section { pub levels: Vec<Level>, pub pitches: Vec<Pitch>, pub gl: Option<f64>, pub mismatch: Vec<usize> }
+pub struct CeilingNote { pub story: Option<String>, pub ch_mm: f64, pub text: String, pub prim: usize }
+pub struct Section { pub levels: Vec<Level>, pub pitches: Vec<Pitch>, pub ceiling_heights: Vec<CeilingNote>, pub gl: Option<f64>, pub mismatch: Vec<usize> }
+
+/// Extract ceiling height annotations such as `"CH=2,400"`, `"1F CH2400"`, `"天井高=2,500"`.
+pub fn extract_ch_notes(flat: &Flat, prims: &[usize]) -> Vec<CeilingNote> {
+    let mut notes = Vec::new();
+    for &i in prims {
+        let Shape::Text { text, .. } = &flat.prims[i].shape else { continue };
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let story = if compact.contains("1F") || compact.contains("1階") {
+            Some("1F".to_owned())
+        } else if compact.contains("2F") || compact.contains("2階") {
+            Some("2F".to_owned())
+        } else if compact.contains("3F") || compact.contains("3階") {
+            Some("3F".to_owned())
+        } else {
+            None
+        };
+        let pos = compact.find("CH").map(|p| p + 2).or_else(|| compact.find("天井高").map(|p| p + "天井高".len()));
+        let Some(p) = pos else { continue };
+        let rest = compact[p..].trim_start_matches(|c| c == '=' || c == ':' || c == '：');
+        let digits: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.')
+            .filter(|c| *c != ',')
+            .collect();
+        if let Ok(val) = digits.parse::<f64>() {
+            let mm = if (1.8..=5.0).contains(&val) { val * 1000.0 } else { val };
+            if (1800.0..=5000.0).contains(&mm) {
+                notes.push(CeilingNote {
+                    story,
+                    ch_mm: mm.round(),
+                    text: text.clone(),
+                    prim: i,
+                });
+            }
+        }
+    }
+    notes
+}
 
 /// "GL+545" → 545, "GL-100" → -100, "GL±0" → 0 (millimetres above the design GL).
 pub fn gl_value(t: &str) -> Option<f64> {
@@ -86,5 +125,6 @@ pub fn section(flat: &Flat, v: &View) -> Section {
     let mut out: Vec<Level> = Vec::new();
     for l in levels { if !out.iter().any(|o| o.name == l.name && (o.y - l.y).abs() < 5.0) { out.push(l); } }
     let mismatch = out.iter().enumerate().filter(|(_, l)| matches!((l.stated, l.measured), (Some(s), Some(m)) if (s - m).abs() > tol)).map(|(k, _)| k).collect();
-    Section { levels: out, pitches, gl, mismatch }
+    let ceiling_heights = extract_ch_notes(flat, &v.prims);
+    Section { levels: out, pitches, ceiling_heights, gl, mismatch }
 }

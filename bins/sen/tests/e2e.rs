@@ -334,6 +334,7 @@ fn plugin_loop_uvalue_and_sim_two_pass() {
     let u_cmd = format!(r#"python3 "{}""#, u_plugin.display());
     let u_res = run_loop(&LoopConfig {
         input_file: src.to_str().unwrap(),
+        extra_files: &[],
         plugin_cmd: &u_cmd,
         out_jww: Some(u_out.to_str().unwrap()),
         companion_dir: None,
@@ -360,6 +361,7 @@ fn plugin_loop_uvalue_and_sim_two_pass() {
     let sim_cmd = format!(r#"python3 "{}""#, sim_plugin.display());
     let sim_res = run_loop(&LoopConfig {
         input_file: src.to_str().unwrap(),
+        extra_files: &[],
         plugin_cmd: &sim_cmd,
         out_jww: Some(sim_out.to_str().unwrap()),
         companion_dir: Some(cdir.to_str().unwrap()),
@@ -448,6 +450,7 @@ fn jwc_end_to_end_understand_query_companion_and_loop() {
     let sim_out_jww = dir.join("house_sim.jww");
     let sim_res_jww = run_loop(&LoopConfig {
         input_file: src_jwc.to_str().unwrap(),
+        extra_files: &[],
         plugin_cmd: &sim_cmd,
         out_jww: Some(sim_out_jww.to_str().unwrap()),
         companion_dir: None,
@@ -471,6 +474,7 @@ fn jwc_end_to_end_understand_query_companion_and_loop() {
     let sim_out_jwc = dir.join("house_sim.jwc");
     run_loop(&LoopConfig {
         input_file: src_jwc.to_str().unwrap(),
+        extra_files: &[],
         plugin_cmd: &sim_cmd,
         out_jww: Some(sim_out_jwc.to_str().unwrap()),
         companion_dir: None,
@@ -489,6 +493,292 @@ fn jwc_end_to_end_understand_query_companion_and_loop() {
             >= 2,
         "output .jwc must contain auto-drafted [SIM] labels"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn arc_circle_op(layer: &str, center: [f64; 2], radius: f64, color: i64) -> Value {
+    Obj::new()
+        .with("op", "add")
+        .with("tempId", Value::Null)
+        .with(
+            "entity",
+            Obj::new()
+                .with("kind", "arc")
+                .with("layer", layer)
+                .with("center", Value::Arr(vec![center[0].into(), center[1].into()]))
+                .with("radius", radius)
+                .with("startAngle", 0.0)
+                .with("sweepAngle", 360.0)
+                .with("flatness", Value::Null)
+                .with("tilt", Value::Null)
+                .with(
+                    "pen",
+                    Obj::new()
+                        .with("color", color)
+                        .with("style", 1)
+                        .with("width", Value::Null),
+                ),
+        )
+        .into()
+}
+
+fn push_double_wall(ops: &mut Vec<Value>, layer: &str, a: [f64; 2], b: [f64; 2], half_t: f64) {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    if len < 1e-6 {
+        return;
+    }
+    let nx = -dy / len * half_t;
+    let ny = dx / len * half_t;
+    ops.push(line_op(layer, [a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny]));
+    ops.push(line_op(layer, [a[0] - nx, a[1] - ny], [b[0] - nx, b[1] - ny]));
+}
+
+/// Add a 1F + 2F 910mm-module plan pair (1F=7280x3640, 2F=5460x3640 with 下屋 + 吹抜 + 階段 + non-aligned 2F wall)
+/// and optional section view at `sec_y`.
+fn build_multistory_ops(shift_2f: Option<[f64; 2]>, sec_y: Option<f64>) -> (Vec<Value>, Vec<Value>) {
+    let mut ops_1f = Vec::new();
+    // 1F (x: 0..7280, y: 0..3640) centered on 910mm 壁芯 (thickness 120mm => half_t = 60mm)
+    // Outer boundary closed loops at +-60
+    ops_1f.push(line_op("0:1", [-60.0, -60.0], [7340.0, -60.0]));
+    ops_1f.push(line_op("0:1", [7340.0, -60.0], [7340.0, 3700.0]));
+    ops_1f.push(line_op("0:1", [7340.0, 3700.0], [-60.0, 3700.0]));
+    ops_1f.push(line_op("0:1", [-60.0, 3700.0], [-60.0, -60.0]));
+    // Inner faces at 60..3580 (LDK) and 3700..7220 (玄関 + 階段)
+    ops_1f.push(line_op("0:1", [60.0, 60.0], [3580.0, 60.0]));
+    ops_1f.push(line_op("0:1", [3580.0, 60.0], [3580.0, 3580.0]));
+    ops_1f.push(line_op("0:1", [3580.0, 3580.0], [60.0, 3580.0]));
+    ops_1f.push(line_op("0:1", [60.0, 3580.0], [60.0, 60.0]));
+
+    ops_1f.push(line_op("0:1", [3700.0, 60.0], [7220.0, 60.0]));
+    ops_1f.push(line_op("0:1", [7220.0, 60.0], [7220.0, 1760.0]));
+    ops_1f.push(line_op("0:1", [7220.0, 1760.0], [3700.0, 1760.0]));
+    ops_1f.push(line_op("0:1", [3700.0, 1760.0], [3700.0, 60.0]));
+
+    ops_1f.push(line_op("0:1", [3700.0, 1880.0], [7220.0, 1880.0]));
+    ops_1f.push(line_op("0:1", [7220.0, 1880.0], [7220.0, 3580.0]));
+    ops_1f.push(line_op("0:1", [7220.0, 3580.0], [3700.0, 3580.0]));
+    ops_1f.push(line_op("0:1", [3700.0, 3580.0], [3700.0, 1880.0]));
+
+    // 1F Stair treads inside 3700..5460, 1880..3580 (7 treads at pitch 220mm)
+    for k in 0..7 {
+        let sx = 3900.0 + k as f64 * 220.0;
+        ops_1f.push(line_op("0:1", [sx, 2100.0], [sx, 3100.0]));
+    }
+    // 1F labels + 通り芯 bubbles X1, X2, X3, Y1, Y2
+    ops_1f.push(text_op("0:D", [1500.0, 1800.0], "LDK"));
+    ops_1f.push(text_op("0:D", [5200.0, 900.0], "玄関"));
+    ops_1f.push(text_op("0:D", [5600.0, 2700.0], "階段"));
+    ops_1f.push(text_op("0:D", [200.0, 4200.0], "1階平面図"));
+    ops_1f.push(text_op("0:D", [200.0, -500.0], "CH=2,400"));
+    for (lbl, x) in [("X1", 0.0), ("X2", 3640.0), ("X3", 7280.0)] {
+        ops_1f.push(line_op("0:0", [x, -1100.0], [x, 4200.0]));
+        ops_1f.push(arc_circle_op("0:0", [x, -1100.0], 350.0, 9));
+        ops_1f.push(text_op("0:0", [x - 100.0, -1200.0], lbl));
+    }
+    for (lbl, y) in [("Y1", 0.0), ("Y2", 3640.0)] {
+        ops_1f.push(line_op("0:0", [-1100.0, y], [7800.0, y]));
+        ops_1f.push(arc_circle_op("0:0", [-1100.0, y], 350.0, 9));
+        ops_1f.push(text_op("0:0", [-1200.0, y - 100.0], lbl));
+    }
+
+    // 2F (5460x3640 => 1820mm 下屋 setback on east 5460..7280) + 吹抜 over LDK + non-direct partition at x=1820
+    let mut ops_2f = Vec::new();
+    let [sx, sy] = shift_2f.unwrap_or([0.0, 0.0]);
+    let sline = |a: [f64; 2], b: [f64; 2]| line_op("0:1", [a[0] + sx, a[1] + sy], [b[0] + sx, b[1] + sy]);
+    let stext = |p: [f64; 2], t: &str| text_op("0:D", [p[0] + sx, p[1] + sy], t);
+
+    // Outer 2F box: x = 0..5460, y = 0..3640
+    ops_2f.push(sline([-60.0, -60.0], [5520.0, -60.0]));
+    ops_2f.push(sline([5520.0, -60.0], [5520.0, 3700.0]));
+    ops_2f.push(sline([5520.0, 3700.0], [-60.0, 3700.0]));
+    ops_2f.push(sline([-60.0, 3700.0], [-60.0, -60.0]));
+    // Room 1 (x: 60..1760, y: 60..3580) -> 吹抜
+    ops_2f.push(sline([60.0, 60.0], [1760.0, 60.0]));
+    ops_2f.push(sline([1760.0, 60.0], [1760.0, 3580.0]));
+    ops_2f.push(sline([1760.0, 3580.0], [60.0, 3580.0]));
+    ops_2f.push(sline([60.0, 3580.0], [60.0, 60.0]));
+    // Room 2 (x: 1880..3580, y: 60..3580) -> 主寝室 (partition x=1820 has NO 1F wall underneath!)
+    ops_2f.push(sline([1880.0, 60.0], [3580.0, 60.0]));
+    ops_2f.push(sline([3580.0, 60.0], [3580.0, 3580.0]));
+    ops_2f.push(sline([3580.0, 3580.0], [1880.0, 3580.0]));
+    ops_2f.push(sline([1880.0, 3580.0], [1880.0, 60.0]));
+    // Room 3 (x: 3700..5400, y: 60..3580) -> 階段 + ホール
+    ops_2f.push(sline([3700.0, 60.0], [5400.0, 60.0]));
+    ops_2f.push(sline([5400.0, 60.0], [5400.0, 3580.0]));
+    ops_2f.push(sline([5400.0, 3580.0], [3700.0, 3580.0]));
+    ops_2f.push(sline([3700.0, 3580.0], [3700.0, 60.0]));
+    for k in 0..7 {
+        let tx = 3900.0 + k as f64 * 220.0;
+        ops_2f.push(sline([tx, 2100.0], [tx, 3100.0]));
+    }
+    ops_2f.push(stext([800.0, 1800.0], "吹抜"));
+    ops_2f.push(stext([2600.0, 1800.0], "主寝室"));
+    ops_2f.push(stext([4400.0, 2700.0], "階段"));
+    ops_2f.push(stext([200.0, 4200.0], "2階平面図"));
+    for (lbl, x) in [("X1", 0.0), ("X2", 3640.0)] {
+        ops_2f.push(line_op("0:0", [x + sx, -1100.0 + sy], [x + sx, 4200.0 + sy]));
+        ops_2f.push(arc_circle_op("0:0", [x + sx, -1100.0 + sy], 350.0, 9));
+        ops_2f.push(text_op("0:0", [x + sx - 100.0, -1200.0 + sy], lbl));
+    }
+    for (lbl, y) in [("Y1", 0.0), ("Y2", 3640.0)] {
+        ops_2f.push(line_op("0:0", [-1100.0 + sx, y + sy], [6000.0 + sx, y + sy]));
+        ops_2f.push(arc_circle_op("0:0", [-1100.0 + sx, y + sy], 350.0, 9));
+        ops_2f.push(text_op("0:0", [-1200.0 + sx, y + sy - 100.0], lbl));
+    }
+
+    if let Some(base_y) = sec_y {
+        let mut sline_y = |y_off: f64, lbl: &str| {
+            let y = base_y + y_off;
+            ops_1f.push(line_op("0:1", [-500.0, y], [8000.0, y]));
+            ops_1f.push(text_op("0:D", [-400.0, y + 100.0], lbl));
+        };
+        sline_y(0.0, "設計GL GL±0");
+        sline_y(500.0, "1FL GL+500");
+        sline_y(3350.0, "2FL GL+3,350");
+        sline_y(6000.0, "軒高 GL+6,000");
+        ops_1f.push(line_op("0:1", [0.0, base_y], [0.0, base_y + 6200.0]));
+        ops_1f.push(line_op("0:1", [7280.0, base_y], [7280.0, base_y + 6200.0]));
+        ops_1f.push(text_op("0:D", [2500.0, base_y + 6600.0], "断面図"));
+        ops_1f.push(text_op("0:D", [3500.0, base_y + 1800.0], "4寸勾配"));
+        let _ = push_double_wall;
+    }
+
+    (ops_1f, ops_2f)
+}
+
+#[test]
+fn japanese_910_grid_and_multistory_l3_single_sheet() {
+    let blank = blank_jww(700, 100.0);
+    let (mut ops_1f, ops_2f) = build_multistory_ops(Some([16000.0, 0.0]), Some(-12000.0));
+    ops_1f.extend(ops_2f);
+    let (sheet_bytes, _) = apply_ops_bytes(&blank, &ops_1f, "build L3 sheet").unwrap();
+
+    let building = ir::build_building_ir(&sheet_bytes, Some("wooden_910.jww")).unwrap();
+    let summary = building.get("summary").unwrap();
+    assert_eq!(summary.get("stories").and_then(Value::as_f64), Some(2.0));
+    assert_eq!(summary.get("moduleMm").and_then(Value::as_f64), Some(910.0));
+
+    let asm = building.get("assembly").unwrap();
+    assert_eq!(
+        asm.get("module").and_then(|m| m.get("kind")).and_then(Value::as_str),
+        Some("shaku-910")
+    );
+    let stories = asm.get("stories").and_then(Value::as_arr).unwrap();
+    assert_eq!(stories.len(), 2);
+    assert_eq!(stories[0].get("id").and_then(Value::as_str), Some("1F"));
+    assert_eq!(stories[0].get("elevationFlMm").and_then(Value::as_f64), Some(500.0));
+    assert_eq!(stories[0].get("ceilingHeightMm").and_then(Value::as_f64), Some(2400.0));
+    assert_eq!(stories[1].get("id").and_then(Value::as_str), Some("2F"));
+    assert_eq!(stories[1].get("elevationFlMm").and_then(Value::as_f64), Some(3350.0));
+    assert_eq!(
+        stories[1]
+            .get("registration")
+            .and_then(|r| r.get("method"))
+            .and_then(Value::as_str),
+        Some("grid-labels")
+    );
+    let off_2f = stories[1]
+        .get("registration")
+        .and_then(|r| r.get("offset"))
+        .and_then(Value::as_arr)
+        .unwrap();
+    assert_eq!(off_2f[0].as_f64(), Some(-16000.0));
+
+    let links = asm.get("verticalLinks").and_then(Value::as_arr).unwrap();
+    assert!(
+        links.iter().any(|l| l.get("kind").and_then(Value::as_str) == Some("void")),
+        "expected double-height void link between 1F LDK and 2F 吹抜: {links:?}"
+    );
+    assert!(
+        links.iter().any(|l| l.get("kind").and_then(Value::as_str) == Some("stair")),
+        "expected stair vertical link between 1F and 2F"
+    );
+    assert!(
+        links.iter().any(|l| l.get("kind").and_then(Value::as_str) == Some("floor-ceiling")),
+        "expected floor-ceiling overlap link"
+    );
+
+    let env = asm.get("envelope").unwrap();
+    let lower_roof = env.get("lowerRoofAreaM2").and_then(Value::as_f64).unwrap_or(0.0);
+    let upper_roof = env.get("upperRoofAreaM2").and_then(Value::as_f64).unwrap_or(0.0);
+    assert!(lower_roof > 4.0, "expected 下屋 lowerRoofAreaM2 > 4.0, got {lower_roof}");
+    assert!(upper_roof > 12.0, "expected upperRoofAreaM2 > 12.0, got {upper_roof}");
+
+    let sc = asm.get("structuralCheck").unwrap();
+    let ratio = sc.get("wallDirectRatio").and_then(Value::as_f64).unwrap_or(0.0);
+    assert!(
+        ratio > 0.3 && ratio < 0.99,
+        "expected partial 2F/1F wallDirectRatio due to non-direct partition wall, got {ratio}"
+    );
+    let unsupported = sc
+        .get("unsupportedUpperWalls")
+        .and_then(Value::as_arr)
+        .unwrap();
+    assert!(!unsupported.is_empty(), "expected unsupportedUpperWalls to flag x=1820 wall");
+
+    // Verify CompanionMode::Overlay output
+    let dir = temp_dir("l3_overlay");
+    let src_path = dir.join("multi.jww");
+    let overlay_path = dir.join("overlay.jww");
+    std::fs::write(&src_path, &sheet_bytes).unwrap();
+    let comp = create_companion_file(
+        src_path.to_str().unwrap(),
+        overlay_path.to_str().unwrap(),
+        CompanionMode::Overlay,
+        false,
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(comp.get("mode").and_then(Value::as_str), Some("overlay"));
+    assert!(comp.get("entities").and_then(Value::as_f64).unwrap_or(0.0) >= 20.0);
+    let overlay_doc = decode(&std::fs::read(&overlay_path).unwrap(), None).unwrap();
+    assert!(overlay_doc.partial.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multifile_1f_jww_and_2f_jwc_assembly_and_uvalue_loop() {
+    let dir = temp_dir("multifile_l3");
+    let blank = blank_jww(700, 100.0);
+    let (ops_1f, ops_2f) = build_multistory_ops(None, None);
+
+    let (jww_1f, _) = apply_ops_bytes(&blank, &ops_1f, "build 1f").unwrap();
+    let (jww_2f, _) = apply_ops_bytes(&blank, &ops_2f, "build 2f").unwrap();
+    let jwc_2f = JwcFile::from_jww_bytes(&jww_2f).unwrap().write().unwrap();
+
+    let p_1f = dir.join("1f.jww");
+    let p_2f = dir.join("2f.jwc");
+    std::fs::write(&p_1f, &jww_1f).unwrap();
+    std::fs::write(&p_2f, &jwc_2f).unwrap();
+
+    let u_plugin = repo_root().join("plugins/examples/uvalue_plugin.py");
+    let out_jww = dir.join("1f_uvalue.jww");
+    let u_cmd = format!(r#"python3 "{}""#, u_plugin.display());
+    let extra_vec = vec![p_2f.to_string_lossy().into_owned()];
+
+    let res = run_loop(&LoopConfig {
+        input_file: p_1f.to_str().unwrap(),
+        extra_files: &extra_vec,
+        plugin_cmd: &u_cmd,
+        out_jww: Some(out_jww.to_str().unwrap()),
+        companion_dir: None,
+        report_path: None,
+        params: Obj::new().into(),
+        max_iterations: 2,
+    })
+    .unwrap();
+
+    assert_eq!(res.get("converged"), Some(&Value::Bool(true)));
+    let results = res.get("results").unwrap();
+    assert_eq!(results.get("stories").and_then(Value::as_f64), Some(2.0));
+    let ua = results.get("uaValueWM2K").and_then(Value::as_f64).unwrap_or(0.0);
+    assert!(ua > 0.0 && ua < 2.0, "expected valid L3 UA value, got {ua}");
+    assert!(results.get("insulationGrade").and_then(Value::as_str).is_some());
+    assert!(out_jww.exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

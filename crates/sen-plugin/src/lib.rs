@@ -7,13 +7,14 @@ use sen_core::fsx::{self, sha256_hex};
 use sen_core::json::{self, Obj, Value};
 use sen_engine::companion::{create_companion_bytes, CompanionMode};
 use sen_engine::draft::apply_ops_bytes;
-use sen_understand::ir::build_building_ir;
+use sen_understand::ir::build_building_ir_with_extras;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub struct LoopConfig<'a> {
     pub input_file: &'a str,
+    pub extra_files: &'a [String],
     pub plugin_cmd: &'a str,
     pub out_jww: Option<&'a str>,
     pub companion_dir: Option<&'a str>,
@@ -86,6 +87,22 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
         .and_then(|n| n.to_str())
         .map(str::to_owned);
 
+    let mut loaded_extras: Vec<(String, Vec<u8>)> = Vec::with_capacity(cfg.extra_files.len());
+    for ef in cfg.extra_files {
+        let ep = fsx::realpath(&fsx::cad_path(ef)?)?;
+        let ebytes = fsx::read(&fsx::path_buf(&ep))?;
+        let ename = Path::new(&ep)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("extra.jww")
+            .to_owned();
+        loaded_extras.push((ename, ebytes));
+    }
+    let extra_refs: Vec<(&[u8], Option<&str>)> = loaded_extras
+        .iter()
+        .map(|(n, b)| (b.as_slice(), Some(n.as_str())))
+        .collect();
+
     let mut iterations_log = Vec::new();
     let mut final_results = Value::Null;
     let mut final_diagnostics = Value::Arr(vec![]);
@@ -94,7 +111,7 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
 
     for iter in 1..=cfg.max_iterations {
         let working_hash = sha256_hex(&working_bytes);
-        let building_ir = build_building_ir(&working_bytes, file_name.as_deref())?;
+        let building_ir = build_building_ir_with_extras(&working_bytes, file_name.as_deref(), &extra_refs)?;
         let req: Value = Obj::new()
             .with("schema", "sen-plugin-request/1")
             .with("iteration", iter)

@@ -12,16 +12,21 @@
 
 ## 2. 3대 핵심 워크플로우
 
-### A. 추가 도면 작성 (`sen-engine::companion`)
+### A. `通り芯` 모듈 추론 및 L3 다층 건물 조립 (`sen-understand::grid` & `assembly`)
+- **모듈 그리드(`grid.rs`)**: `910mm(尺)` · `1000mm(メーター)` · `955mm(京間)` · `900mm` 모듈과 `壁芯`/`外面` 기준을 추론해 가상/명시 `通り芯(X1.., Y1..)` 축과 벽체 모듈 스냅을 산출합니다.
+- **L3 2.5D/3D 건물 조립(`assembly.rs`)**: 단일 다중 뷰 시트 또는 `--extra` 복수 파일(`.jww`/`.jwc` 혼용 가능)에서 `1F`/`2F`/`3F`/`断面図`를 공용 건물 좌표계로 정합하고, `吹抜`·`階段`·바닥-천장 연결(`verticalLinks`), 외피 분해(`下屋屋根`·`オーバーハング床`·방위별 외벽/개구부), 일본 목조주택 `上下階壁直下率(structuralCheck)`를 산출합니다.
+
+### B. 추가 도면 작성 (`sen-engine::companion`)
+- **`overlay` 모드**: L3 다층 정합 결과로 1층 벽(`0:1`), 2층 직하 벽(`0:3`), 비직하 2층 벽(`0:4` 점선 강조), `通り芯` 버블(`0:0`), 직하율 요약을 자동 작도합니다.
 - **`clone` 모드**: 원본 `.jww`의 헤더·블록·기하를 보존한 사본 위에 제목 변경, 주석 추가, 신규 레이어 작도를 수행합니다.
 - **`blank` 모드 (`--extract-base`)**: `sen_codec::builder::blank_jww`로 원본의 주 축척을 승계한 깨끗한 `.jww`를 생성하고, `sen-understand`가 추출한 방 폴리곤(`0:1`), 실명(`0:2`), 그리드(`0:0`)를 자동 작도해 **블록즈케·설비 배치용 바탕 도면**을 즉시 만들어냅니다.
 
-### B. 시뮬레이션 결과 기반 자동 작도 루핑 (`sen-plugin::run_loop`)
+### C. 시뮬레이션 결과 기반 자동 작도 루핑 (`sen-plugin::run_loop`)
 1. 현재 작업 중인 `.jww` 바이트에서 `sen-building-ir/1` 생성
 2. 외부 플러그인 프로세스에 JSON 요청(`sen-plugin-request/1`) 전달
 3. 플러그인이 계산 결과(`results`)와 도면 수정 명령(`draftOps`) 반환
 4. `sen-engine`이 `draftOps`를 L1/L2 검증 후 도면에 반영(`working_bytes` 갱신)
 5. `converged: false`이면 갱신된 도면에서 다시 `Building IR`을 뽑아 다음 회차 반복, `converged: true`이면 최종 `.jww`·추가 도면(`companionSheets`)·결과 리포트 JSON 확정
 
-### C. AI 에이전트 연동 (`sen mcp` & `sen query`)
+### D. AI 에이전트 연동 (`sen mcp` & `sen query`)
 - Node.js나 외부 호스트 브리지 없이 순수 Rust stdio JSON-RPC 2.0 MCP 서버(`sen mcp`)로 `sen_inspect`, `sen_understand`, `sen_query`, `sen_draft`, `sen_companion`, `sen_loop`를 직접 제공합니다.

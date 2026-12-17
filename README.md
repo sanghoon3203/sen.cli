@@ -10,7 +10,7 @@
 |---|---|
 | `crates/sen-core` | 크로스플랫폼 안전 파일 I/O(원본 덮어쓰기 차단), 에러, 결정론적 JSON/Math, 레이어 역할 매핑 |
 | `crates/sen-codec` | MFC `CArchive` 기반 `.jww` 무손실 디코더/인코더, MS-DOS `.jwc` (`jw_cad(c)data`: `2421B f32` / `2389B u16` 양 프로필) 레코드 단위 무손실 코덱 및 `.jwc ↔ .jww` 양방향 브리지 |
-| `crates/sen-understand` | 뷰 분리, 레이어 역할 추론, 벽·방·개구부·그리드·단면 높이 추출, SVG 증거 렌더러, 공간 질의 8종 및 통합 `Building IR (sen-building-ir/1)` |
+| `crates/sen-understand` | 뷰 분리, 레이어 역할 추론, 일본 목조주택 `通り芯(910/1000 모듈 그리드)` 추론, **L3 다층 2.5D/3D 건물 조립(`吹抜`·`下屋`·`上下階壁直下率`)**, SVG 증거 렌더러, 공간 질의 8종 및 통합 `Building IR (sen-building-ir/1)` |
 | `crates/sen-engine` | L1/L2 검증 트랜잭션 엔진, Patch v2/Jw 명령/단열 해치/리컬러 실행기, 추가 도면(`companion`: `clone` / `blank --extract-base`) 생성기 |
 | `crates/sen-plugin` | JSON-over-stdio 외부 플러그인 프로토콜(`sen-plugin-request/1` ↔ `sen-plugin-response/1`) 및 다회차 자동 작도 루프 오케스트레이터 |
 | `bins/sen` | `sen` 단일 바이너리 CLI (`inspect`, `understand`, `query`, `draft`, `companion`, `loop`, `mcp`) |
@@ -48,8 +48,11 @@ cargo build --release
    # 기존 도면을 무손실 복제해 제목/주석을 추가한 도면 생성
    sen companion drawing.jww --out plot_copy.jww --mode clone --title "換気プロット図"
 
-   # 백지 JWW에 인식된 방 경계·실명·그리드만 자동 작도한 신규 도면 생성
+   # 백지 JWW에 인식된 방 경계·실명·通り芯 버블까지 자동 작도한 신규 도면 생성
    sen companion drawing.jww --out zone_sheet.jww --mode blank --extract-base --title "BLOCK PLAN"
+
+   # 1층·2층(단일 시트 또는 복수 파일)을 정합해 벽 직하율 체크 도면 생성
+   sen companion 1f.jww --extra 2f.jwc --out overlay_check.jww --mode overlay
    ```
 5. **플러그인 기반 시뮬레이션 ↔ 자동 작도 루핑 (`loop`)**
    ```bash

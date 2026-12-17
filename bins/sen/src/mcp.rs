@@ -42,6 +42,7 @@ fn tools() -> Value {
             schema(
                 Obj::new()
                     .with("file", ty("string"))
+                    .with("extraFiles", ty("array"))
                     .with("svgOut", ty("string"))
                     .with("irOut", ty("string"))
                     .with("data", ty("object")),
@@ -75,12 +76,13 @@ fn tools() -> Value {
         ),
         tool(
             "sen_companion",
-            "Create a companion drawing (.jww or .jwc) from an existing .jww/.jwc drawing in clone or blank mode (optionally auto-drafting extracted rooms & grid).",
+            "Create a companion drawing (.jww or .jwc) from an existing .jww/.jwc drawing in clone, blank, or overlay mode (1F/2F structural wall directness & L3 overlay).",
             schema(
                 Obj::new()
                     .with("file", ty("string"))
+                    .with("extraFiles", ty("array"))
                     .with("out", ty("string"))
-                    .with("mode", ty("string").with("enum", strs(&["clone", "blank"])))
+                    .with("mode", ty("string").with("enum", strs(&["clone", "blank", "overlay"])))
                     .with("extractBase", ty("boolean"))
                     .with("title", ty("string"))
                     .with("ops", ty("array")),
@@ -93,6 +95,7 @@ fn tools() -> Value {
             schema(
                 Obj::new()
                     .with("file", ty("string"))
+                    .with("extraFiles", ty("array"))
                     .with("plugin", ty("string"))
                     .with("out", ty("string"))
                     .with("companionDir", ty("string"))
@@ -118,6 +121,11 @@ fn call_tool(name: Option<&str>, input: &Value) -> R<Value> {
         Some("sen_inspect") => commands::cmd_inspect(req_str(input, "file")?),
         Some("sen_understand") => {
             let file = req_str(input, "file")?;
+            let extras: Vec<String> = input
+                .get("extraFiles")
+                .and_then(Value::as_arr)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
             let svg = input.get("svgOut").and_then(Value::as_str);
             let ir = input.get("irOut").and_then(Value::as_str);
             let data = input
@@ -125,7 +133,7 @@ fn call_tool(name: Option<&str>, input: &Value) -> R<Value> {
                 .and_then(Value::as_obj)
                 .cloned()
                 .unwrap_or_default();
-            commands::cmd_understand(file, svg, ir, &data)
+            commands::cmd_understand(file, &extras, svg, ir, &data)
         }
         Some("sen_query") => {
             let cmd = req_str(input, "command")?;
@@ -159,6 +167,11 @@ fn call_tool(name: Option<&str>, input: &Value) -> R<Value> {
         }
         Some("sen_companion") => {
             let file = req_str(input, "file")?;
+            let extras: Vec<String> = input
+                .get("extraFiles")
+                .and_then(Value::as_arr)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
             let out = req_str(input, "out")?;
             let mode_s = input.get("mode").and_then(Value::as_str).unwrap_or("blank");
             let mode = sen_engine::companion::CompanionMode::parse(mode_s)?;
@@ -168,10 +181,17 @@ fn call_tool(name: Option<&str>, input: &Value) -> R<Value> {
                 Some(Value::Arr(a)) => a.as_slice(),
                 _ => &[],
             };
-            sen_engine::companion::create_companion_file(file, out, mode, extract_base, title, ops)
+            sen_engine::companion::create_companion_file_with_extras(
+                file, out, &extras, mode, extract_base, title, ops,
+            )
         }
         Some("sen_loop") => {
             let file = req_str(input, "file")?;
+            let extras: Vec<String> = input
+                .get("extraFiles")
+                .and_then(Value::as_arr)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
             let plugin = req_str(input, "plugin")?;
             let out = input.get("out").and_then(Value::as_str);
             let cdir = input.get("companionDir").and_then(Value::as_str);
@@ -184,6 +204,7 @@ fn call_tool(name: Option<&str>, input: &Value) -> R<Value> {
                 .unwrap_or(5);
             sen_plugin::run_loop(&sen_plugin::LoopConfig {
                 input_file: file,
+                extra_files: &extras,
                 plugin_cmd: plugin,
                 out_jww: out,
                 companion_dir: cdir,
