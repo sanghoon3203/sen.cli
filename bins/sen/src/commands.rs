@@ -1,0 +1,281 @@
+//! CLI command parser and dispatcher for `sen`.
+
+use sen_codec::jwc;
+use sen_core::error::{fail, fail_with, Fail, R};
+use sen_core::fsx;
+use sen_core::json::{self, Obj, Value};
+use sen_engine::companion::{create_companion_file, CompanionMode};
+use sen_engine::draft::{draft_file, DraftStep};
+use sen_plugin::{run_loop, LoopConfig};
+use sen_understand::{ir, query, understand};
+use std::collections::HashMap;
+use std::path::Path;
+
+const FLAGS: &[&str] = &["--help", "--extract-base", "--json"];
+const VALUES: &[&str] = &[
+    "--out",
+    "--svg",
+    "--ir",
+    "--data",
+    "--cmd",
+    "--params",
+    "--mode",
+    "--title",
+    "--ops",
+    "--plugin",
+    "--companion-dir",
+    "--report",
+    "--max-iter",
+];
+
+#[derive(Debug, Default)]
+struct ParsedArgs {
+    command: Option<String>,
+    pos: Vec<String>,
+    flags: HashMap<String, String>,
+    steps: Vec<DraftStep>,
+}
+
+impl ParsedArgs {
+    fn flag(&self, k: &str) -> bool {
+        self.flags.contains_key(k)
+    }
+    fn value(&self, k: &str) -> Option<&str> {
+        self.flags.get(k).map(String::as_str)
+    }
+}
+
+pub fn error_json(e: &Fail) -> Value {
+    let mut err = Obj::new().with("code", e.code.as_str());
+    if let Some(d) = &e.detail {
+        err.set("detail", d.as_str());
+    }
+    Obj::new().with("schema", "sen-error/1").with("error", err).into()
+}
+
+fn parse_json_or_file(raw: &str) -> R<Value> {
+    let text = match raw.strip_prefix('@') {
+        Some(f) => fsx::read_text(&fsx::path_buf(f)).map_err(|_| Fail::new("E_CLI_DATA"))?,
+        None => raw.to_owned(),
+    };
+    json::parse(&text).map_err(|_| Fail::new("E_CLI_DATA"))
+}
+
+fn parse_data_obj(raw: Option<&str>) -> R<Obj> {
+    let Some(r) = raw else {
+        return Ok(Obj::new());
+    };
+    match parse_json_or_file(r)? {
+        Value::Obj(o) => Ok(o),
+        _ => Err(Fail::new("E_CLI_DATA")),
+    }
+}
+
+fn parse_args(argv: &[String]) -> R<ParsedArgs> {
+    let mut a = ParsedArgs {
+        command: argv.first().cloned(),
+        ..Default::default()
+    };
+    let args = if argv.is_empty() { &argv[..] } else { &argv[1..] };
+    let is_draft = a.command.as_deref() == Some("draft");
+    let mut i = 0;
+    while i < args.len() {
+        let v = &args[i];
+        if is_draft && (v == "--cmd" || v == "--params") {
+            i += 1;
+            let n = args.get(i).ok_or_else(|| Fail::new("E_CLI_USAGE"))?;
+            if v == "--cmd" {
+                if n.starts_with("--") {
+                    return fail("E_CLI_USAGE");
+                }
+                a.steps.push(DraftStep {
+                    cmd: n.clone(),
+                    params: None,
+                });
+            } else {
+                match a.steps.last_mut() {
+                    Some(s) if s.params.is_none() => s.params = Some(parse_json_or_file(n)?),
+                    _ => return fail("E_CLI_USAGE"),
+                }
+            }
+        } else if v.starts_with("--") {
+            if FLAGS.contains(&v.as_str()) {
+                a.flags.insert(v.clone(), String::new());
+            } else if VALUES.contains(&v.as_str()) {
+                let n = args.get(i + 1).ok_or_else(|| Fail::new("E_CLI_USAGE"))?;
+                if n.is_empty() || n.starts_with("--") {
+                    return fail("E_CLI_USAGE");
+                }
+                a.flags.insert(v.clone(), n.clone());
+                i += 1;
+            } else {
+                return fail_with("E_CLI_USAGE", format!("unknown flag {v}"));
+            }
+        } else {
+            a.pos.push(v.clone());
+        }
+        i += 1;
+    }
+    Ok(a)
+}
+
+fn help_json() -> Value {
+    Obj::new()
+        .with("schema", "sen-help/1")
+        .with("name", "sen")
+        .with("version", env!("CARGO_PKG_VERSION"))
+        .with(
+            "commands",
+            Value::Arr(vec![
+                "inspect <file.jww|file.jwc>".into(),
+                "understand <file.jww> [--svg <out.svg>] [--ir <out.json>] [--data <json|@file>]".into(),
+                "query <summary|objects|find_text|entities_in_box|entity_details|layer_summary|nearby|measure> <file.jww> [--data <json|@file>]".into(),
+                "draft <file.jww> --out <new.jww> --cmd <patch|jw|hatch.insulation|hatch.lines|pen.recolor> [--params <json|@file>]".into(),
+                "companion <file.jww> --out <new.jww> [--mode <clone|blank>] [--extract-base] [--title <text>] [--ops <json|@file>]".into(),
+                "loop <file.jww> --plugin <cmd> [--out <new.jww>] [--companion-dir <dir>] [--report <report.json>] [--params <json|@file>] [--max-iter <N>]".into(),
+                "mcp".into(),
+                "version".into(),
+            ]),
+        )
+        .into()
+}
+
+pub fn cmd_inspect(file: &str) -> R<Value> {
+    let resolved = fsx::realpath(&fsx::cad_path(file)?)?;
+    let bytes = fsx::read(&fsx::path_buf(&resolved))?;
+    let mut out = jwc::inspect_any(&bytes)?;
+    if let Value::Obj(o) = &mut out {
+        o.set("file", resolved);
+    }
+    Ok(out)
+}
+
+pub fn cmd_understand(file: &str, svg_out: Option<&str>, ir_out: Option<&str>, data: &Obj) -> R<Value> {
+    let resolved = fsx::realpath(&fsx::jww_path(file)?)?;
+    let bytes = fsx::read(&fsx::path_buf(&resolved))?;
+    let name = Path::new(&resolved).file_name().and_then(|n| n.to_str());
+    let mut res = understand::outline(&bytes, name, data)?;
+
+    if let Some(svg_path) = svg_out {
+        if !svg_path.to_ascii_lowercase().ends_with(".svg") {
+            return fail_with("E_CLI_OUT", "--svg must write a .svg file");
+        }
+        let (_, svg) = understand::render_file(&bytes, name, data)?;
+        fsx::write_new(&fsx::path_buf(&fsx::resolve(svg_path)), svg.as_bytes())?;
+        if let Value::Obj(o) = &mut res {
+            o.set("svgOut", svg_path);
+        }
+    }
+
+    if let Some(ir_path) = ir_out {
+        let building = ir::build_building_ir(&bytes, name)?;
+        let mut txt = building.stringify();
+        txt.push('\n');
+        fsx::write_new(&fsx::path_buf(&fsx::resolve(ir_path)), txt.as_bytes())?;
+        if let Value::Obj(o) = &mut res {
+            o.set("irOut", ir_path);
+        }
+    }
+
+    Ok(res)
+}
+
+pub fn cmd_query(subcmd: &str, file: &str, args: &Obj) -> R<Value> {
+    let resolved = fsx::realpath(&fsx::jww_path(file)?)?;
+    let bytes = fsx::read(&fsx::path_buf(&resolved))?;
+    query::read_local(&bytes, subcmd, args)
+}
+
+pub fn main_argv(argv: &[String]) -> R<Value> {
+    if argv.first().map(String::as_str) == Some("mcp") {
+        crate::mcp::serve();
+    }
+    let a = parse_args(argv)?;
+    match a.command.as_deref() {
+        None | Some("help") | Some("--help") => Ok(help_json()),
+        Some(_) if a.flag("--help") => Ok(help_json()),
+        Some("version") => Ok(Obj::new()
+            .with("schema", "sen-version/1")
+            .with("name", "sen")
+            .with("version", env!("CARGO_PKG_VERSION"))
+            .into()),
+        Some("inspect") => {
+            if a.pos.len() != 1 {
+                return fail("E_CLI_USAGE");
+            }
+            cmd_inspect(&a.pos[0])
+        }
+        Some("understand") => {
+            if a.pos.len() != 1 {
+                return fail("E_CLI_USAGE");
+            }
+            let data = parse_data_obj(a.value("--data"))?;
+            cmd_understand(&a.pos[0], a.value("--svg"), a.value("--ir"), &data)
+        }
+        Some("query") => {
+            if a.pos.len() != 2 {
+                return fail("E_CLI_USAGE");
+            }
+            let data = parse_data_obj(a.value("--data"))?;
+            cmd_query(&a.pos[0], &a.pos[1], &data)
+        }
+        Some("draft") => {
+            if a.pos.len() != 1 {
+                return fail("E_CLI_USAGE");
+            }
+            draft_file(&a.pos[0], &a.steps, a.value("--out"))
+        }
+        Some("companion") => {
+            if a.pos.len() != 1 {
+                return fail("E_CLI_USAGE");
+            }
+            let Some(out) = a.value("--out") else {
+                return fail("E_CLI_USAGE");
+            };
+            let mode = CompanionMode::parse(a.value("--mode").unwrap_or("blank"))?;
+            let ops = match a.value("--ops") {
+                None => Vec::new(),
+                Some(raw) => match parse_json_or_file(raw)? {
+                    Value::Arr(arr) => arr,
+                    _ => return fail_with("E_CLI_DATA", "--ops must be a JSON array"),
+                },
+            };
+            create_companion_file(
+                &a.pos[0],
+                out,
+                mode,
+                a.flag("--extract-base"),
+                a.value("--title"),
+                &ops,
+            )
+        }
+        Some("loop") => {
+            if a.pos.len() != 1 {
+                return fail("E_CLI_USAGE");
+            }
+            let Some(plugin) = a.value("--plugin") else {
+                return fail("E_CLI_USAGE");
+            };
+            let params = match a.value("--params") {
+                None => Obj::new().into(),
+                Some(raw) => parse_json_or_file(raw)?,
+            };
+            let max_iter = match a.value("--max-iter") {
+                None => 5,
+                Some(s) => s
+                    .parse::<usize>()
+                    .map_err(|_| Fail::with("E_CLI_USAGE", "--max-iter must be an integer"))?,
+            };
+            run_loop(&LoopConfig {
+                input_file: &a.pos[0],
+                plugin_cmd: plugin,
+                out_jww: a.value("--out"),
+                companion_dir: a.value("--companion-dir"),
+                report_path: a.value("--report"),
+                params,
+                max_iterations: max_iter,
+            })
+        }
+        Some(other) => fail_with("E_CLI_USAGE", format!("unknown command {other}")),
+    }
+}

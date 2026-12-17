@@ -1,0 +1,577 @@
+//! The building elements of a plan view: walls, openings, rooms, stairs, grid lines, dimensions, and how they relate.
+//!
+//! Walls are found from geometry (two long parallel faces a wall thickness apart), with the layer roles only as a
+//! first choice of where to look, because office drawings keep walls on unnamed or mixed layers. Openings are the gaps
+//! between wall pieces on one line; rooms are the regions the walls and openings close, named by the room labels in
+//! them. Every element carries the ids of the entities it was read from.
+
+use super::layers::LayerRole;
+use super::prim::{dist, Flat, Prim, Shape, B, P};
+use super::view::{is_room_name, View};
+use std::collections::HashMap;
+
+pub struct Wall { pub a: P, pub b: P, pub thickness: f64, pub faces: Vec<usize>, pub exterior: Option<bool>, pub confidence: f64, dir: usize, o0: f64, o1: f64, t0: f64, t1: f64 }
+pub struct Opening { pub kind: &'static str, pub at: P, pub width: f64, pub walls: Vec<usize>, pub sides: [Option<usize>; 2], pub exterior: bool, pub evidence: Vec<usize>, pub confidence: f64,
+    dir: usize, o0: f64, o1: f64, t0: f64, t1: f64 }
+pub struct Room { pub names: Vec<String>, pub labels: Vec<usize>, pub area: f64, pub label_area: Option<f64>, pub bbox: B, pub polygon: Vec<P>, pub openings: Vec<usize>, pub neighbours: Vec<usize> }
+pub struct Stair { pub steps: usize, pub pitch: f64, pub width: f64, pub bbox: B, pub lines: Vec<usize> }
+pub struct GridLine { pub axis: char, pub pos: f64, pub a: P, pub b: P, pub label: Option<String>, pub prim: usize }
+pub struct DimCheck { pub prim: usize, pub text: String, pub measured: f64 }
+pub struct Plan {
+    /// "layers": faces taken from the wall layers; "geometry": from every layer that is not hatch, text, dimension...
+    pub basis: &'static str,
+    pub walls: Vec<Wall>, pub openings: Vec<Opening>, pub rooms: Vec<Room>, pub stairs: Vec<Stair>, pub grid: Vec<GridLine>,
+    pub dims: usize, pub dim_mismatch: Vec<DimCheck>, pub loose_labels: Vec<usize>, pub cell: f64,
+    /// room labels that fell in the region open to the outside (the walls leak there)
+    pub labels_outside: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Frame { c: f64, s: f64 }
+impl Frame {
+    fn of(deg: f64) -> Frame { let r = deg.to_radians(); Frame { c: r.cos(), s: r.sin() } }
+    /// along the direction, across it
+    fn to(&self, p: P) -> (f64, f64) { (p[0] * self.c + p[1] * self.s, -p[0] * self.s + p[1] * self.c) }
+    fn from(&self, t: f64, o: f64) -> P { [t * self.c - o * self.s, t * self.s + o * self.c] }
+}
+
+struct Seg { o: f64, t0: f64, t1: f64, prim: usize }
+struct Band { o0: f64, o1: f64, t0: f64, t1: f64, fa: usize, fb: usize }
+
+const NOT_WALL: &[&str] = &["window", "door", "openings", "column", "hatch", "dimension", "text", "aux", "aux-grid", "grid", "furniture", "equipment", "fill", "symbols", "insulation", "frame",
+    "grid-and-insulation", "added-insulation", "stair", "site", "roof", "mixed"];
+const WALLISH: &[&str] = &["wall", "wall-face", "wall-core", "exterior-layers", "structure"];
+const MIN_T: f64 = 60.0;
+const MAX_T: f64 = 450.0;
+const MIN_LEN: f64 = 250.0;
+const MIN_GAP: f64 = 300.0;
+const MAX_GAP: f64 = 3700.0;
+
+fn angle_of(a: P, b: P) -> f64 { let d = (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees(); ((d % 180.0) + 180.0) % 180.0 }
+
+/// Directions that carry the drawing: degrees in [0, 180), by length.
+fn directions(flat: &Flat, lines: &[usize]) -> Vec<f64> {
+    let mut bins = [0.0f64; 180];
+    for &i in lines { if let Shape::Line { a, b } = &flat.prims[i].shape { bins[(angle_of(*a, *b).round() as usize) % 180] += dist(*a, *b); } }
+    let total: f64 = bins.iter().sum();
+    let mut top: Vec<(usize, f64)> = bins.iter().copied().enumerate().filter(|x| x.1 >= total * 0.08 && x.1 > 0.0).collect();
+    top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    top.into_iter().take(4).map(|x| x.0 as f64).collect()
+}
+
+fn segs(flat: &Flat, lines: &[usize], deg: f64, f: Frame, min: f64) -> Vec<Seg> {
+    let mut out = Vec::new();
+    for &i in lines {
+        let Shape::Line { a, b } = &flat.prims[i].shape else { continue };
+        let d = (angle_of(*a, *b) - deg).abs();
+        if d.min(180.0 - d) > 0.6 || dist(*a, *b) < min { continue; }
+        let ((ta, oa), (tb, ob)) = (f.to(*a), f.to(*b));
+        out.push(Seg { o: (oa + ob) / 2.0, t0: ta.min(tb), t1: ta.max(tb), prim: i });
+    }
+    out.sort_by(|a, b| a.o.partial_cmp(&b.o).unwrap().then(a.t0.partial_cmp(&b.t0).unwrap()));
+    out
+}
+
+type Level = (f64, Vec<(f64, f64, usize)>);
+fn levels(segs: &[Seg]) -> Vec<Level> {
+    let mut out: Vec<Level> = Vec::new();
+    for s in segs {
+        match out.last_mut() { Some(l) if s.o - l.0 < 1.0 => l.1.push((s.t0, s.t1, s.prim)), _ => out.push((s.o, vec![(s.t0, s.t1, s.prim)])) }
+    }
+    for l in &mut out {
+        l.1.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let mut m: Vec<(f64, f64, usize)> = Vec::new();
+        for x in l.1.drain(..) { match m.last_mut() { Some(p) if x.0 - p.1 < 5.0 => p.1 = p.1.max(x.1), _ => m.push(x) } }
+        l.1 = m;
+    }
+    out
+}
+
+/// Lines repeated at one pitch with one length: stair treads, flooring, tatami. They are no wall faces.
+fn repeats(lv: &[Level]) -> Vec<(Vec<usize>, f64, f64, f64, f64, f64)> {   // prims, pitch, t0, t1, o first, o last
+    let mut runs = Vec::new();
+    let mut used: HashMap<usize, ()> = HashMap::new();
+    for i in 0..lv.len() {
+        for &(t0, t1, p) in &lv[i].1 {
+            if used.contains_key(&p) || t1 - t0 < 400.0 { continue; }
+            let mut chain = vec![(lv[i].0, p)];
+            let mut pitch = 0.0;
+            let mut j = i + 1;
+            while j < lv.len() {
+                let last = chain.last().unwrap().0;
+                let d = lv[j].0 - last;
+                if d > 620.0 { break; }
+                if d >= 80.0 && (pitch == 0.0 || (d - pitch).abs() < 12.0) {
+                    if let Some(x) = lv[j].1.iter().find(|x| (x.0 - t0).abs() < 15.0 && (x.1 - t1).abs() < 15.0) { if pitch == 0.0 { pitch = d; } chain.push((lv[j].0, x.2)); }
+                    else if pitch != 0.0 { break; }
+                } else if pitch != 0.0 && d > pitch + 12.0 { break; }
+                j += 1;
+            }
+            if chain.len() >= 4 {
+                for c in &chain { used.insert(c.1, ()); }
+                runs.push((chain.iter().map(|c| c.1).collect(), pitch, t0, t1, chain[0].0, chain.last().unwrap().0));
+            }
+        }
+    }
+    runs
+}
+
+fn bands(lv: &[Level], skip: &HashMap<usize, ()>) -> Vec<Band> {
+    let mut cands: Vec<Band> = Vec::new();
+    for i in 0..lv.len() {
+        for j in i + 1..lv.len() {
+            let th = lv[j].0 - lv[i].0;
+            if th > MAX_T { break; }
+            if th < MIN_T { continue; }
+            let (mut x, mut y) = (0, 0);
+            while x < lv[i].1.len() && y < lv[j].1.len() {
+                let (a, b) = (lv[i].1[x], lv[j].1[y]);
+                let (t0, t1) = (a.0.max(b.0), a.1.min(b.1));
+                if t1 - t0 >= MIN_LEN.max(th * 1.2) && !skip.contains_key(&a.2) && !skip.contains_key(&b.2) { cands.push(Band { o0: lv[i].0, o1: lv[j].0, t0, t1, fa: a.2, fb: b.2 }); }
+                if a.1 < b.1 { x += 1; } else { y += 1; }
+            }
+        }
+    }
+    // the outermost pair is the wall; pairs inside it are its layers
+    cands.sort_by(|a, b| (b.o1 - b.o0).partial_cmp(&(a.o1 - a.o0)).unwrap().then((b.t1 - b.t0).partial_cmp(&(a.t1 - a.t0)).unwrap()));
+    let mut kept: Vec<Band> = Vec::new();
+    for c in cands {
+        let mut parts = vec![(c.t0, c.t1)];
+        for k in &kept {
+            if c.o0 < k.o1 - 1.0 && c.o1 > k.o0 + 1.0 {
+                parts = parts.into_iter().flat_map(|(a, b)| {
+                    let mut v = Vec::new();
+                    if k.t1 <= a || k.t0 >= b { v.push((a, b)); } else { if k.t0 > a { v.push((a, k.t0)); } if k.t1 < b { v.push((k.t1, b)); } }
+                    v
+                }).collect();
+                if parts.is_empty() { break; }
+            }
+        }
+        for (a, b) in parts { if b - a >= MIN_LEN { kept.push(Band { o0: c.o0, o1: c.o1, t0: a, t1: b, fa: c.fa, fb: c.fb }); } }
+    }
+    kept
+}
+
+struct Raster { x0: f64, y0: f64, cell: f64, w: usize, h: usize, v: Vec<u32> }
+const WALL: u32 = u32::MAX;
+impl Raster {
+    fn at(&self, p: P) -> Option<usize> {
+        let (x, y) = (((p[0] - self.x0) / self.cell).floor(), ((p[1] - self.y0) / self.cell).floor());
+        if x < 0.0 || y < 0.0 || x >= self.w as f64 || y >= self.h as f64 { None } else { Some(y as usize * self.w + x as usize) }
+    }
+    fn region(&self, p: P) -> Option<u32> { self.at(p).map(|i| self.v[i]).filter(|r| *r != WALL) }
+    /// A drawn line as a barrier one cell wide.
+    fn line(&mut self, a: P, b: P) {
+        let n = (dist(a, b) / (self.cell * 0.5)).ceil().max(1.0) as usize;
+        for k in 0..=n { let t = k as f64 / n as f64; if let Some(i) = self.at([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]) { self.v[i] = WALL; } }
+    }
+    fn fill_rect(&mut self, f: Frame, t0: f64, t1: f64, o0: f64, o1: f64) {
+        let pts = [f.from(t0, o0), f.from(t1, o0), f.from(t1, o1), f.from(t0, o1)];
+        let b = super::prim::bbox(pts).unwrap();
+        let (xa, xb) = ((((b[0] - self.x0) / self.cell).floor().max(0.0)) as usize, (((b[2] - self.x0) / self.cell).ceil().min(self.w as f64 - 1.0).max(0.0)) as usize);
+        let (ya, yb) = ((((b[1] - self.y0) / self.cell).floor().max(0.0)) as usize, (((b[3] - self.y0) / self.cell).ceil().min(self.h as f64 - 1.0).max(0.0)) as usize);
+        for y in ya..=yb { for x in xa..=xb {
+            let (t, o) = f.to([self.x0 + (x as f64 + 0.5) * self.cell, self.y0 + (y as f64 + 0.5) * self.cell]);
+            if t >= t0 && t <= t1 && o >= o0 && o <= o1 { self.v[y * self.w + x] = WALL; }
+        } }
+    }
+    /// Label the free regions; region 0 is the outside (everything reachable from the border).
+    fn label(&mut self) -> Vec<usize> {
+        const FREE: u32 = u32::MAX - 1;
+        for c in &mut self.v { if *c != WALL { *c = FREE; } }
+        let mut sizes = Vec::new();
+        let mut stack = Vec::new();
+        let (w, h) = (self.w, self.h);
+        let mut flood = |v: &mut Vec<u32>, seeds: Vec<usize>, id: u32| -> usize {
+            let mut n = 0;
+            for s in seeds { if v[s] == FREE { v[s] = id; stack.push(s); n += 1; } }
+            while let Some(i) = stack.pop() {
+                let (x, y) = (i % w, i / w);
+                let mut go = |j: usize| if v[j] == FREE { v[j] = id; stack.push(j); n += 1; };
+                if x > 0 { go(i - 1); } if x + 1 < w { go(i + 1); } if y > 0 { go(i - w); } if y + 1 < h { go(i + w); }
+            }
+            n
+        };
+        let border: Vec<usize> = (0..w).flat_map(|x| [x, (h - 1) * w + x]).chain((0..h).flat_map(|y| [y * w, y * w + w - 1])).collect();
+        sizes.push(flood(&mut self.v, border, 0));
+        for i in 0..self.v.len() { if self.v[i] == FREE { let id = sizes.len() as u32; sizes.push(flood(&mut self.v, vec![i], id)); } }
+        sizes
+    }
+    /// The outer boundary of a region as a polygon (model mm), collinear points removed.
+    fn outline(&self, id: u32, b: [usize; 4]) -> Vec<P> {
+        let inside = |x: i64, y: i64| x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h && self.v[y as usize * self.w + x as usize] == id;
+        // directed edges keeping the region on the left
+        let mut next: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::new();
+        for y in b[1] as i64..=b[3] as i64 { for x in b[0] as i64..=b[2] as i64 {
+            if !inside(x, y) { continue; }
+            if !inside(x, y - 1) { next.entry((x, y)).or_default().push((x + 1, y)); }
+            if !inside(x + 1, y) { next.entry((x + 1, y)).or_default().push((x + 1, y + 1)); }
+            if !inside(x, y + 1) { next.entry((x + 1, y + 1)).or_default().push((x, y + 1)); }
+            if !inside(x - 1, y) { next.entry((x, y + 1)).or_default().push((x, y)); }
+        } }
+        let mut best: Vec<(i64, i64)> = Vec::new();
+        let mut starts: Vec<(i64, i64)> = next.keys().copied().collect();
+        starts.sort_unstable();
+        for s in starts {
+            let mut loopv = vec![s];
+            let mut cur = s;
+            loop {
+                let Some(n) = next.get_mut(&cur).and_then(|v| v.pop()) else { break };
+                if n == s { break; }
+                loopv.push(n);
+                cur = n;
+            }
+            if loopv.len() > best.len() { best = loopv; }
+        }
+        let n = best.len();
+        let mut out = Vec::new();
+        for i in 0..n {
+            let (p, q, r) = (best[(i + n - 1) % n], best[i], best[(i + 1) % n]);
+            if (q.0 - p.0) * (r.1 - q.1) != (q.1 - p.1) * (r.0 - q.0) { out.push([self.x0 + q.0 as f64 * self.cell, self.y0 + q.1 as f64 * self.cell]); }
+        }
+        out
+    }
+}
+
+/// "12.42m2" (㎡ folds to m2), "7.5帖": square metres stated by a label.
+pub fn stated_area(t: &str) -> Option<f64> {
+    let num_before = |pos: usize| -> Option<f64> {
+        let head = &t[..pos];
+        let start = head.char_indices().rev().take_while(|(_, c)| c.is_ascii_digit() || *c == '.' || *c == ',').last().map(|x| x.0)?;
+        head[start..].replace(',', "").parse::<f64>().ok()
+    };
+    if let Some(p) = t.find("m2").or_else(|| t.find("m²")) { return num_before(p).filter(|v| *v > 0.5 && *v < 500.0); }
+    if let Some(p) = t.find('帖').or_else(|| t.find('畳')) { return num_before(p).filter(|v| *v > 0.5 && *v < 100.0).map(|v| v * 1.62); }
+    None
+}
+
+/// Cells of a region (only called for the few labels that land on a line).
+fn sizes_hint(r: &Raster, id: u32) -> usize { r.v.iter().filter(|&&c| c == id).count() }
+
+pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
+    let role: HashMap<(u8, u8), &str> = roles.iter().map(|r| ((r.group, r.layer), r.role)).collect();
+    let role_of = |p: &Prim| role.get(&(p.group, p.layer)).copied().unwrap_or("unknown");
+    let solid_line = |p: &Prim| matches!(p.shape, Shape::Line { .. }) && p.style <= 1;
+    let all: Vec<usize> = v.prims.iter().copied().filter(|&i| solid_line(&flat.prims[i]) && !NOT_WALL.contains(&role_of(&flat.prims[i]))).collect();
+    // layer names can be wrong (a layer named for text that holds the walls): every solid line but patterns and annotations
+    let lines: Vec<usize> = v.prims.iter().copied().filter(|&i| solid_line(&flat.prims[i]) && !["hatch", "insulation", "added-insulation", "dimension", "aux", "aux-grid", "grid", "fill", "frame"].contains(&role_of(&flat.prims[i]))).collect();
+    let wallish: Vec<usize> = all.iter().copied().filter(|&i| WALLISH.contains(&role_of(&flat.prims[i]))).collect();
+    let perimeter = 2.0 * ((v.bbox[2] - v.bbox[0]) + (v.bbox[3] - v.bbox[1]));
+
+    let find = |lines: &[usize]| -> (Vec<f64>, Vec<Vec<Band>>, Vec<Stair>) {
+        let dirs = directions(flat, lines);
+        let mut per = Vec::new();
+        let mut stairs = Vec::new();
+        for &deg in &dirs {
+            let f = Frame::of(deg);
+            let lv = levels(&segs(flat, lines, deg, f, 200.0));
+            let mut skip = HashMap::new();
+            for (prims, pitch, t0, t1, oa, ob) in repeats(&lv) {
+                for p in &prims { skip.insert(*p, ()); }
+                if (150.0..=330.0).contains(&pitch) && (600.0..=2000.0).contains(&(t1 - t0)) {
+                    let b = super::prim::bbox([f.from(t0, oa), f.from(t1, oa), f.from(t1, ob), f.from(t0, ob)]).unwrap();
+                    stairs.push(Stair { steps: prims.len(), pitch, width: t1 - t0, bbox: b, lines: prims });
+                }
+            }
+            per.push(bands(&lv, &skip));
+        }
+        (dirs, per, stairs)
+    };
+    let length = |per: &[Vec<Band>]| per.iter().flatten().map(|b| b.t1 - b.t0).sum::<f64>();
+    // the wall layers decide when they hold most of what the geometry finds (offices put wall faces on other layers too)
+    let geo = find(&all);
+    let (basis, found) = if wallish.len() >= 20 { let lay = find(&wallish); if length(&lay.1) >= length(&geo.1) * 0.7 { ("layers", lay) } else { ("geometry", geo) } } else { ("geometry", geo) };
+    let (basis, found) = if length(&found.1) < perimeter * 0.15 {
+        // No layer tells walls from furniture here. Walls are drawn with one pen: take the pen colours whose lines pair up
+        // into the most wall length, and leave the lines of the other pens (fixtures, furniture, notes) out.
+        let mut by_colour: HashMap<u16, Vec<usize>> = HashMap::new();
+        for &i in &lines { by_colour.entry(flat.prims[i].color).or_default().push(i); }
+        let mut scored: Vec<(u16, f64)> = by_colour.iter().filter(|(_, v)| v.len() >= 20).map(|(c, v)| (*c, length(&find(v).1))).collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+        let best = scored.first().map_or(0.0, |x| x.1);
+        let pens: Vec<u16> = scored.iter().filter(|x| x.1 >= best * 0.4 && x.1 > 0.0).take(2).map(|x| x.0).collect();
+        let picked: Vec<usize> = lines.iter().copied().filter(|&i| pens.contains(&flat.prims[i].color)).collect();
+        let pen = find(&picked);
+        let any = find(&lines);
+        if best >= perimeter * 0.8 && length(&pen.1) > length(&found.1) * 2.0 { ("pen-colour", pen) }
+        else if length(&any.1) > length(&found.1) * 2.0 { ("all-lines", any) } else { (basis, found) }
+    } else { (basis, found) };
+    let (dirs, per, stairs) = found;
+    let frames: Vec<Frame> = dirs.iter().map(|d| Frame::of(*d)).collect();
+
+    // wall pieces on one line: join what a column or a drafting break separates, keep real gaps as opening candidates
+    let mut walls: Vec<Wall> = Vec::new();
+    let mut gaps: Vec<(usize, f64, f64, f64, f64, usize, usize)> = Vec::new();   // dir, o0, o1, t0, t1, wall before, wall after
+    for (d, bs) in per.iter().enumerate() {
+        let mut order: Vec<&Band> = bs.iter().collect();
+        order.sort_by(|a, b| ((a.o0 + a.o1) / 2.0).partial_cmp(&((b.o0 + b.o1) / 2.0)).unwrap().then(a.t0.partial_cmp(&b.t0).unwrap()));
+        let mut runs: Vec<Vec<&Band>> = Vec::new();
+        for b in order {
+            match runs.iter_mut().rev().take(6).find(|r| { let h = r[0]; ((h.o0 + h.o1) - (b.o0 + b.o1)).abs() / 2.0 <= 40.0 && ((h.o1 - h.o0) - (b.o1 - b.o0)).abs() <= 60.0 }) {
+                Some(r) => r.push(b), None => runs.push(vec![b]),
+            }
+        }
+        for mut r in runs {
+            r.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
+            let mut prev: Option<usize> = None;
+            for b in r {
+                if let Some(pi) = prev {
+                    let g = b.t0 - walls[pi].t1;
+                    if g < MIN_GAP {
+                        let w = &mut walls[pi];
+                        w.t1 = w.t1.max(b.t1); w.o0 = w.o0.min(b.o0); w.o1 = w.o1.max(b.o1);
+                        w.faces.push(b.fa); w.faces.push(b.fb);
+                        continue;
+                    }
+                    if g <= MAX_GAP { gaps.push((d, walls[pi].o0.min(b.o0), walls[pi].o1.max(b.o1), walls[pi].t1, b.t0, pi, walls.len())); }
+                }
+                prev = Some(walls.len());
+                walls.push(Wall { a: [0.0; 2], b: [0.0; 2], thickness: 0.0, faces: vec![b.fa, b.fb], exterior: None, confidence: 0.0, dir: d, o0: b.o0, o1: b.o1, t0: b.t0, t1: b.t1 });
+            }
+        }
+    }
+    for w in &mut walls {
+        let (f, oc) = (frames[w.dir], (w.o0 + w.o1) / 2.0);
+        w.a = f.from(w.t0, oc); w.b = f.from(w.t1, oc); w.thickness = w.o1 - w.o0;
+        w.faces.sort_unstable(); w.faces.dedup();
+        let named = w.faces.iter().filter(|&&i| WALLISH.contains(&role_of(&flat.prims[i]))).count() as f64 / w.faces.len().max(1) as f64;
+        w.confidence = ((0.55 + 0.3 * named + if (w.t1 - w.t0) >= 4.0 * w.thickness { 0.1 } else { 0.0 }) * 100.0).round() / 100.0;
+    }
+    // a wall that stops short of a crossing wall: the stretch between is an opening when something is drawn in it
+    let rect_in = |w: &Wall, f: Frame| -> (f64, f64, f64, f64) {
+        let g = frames[w.dir];
+        let pts = [g.from(w.t0, w.o0), g.from(w.t1, w.o0), g.from(w.t1, w.o1), g.from(w.t0, w.o1)].map(|p| f.to(p));
+        (pts.iter().map(|p| p.0).fold(f64::MAX, f64::min), pts.iter().map(|p| p.0).fold(f64::MIN, f64::max), pts.iter().map(|p| p.1).fold(f64::MAX, f64::min), pts.iter().map(|p| p.1).fold(f64::MIN, f64::max))
+    };
+    // a gap between two pieces of one wall line that a crossing wall runs through is two gaps
+    let gaps: Vec<(usize, f64, f64, f64, f64, usize, usize)> = gaps.into_iter().flat_map(|(d, o0, o1, t0, t1, wa, wb)| {
+        let f = frames[d];
+        let mut cuts: Vec<(f64, f64, usize)> = walls.iter().enumerate().filter(|(_, x)| x.dir != d).filter_map(|(j, x)| {
+            let (ta, tb, oa, ob) = rect_in(x, f);
+            (ta < t1 && tb > t0 && oa <= o1 + x.thickness + 20.0 && ob >= o0 - x.thickness - 20.0).then_some((ta, tb, j))
+        }).collect();
+        cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let mut out = Vec::new();
+        let (mut start, mut left) = (t0, wa);
+        for (ta, tb, j) in cuts { if ta - start >= MIN_GAP { out.push((d, o0, o1, start, ta, left, j)); } start = start.max(tb); left = j; }
+        if t1 - start >= MIN_GAP { out.push((d, o0, o1, start, t1, left, wb)); }
+        out
+    }).collect();
+    // From each wall end along its line: the next wall in the way. A gap to it is an opening candidate; a crossing wall
+    // met at once is stepped over once, because a door often sits in the line beyond a T junction (a toilet door off a hall).
+    // (dir, o0, o1, t0, t1, wall before, wall after, evidence needed)
+    let mut end_gaps: Vec<(usize, f64, f64, f64, f64, usize, usize)> = Vec::new();
+    let mut hop_gaps: Vec<bool> = Vec::new();
+    for (i, w) in walls.iter().enumerate() {
+        let f = frames[w.dir];
+        for forward in [true, false] {
+            let mut end = if forward { w.t1 } else { w.t0 };
+            let mut from = i;
+            for hop in 0..2 {
+                let mut best: Option<(f64, usize, f64)> = None;   // gap, wall (MAX = collinear), far side of a crossing wall
+                for (j, x) in walls.iter().enumerate() {
+                    if j == i || j == from { continue; }
+                    if x.dir == w.dir {
+                        if x.o0 < w.o1 && x.o1 > w.o0 { let g = if forward { x.t0 - end } else { end - x.t1 }; if g > -50.0 && g <= MAX_GAP && best.map_or(true, |b| g < b.0) { best = Some((g, usize::MAX, 0.0)); } }
+                        continue;
+                    }
+                    let (ta, tb, oa, ob) = rect_in(x, f);
+                    if oa > w.o1 + w.thickness + 20.0 || ob < w.o0 - w.thickness - 20.0 { continue; }
+                    let g = if forward { ta - end } else { end - tb };
+                    if g > -(x.thickness + 50.0) && g <= MAX_GAP && best.map_or(true, |b| g < b.0) { best = Some((g, j, if forward { tb } else { ta })); }
+                }
+                let Some((g, j, far)) = best else { break };
+                if j == usize::MAX { break; }
+                if g >= MIN_GAP {
+                    end_gaps.push(if forward { (w.dir, w.o0, w.o1, end, end + g, from, j) } else { (w.dir, w.o0, w.o1, end - g, end, j, from) });
+                    hop_gaps.push(hop > 0);
+                    break;
+                }
+                // the crossing wall is met at once: look past it, along the same line, for a door in the line beyond
+                end = far; from = j;
+            }
+        }
+    }
+
+    // what is drawn in a gap decides what the opening is
+    let arcs: Vec<usize> = v.prims.iter().copied().filter(|&i| matches!(flat.prims[i].shape, Shape::Arc { full: false, .. }) && !["hatch", "insulation", "added-insulation", "dimension"].contains(&role_of(&flat.prims[i]))).collect();
+    let thin: Vec<usize> = v.prims.iter().copied().filter(|&i| matches!(flat.prims[i].shape, Shape::Line { .. }) && !["hatch", "dimension", "text", "aux", "aux-grid", "grid", "fill"].contains(&role_of(&flat.prims[i]))).collect();
+    let mut openings: Vec<Opening> = Vec::new();
+    for (n, &(d, o0, o1, t0, t1, wa, wb)) in gaps.iter().chain(end_gaps.iter()).enumerate() {
+        let (f, width, at_end) = (frames[d], t1 - t0, n >= gaps.len());
+        if std::env::var_os("SEN_TRACE").is_some() { eprintln!("gap end={} a={:?} b={:?} o={:.0}..{:.0}", at_end, f.from(t0, (o0 + o1) / 2.0).map(|x| x.round()), f.from(t1, (o0 + o1) / 2.0).map(|x| x.round()), o0, o1); }
+        let mut ev = Vec::new();
+        let mut swing = 0;
+        for &i in &arcs {
+            let Shape::Arc { c, r, sweep, .. } = &flat.prims[i].shape else { continue };
+            let (t, o) = f.to(*c);
+            if t > t0 - 100.0 && t < t1 + 100.0 && o > o0 - 150.0 && o < o1 + 150.0 && *r >= width * 0.35 && *r <= width * 1.15 && sweep.abs() > 0.9 && sweep.abs() < 2.0 { swing += 1; ev.push(i); }
+        }
+        let mut sash = 0;
+        for &i in &thin {
+            let Shape::Line { a, b } = &flat.prims[i].shape else { continue };
+            let ((ta, oa), (tb, ob)) = (f.to(*a), f.to(*b));
+            if (oa - ob).abs() < 2.0 && oa > o0 - 20.0 && oa < o1 + 20.0 && ta.min(tb) > t0 - 60.0 && ta.max(tb) < t1 + 60.0 && (ta - tb).abs() >= width * 0.3 { sash += 1; if ev.len() < 12 { ev.push(i); } }
+        }
+        // a stretch that ends at a wall with nothing drawn in it is a passage when narrow (a 洗面所 to 浴室 door drawn as a
+        // unit's outline); past a T junction only drawn doors and windows count
+        if at_end && swing == 0 && sash == 0 && (hop_gaps[n - gaps.len()] || width > 1000.0) { continue; }
+        if openings.iter().any(|o| o.dir == d && o.t0 < t1 && o.t1 > t0 && o.o0 < o1 && o.o1 > o0) { continue; }
+        let kind = if swing > 0 { "door" } else if sash > 0 { "window" } else { "opening" };
+        let confidence = if swing > 0 { 0.85 } else if sash >= 2 { 0.75 } else if sash == 1 { 0.6 } else if at_end { 0.35 } else { 0.4 };
+        openings.push(Opening { kind, at: f.from((t0 + t1) / 2.0, (o0 + o1) / 2.0), width, walls: vec![wa, wb], sides: [None, None], exterior: false, evidence: ev, confidence, dir: d, o0, o1, t0, t1 });
+    }
+
+    // rooms: the regions that walls and openings close
+    let pad = 600.0;
+    let (bw, bh) = (v.bbox[2] - v.bbox[0] + 2.0 * pad, v.bbox[3] - v.bbox[1] + 2.0 * pad);
+    let cell = (bw * bh / 4.0e6).sqrt().max(25.0).ceil();
+    let mut ras = Raster { x0: v.bbox[0] - pad, y0: v.bbox[1] - pad, cell, w: (bw / cell).ceil() as usize + 1, h: (bh / cell).ceil() as usize + 1, v: Vec::new() };
+    ras.v = vec![0; ras.w * ras.h];
+    // walls run on into the walls they meet (a corner drawn with a column or a break must still close)
+    for w in &walls { let e = w.thickness * 0.6 + cell; ras.fill_rect(frames[w.dir], w.t0 - e, w.t1 + e, w.o0 - cell * 0.5, w.o1 + cell * 0.5); }
+    // a drawing without double wall lines (a single-line sketch plan): its lines are the walls
+    let single_line = walls.len() < 4;
+    if single_line { for &i in &lines { if let Shape::Line { a, b } = &flat.prims[i].shape { if dist(*a, *b) >= 300.0 { ras.line(*a, *b); } } } }
+    else if basis != "all-lines" && basis != "pen-colour" {
+        // the lines of the layers the walls were read from, and of the window and door layers, close what the bands leave
+        // open (a jamb return, a sash across a window the gap test missed)
+        let face_layers: std::collections::HashSet<(u8, u8)> = walls.iter().flat_map(|w| w.faces.iter().map(|&i| (flat.prims[i].group, flat.prims[i].layer))).collect();
+        for &i in &v.prims {
+            let p = &flat.prims[i];
+            let Shape::Line { a, b } = &p.shape else { continue };
+            if p.style > 1 { continue; }
+            if face_layers.contains(&(p.group, p.layer)) || ["window", "door", "openings"].contains(&role_of(p)) { ras.line(*a, *b); }
+        }
+    }
+    for o in &openings { ras.fill_rect(frames[o.dir], o.t0 - cell, o.t1 + cell, o.o0, o.o1); }
+    // columns stand where walls meet; their outlines close the corners the wall bands leave open
+    for &i in &v.prims {
+        let p = &flat.prims[i];
+        if role_of(p) != "column" { continue; }
+        match &p.shape { Shape::Line { a, b } if dist(*a, *b) <= 1200.0 => ras.line(*a, *b), Shape::Solid { p: q } => { for k in 0..4 { ras.line(q[k], q[(k + 1) % 4]); } } _ => {} }
+    }
+    let sizes = ras.label();
+    let mut boxes: Vec<[usize; 4]> = vec![[usize::MAX, usize::MAX, 0, 0]; sizes.len()];
+    for y in 0..ras.h { for x in 0..ras.w {
+        let r = ras.v[y * ras.w + x];
+        if r != WALL { let b = &mut boxes[r as usize]; b[0] = b[0].min(x); b[1] = b[1].min(y); b[2] = b[2].max(x); b[3] = b[3].max(y); }
+    } }
+    let mut room_of: HashMap<u32, usize> = HashMap::new();
+    let mut rooms: Vec<Room> = Vec::new();
+    let mut loose = Vec::new();
+    let mut outside = 0usize;
+    let mut area_texts: Vec<(u32, f64)> = Vec::new();
+    for &i in &v.prims {
+        let p = &flat.prims[i];
+        let Shape::Text { at, end, text, .. } = &p.shape else { continue };
+        let mid = [(at[0] + end[0]) / 2.0, (at[1] + end[1]) / 2.0];
+        // a label written over a line lands on a barrier cell: take the nearest free cell around it
+        // (of the regions met at the first ring of cells that has any, the largest: a label sits in its room, not in a closet)
+        let reg = ras.region(mid).or_else(|| ras.region(*at)).or_else(|| {
+            (1..=24).find_map(|k| { let d = k as f64 * cell;
+                [[d, 0.0], [-d, 0.0], [0.0, d], [0.0, -d], [d, d], [-d, d], [d, -d], [-d, -d]].iter().filter_map(|o| ras.region([mid[0] + o[0], mid[1] + o[1]])).max_by_key(|r| sizes_hint(&ras, *r)) })
+        });
+        if let (Some(a), Some(r)) = (stated_area(text), reg) { area_texts.push((r, a)); }
+        if !is_room_name(text) { continue; }
+        match reg {
+            Some(r) if r != 0 => {
+                let k = *room_of.entry(r).or_insert_with(|| {
+                    let b = boxes[r as usize];
+                    rooms.push(Room { names: Vec::new(), labels: Vec::new(), area: sizes[r as usize] as f64 * cell * cell / 1.0e6,
+                        label_area: None, bbox: [ras.x0 + b[0] as f64 * cell, ras.y0 + b[1] as f64 * cell, ras.x0 + (b[2] + 1) as f64 * cell, ras.y0 + (b[3] + 1) as f64 * cell],
+                        polygon: ras.outline(r, b), openings: Vec::new(), neighbours: Vec::new() });
+                    rooms.len() - 1
+                });
+                if !rooms[k].names.contains(text) { rooms[k].names.push(text.clone()); }
+                rooms[k].labels.push(i);
+            }
+            Some(_) => { loose.push(i); outside += 1; }
+            None => loose.push(i),
+        }
+    }
+    for (r, a) in area_texts { if let Some(&k) = room_of.get(&r) { let room = &mut rooms[k]; room.label_area = Some(room.label_area.unwrap_or(0.0) + a); } }
+
+    // relations: which rooms an opening joins, which walls face the outside
+    let side = |f: Frame, t: f64, o: f64| ras.region(f.from(t, o));
+    for (k, o) in openings.iter_mut().enumerate() {
+        let (f, t) = (frames[o.dir], (o.t0 + o.t1) / 2.0);
+        let regs = [side(f, t, o.o0 - 3.0 * cell), side(f, t, o.o1 + 3.0 * cell)];
+        o.exterior = regs.iter().any(|r| *r == Some(0));
+        for (s, r) in regs.iter().enumerate() { o.sides[s] = r.and_then(|r| room_of.get(&r).copied()); }
+        if o.kind == "window" && !o.exterior && o.sides[0].is_some() && o.sides[1].is_some() { o.kind = "sliding-door"; }
+        for s in o.sides.into_iter().flatten() { if !rooms[s].openings.contains(&k) { rooms[s].openings.push(k); } }
+        if let [Some(a), Some(b)] = o.sides { if a != b { if !rooms[a].neighbours.contains(&b) { rooms[a].neighbours.push(b); } if !rooms[b].neighbours.contains(&a) { rooms[b].neighbours.push(a); } } }
+    }
+    for w in &mut walls {
+        let f = frames[w.dir];
+        let mut out = 0;
+        let n = 5;
+        for k in 0..n {
+            let t = w.t0 + (w.t1 - w.t0) * (k as f64 + 0.5) / n as f64;
+            if side(f, t, w.o0 - 3.0 * cell) == Some(0) || side(f, t, w.o1 + 3.0 * cell) == Some(0) { out += 1; }
+        }
+        w.exterior = Some(out * 2 > n);
+    }
+
+    // grid lines: a bubble (circle with a short label) at the end of a line, or long chain lines in the wall directions
+    let mut grid: Vec<GridLine> = Vec::new();
+    let scale = v.scale;
+    let walls_box = super::prim::bbox(walls.iter().flat_map(|w| [w.a, w.b])).unwrap_or(v.bbox);
+    let labels: Vec<(P, &str)> = v.prims.iter().filter_map(|&i| match &flat.prims[i].shape { Shape::Text { at, end, text, .. } if (1..=4).contains(&text.chars().count()) => Some(([(at[0] + end[0]) / 2.0, (at[1] + end[1]) / 2.0], text.as_str())), _ => None }).collect();
+    let lines_all: Vec<usize> = v.prims.iter().copied().filter(|&i| matches!(flat.prims[i].shape, Shape::Line { .. }) && !["hatch", "insulation", "added-insulation", "dimension", "text"].contains(&role_of(&flat.prims[i]))).collect();
+    for &i in &v.prims {
+        let Shape::Arc { c, r, full: true, .. } = &flat.prims[i].shape else { continue };
+        if *r < 1.5 * scale || *r > 9.0 * scale { continue; }
+        let Some(label) = labels.iter().find(|(p, _)| dist(*p, *c) < r * 0.9).map(|x| x.1.to_owned()) else { continue };
+        if super::prim::inside([walls_box[0] + 10.0, walls_box[1] + 10.0, walls_box[2] - 10.0, walls_box[3] - 10.0], *c) { continue; }
+        // the leader: a line starting at the circle, pointing away from it, in a wall direction
+        let mut leader: Option<(usize, P, P)> = None;
+        for &j in &lines_all {
+            let Shape::Line { a, b } = &flat.prims[j].shape else { continue };
+            for (near, far) in [(*a, *b), (*b, *a)] {
+                if (dist(near, *c) - r).abs() < r * 0.25 && dist(far, *c) > r * 1.5 { leader = Some((j, near, far)); }
+            }
+            if leader.is_some() { break; }
+        }
+        let (axis, pos, a, b, prim) = match leader {
+            Some((j, near, far)) => {
+                let vertical = (far[0] - near[0]).abs() < (far[1] - near[1]).abs();
+                if vertical { ('X', c[0], *c, far, j) } else { ('Y', c[1], *c, far, j) }
+            }
+            None => {
+                let below_above = c[1] < walls_box[1] || c[1] > walls_box[3];
+                if below_above { ('X', c[0], *c, [c[0], (walls_box[1] + walls_box[3]) / 2.0], i) } else { ('Y', c[1], *c, [(walls_box[0] + walls_box[2]) / 2.0, c[1]], i) }
+            }
+        };
+        if grid.iter().any(|g| g.axis == axis && (g.pos - pos).abs() < 5.0) { continue; }
+        grid.push(GridLine { axis, pos, a, b, label: Some(label), prim });
+    }
+    for (d, f) in frames.iter().enumerate().take(2) {
+        let extent = { let c = [[walls_box[0], walls_box[1]], [walls_box[2], walls_box[1]], [walls_box[2], walls_box[3]], [walls_box[0], walls_box[3]]].map(|p| f.to(p).0); c.iter().copied().fold(f64::MIN, f64::max) - c.iter().copied().fold(f64::MAX, f64::min) };
+        let cand: Vec<usize> = v.prims.iter().copied().filter(|&i| { let p = &flat.prims[i]; matches!(p.shape, Shape::Line { .. }) && ((4..=8).contains(&p.style) || ["grid", "aux-grid"].contains(&role_of(p))) }).collect();
+        for s in segs(flat, &cand, dirs[d], *f, extent * 0.6) {
+            let (a, b) = (f.from(s.t0, s.o), f.from(s.t1, s.o));
+            let horizontal = f.c.abs() >= f.s.abs();
+            let (axis, pos) = if horizontal { ('Y', (a[1] + b[1]) / 2.0) } else { ('X', (a[0] + b[0]) / 2.0) };
+            match grid.iter_mut().find(|g| g.axis == axis && (g.pos - pos).abs() < 5.0) {
+                Some(g) => { g.a = a; g.b = b; g.prim = s.prim; }
+                None => grid.push(GridLine { axis, pos, a, b, label: None, prim: s.prim }),
+            }
+        }
+    }
+    grid.sort_by(|a, b| a.axis.cmp(&b.axis).then(a.pos.partial_cmp(&b.pos).unwrap()));
+
+    // dimensions: the stated value against the measured length
+    let mut dims = 0;
+    let mut dim_mismatch = Vec::new();
+    for &i in &v.prims {
+        let Shape::Dim { a, b, text, .. } = &flat.prims[i].shape else { continue };
+        dims += 1;
+        let digits: String = text.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+        if text.chars().any(|c| c.is_alphabetic()) { continue; }
+        if let Ok(val) = digits.parse::<f64>() { let m = dist(*a, *b); if (val - m).abs() > (m * 0.005).max(2.0) { dim_mismatch.push(DimCheck { prim: i, text: text.clone(), measured: m }); } }
+    }
+    let basis = if single_line { "single-line" } else { basis };
+    Plan { basis, walls, openings, rooms, stairs, grid, dims, dim_mismatch, loose_labels: loose, cell, labels_outside: outside }
+}

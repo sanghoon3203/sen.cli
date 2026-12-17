@@ -1,0 +1,243 @@
+//! Companion sheet drafting (`clone` or `blank` with optional extracted building geometry).
+
+use crate::draft::apply_ops_bytes;
+use sen_codec::builder::blank_jww;
+use sen_codec::record::Rec;
+use sen_core::error::{fail_with, R};
+use sen_core::fsx::{self, sha256_hex};
+use sen_core::json::{Obj, Value};
+use sen_understand::ir::build_building_ir;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompanionMode {
+    Clone,
+    Blank,
+}
+
+impl CompanionMode {
+    pub fn parse(s: &str) -> R<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "clone" => Ok(CompanionMode::Clone),
+            "blank" => Ok(CompanionMode::Blank),
+            _ => fail_with("E_CLI_USAGE", format!("unknown companion mode: {s} (expected clone or blank)")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CompanionMode::Clone => "clone",
+            CompanionMode::Blank => "blank",
+        }
+    }
+}
+
+fn line_op(layer: &str, a: [f64; 2], b: [f64; 2], color: i64, style: i64) -> Value {
+    Obj::new()
+        .with("op", "add")
+        .with("tempId", Value::Null)
+        .with(
+            "entity",
+            Obj::new()
+                .with("kind", "line")
+                .with("layer", layer)
+                .with("start", Value::Arr(vec![a[0].into(), a[1].into()]))
+                .with("end", Value::Arr(vec![b[0].into(), b[1].into()]))
+                .with(
+                    "pen",
+                    Obj::new()
+                        .with("color", color)
+                        .with("style", style)
+                        .with("width", Value::Null),
+                ),
+        )
+        .into()
+}
+
+fn text_op(layer: &str, at: [f64; 2], text: &str, height: f64, color: i64) -> Value {
+    Obj::new()
+        .with("op", "add")
+        .with("tempId", Value::Null)
+        .with(
+            "entity",
+            Obj::new()
+                .with("kind", "text")
+                .with("layer", layer)
+                .with("at", Value::Arr(vec![at[0].into(), at[1].into()]))
+                .with("text", text)
+                .with("height", height)
+                .with("width", height)
+                .with("spacing", 0)
+                .with("angle", 0)
+                .with("style", Value::Null)
+                .with("color", color),
+        )
+        .into()
+}
+
+fn primary_scale(bytes: &[u8]) -> f64 {
+    if let Ok(doc) = sen_codec::decode(bytes, None) {
+        for g in 0..16 {
+            let s = doc.header.scale(g);
+            if s.is_finite() && s > 1.0 {
+                return s;
+            }
+        }
+    }
+    100.0
+}
+
+fn extract_base_ops(source_bytes: &[u8], file_name: Option<&str>) -> R<Vec<Value>> {
+    let ir = build_building_ir(source_bytes, file_name)?;
+    let mut ops = Vec::new();
+    let Some(views) = ir.get("views").and_then(Value::as_arr) else {
+        return Ok(ops);
+    };
+    for v in views {
+        let Some(el) = v.get("elements").filter(|x| !x.is_null()) else {
+            continue;
+        };
+        if let Some(grids) = el.get("grid").and_then(Value::as_arr) {
+            for g in grids {
+                if let (Some(a), Some(b)) = (g.get("a").and_then(Value::as_arr), g.get("b").and_then(Value::as_arr)) {
+                    if a.len() == 2 && b.len() == 2 {
+                        let pa = [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)];
+                        let pb = [b[0].as_f64().unwrap_or(0.0), b[1].as_f64().unwrap_or(0.0)];
+                        if (pa[0] - pb[0]).abs() > 1e-3 || (pa[1] - pb[1]).abs() > 1e-3 {
+                            ops.push(line_op("0:0", pa, pb, 9, 9));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rooms) = el.get("rooms").and_then(Value::as_arr) {
+            for r in rooms {
+                let mut pts: Vec<[f64; 2]> = Vec::new();
+                if let Some(poly) = r.get("polygon").and_then(Value::as_arr) {
+                    for p in poly {
+                        if let Some(arr) = p.as_arr() {
+                            if arr.len() == 2 {
+                                pts.push([arr[0].as_f64().unwrap_or(0.0), arr[1].as_f64().unwrap_or(0.0)]);
+                            }
+                        }
+                    }
+                }
+                if pts.len() >= 3 {
+                    for i in 0..pts.len() {
+                        let a = pts[i];
+                        let b = pts[(i + 1) % pts.len()];
+                        if (a[0] - b[0]).abs() > 1e-3 || (a[1] - b[1]).abs() > 1e-3 {
+                            ops.push(line_op("0:1", a, b, 2, 1));
+                        }
+                    }
+                }
+                if let Some(bb) = r.get("bbox").and_then(Value::as_arr) {
+                    if bb.len() == 4 {
+                        let cx = (bb[0].as_f64().unwrap_or(0.0) + bb[2].as_f64().unwrap_or(0.0)) / 2.0;
+                        let cy = (bb[1].as_f64().unwrap_or(0.0) + bb[3].as_f64().unwrap_or(0.0)) / 2.0;
+                        let label = r
+                            .get("names")
+                            .and_then(Value::as_arr)
+                            .and_then(|ns| ns.first())
+                            .and_then(Value::as_str)
+                            .unwrap_or("Room");
+                        ops.push(text_op("0:2", [cx, cy], label, 3.0, 2));
+                    }
+                }
+            }
+        }
+    }
+    Ok(ops)
+}
+
+pub struct CompanionResult {
+    pub bytes: Vec<u8>,
+    pub entities: usize,
+    pub ops_applied: usize,
+    pub source_hash: String,
+    pub output_hash: String,
+}
+
+pub fn create_companion_bytes(
+    source_bytes: &[u8],
+    file_name: Option<&str>,
+    mode: CompanionMode,
+    extract_base: bool,
+    title: Option<&str>,
+    extra_ops: &[Value],
+) -> R<CompanionResult> {
+    let source_hash = sha256_hex(source_bytes);
+    let mut ops: Vec<Value> = Vec::new();
+    let mut base_bytes = match mode {
+        CompanionMode::Clone => source_bytes.to_vec(),
+        CompanionMode::Blank => {
+            let scale = primary_scale(source_bytes);
+            if extract_base {
+                ops.extend(extract_base_ops(source_bytes, file_name)?);
+            }
+            blank_jww(700, scale)
+        }
+    };
+
+    if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+        if mode == CompanionMode::Clone {
+            let doc = sen_codec::decode(&base_bytes, None)?;
+            if let Some(title_ent) = doc.entities.iter().find(|e| {
+                matches!(&e.rec, Rec::Moji(m) if m.text.text.contains("平面図") || m.text.text.contains("ブロック割図") || m.text.text.contains("図"))
+            }) {
+                let mut set = Obj::new();
+                for k in ["start", "end", "at", "center", "radius", "startAngle", "sweepAngle", "text", "height", "width", "angle"] {
+                    set.set(k, Value::Null);
+                }
+                set.set("text", t);
+                ops.push(Obj::new().with("op", "modify").with("id", title_ent.id.as_str()).with("set", set).into());
+            } else {
+                ops.push(text_op("0:2", [0.0, 0.0], t, 4.0, 2));
+            }
+        } else {
+            ops.push(text_op("0:2", [0.0, 0.0], t, 4.0, 2));
+        }
+    }
+
+    ops.extend(extra_ops.iter().cloned());
+    let ops_applied = ops.len();
+    let (out_bytes, count) = apply_ops_bytes(&base_bytes, &ops, "sen companion")?;
+    base_bytes = out_bytes;
+    let output_hash = sha256_hex(&base_bytes);
+    Ok(CompanionResult {
+        bytes: base_bytes,
+        entities: count,
+        ops_applied,
+        source_hash,
+        output_hash,
+    })
+}
+
+pub fn create_companion_file(
+    file: &str,
+    out: &str,
+    mode: CompanionMode,
+    extract_base: bool,
+    title: Option<&str>,
+    extra_ops: &[Value],
+) -> R<Value> {
+    let input = fsx::realpath(&fsx::jww_path(file)?)?;
+    let target = fsx::jww_path(out)?;
+    if target == input {
+        return fail_with("E_OUTPUT_PATH", "never overwrite the input drawing");
+    }
+    let bytes = fsx::read(&fsx::path_buf(&input))?;
+    let res = create_companion_bytes(&bytes, Some(&input), mode, extract_base, title, extra_ops)?;
+    fsx::write_new(&fsx::path_buf(&target), &res.bytes)?;
+    Ok(Obj::new()
+        .with("schema", "sen-companion/1")
+        .with("input", input)
+        .with("out", target)
+        .with("mode", mode.as_str())
+        .with("extractBase", extract_base)
+        .with("sourceHash", res.source_hash)
+        .with("outputHash", res.output_hash)
+        .with("opsApplied", res.ops_applied)
+        .with("entities", res.entities)
+        .with("verifiedLevels", Value::Arr(vec!["L1".into(), "L2".into(), "codec-reread".into()]))
+        .into())
+}

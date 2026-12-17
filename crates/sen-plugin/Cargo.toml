@@ -1,0 +1,10 @@
+[package]
+name = "sen-plugin"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sen-core = { path = "../sen-core" }
+sen-codec = { path = "../sen-codec" }
+sen-understand = { path = "../sen-understand" }
+sen-engine = { path = "../sen-engine" }

@@ -1,0 +1,9 @@
+[package]
+name = "sen-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sha2.workspace = true
+unicode-normalization.workspace = true
+libm.workspace = true

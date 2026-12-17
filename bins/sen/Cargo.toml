@@ -1,0 +1,15 @@
+[package]
+name = "sen"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sen"
+path = "src/main.rs"
+
+[dependencies]
+sen-core = { path = "../../crates/sen-core" }
+sen-codec = { path = "../../crates/sen-codec" }
+sen-understand = { path = "../../crates/sen-understand" }
+sen-engine = { path = "../../crates/sen-engine" }
+sen-plugin = { path = "../../crates/sen-plugin" }

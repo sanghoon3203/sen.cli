@@ -1,0 +1,9 @@
+[package]
+name = "sen-understand"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sen-core = { path = "../sen-core" }
+sen-codec = { path = "../sen-codec" }
+unicode-normalization.workspace = true

@@ -1,0 +1,27 @@
+# `sen.cli` 아키텍처 설계
+
+## 1. 핵심 원칙: Dual-Track Lossless Architecture
+
+건축 CAD(특히 Jw_cad `.jww` / `.jwc`)는 단순 기하 좌표 집합이 아니라 헤더 설정, 레이어/그룹 축척, 블록 정의, 펜 테이블, 특수 제어 문자가 결합된 바이너리 문서입니다. 이를 단순 평면 좌표로 변환했다가 다시 저장하면 원본 구조가 손실됩니다.
+
+따라서 `sen.cli`는 읽기와 쓰기를 **이원화(Dual-Track)** 합니다:
+1. **쓰기/편집 트랙 (`sen-codec` + `sen-engine`)**: 원본 바이너리의 헤더와 미수정 레코드 슬라이스(`Span`)를 그대로 유지하고, 변경되거나 추가된 엔티티만 L1(스키마) + L2(독립 플래너 교차 검증) + 재디코드(`count_entities`)를 거쳐 패치합니다. 원본 파일 덮어쓰기는 `fsx::write_new(create_new)`로 원천 차단됩니다.
+2. **이해/질의 트랙 (`sen-understand`)**: 코덱이 디코딩한 문서를 모델 밀리미터(`model-mm`) 좌표계로 투영해 뷰 분리, 레이어 역할, 벽/방/개구부/그리드/단면 레벨, 그리고 플러그인·AI 에이전트 공용 **`Building IR (sen-building-ir/1)`** 을 생성합니다.
+
+---
+
+## 2. 3대 핵심 워크플로우
+
+### A. 추가 도면 작성 (`sen-engine::companion`)
+- **`clone` 모드**: 원본 `.jww`의 헤더·블록·기하를 보존한 사본 위에 제목 변경, 주석 추가, 신규 레이어 작도를 수행합니다.
+- **`blank` 모드 (`--extract-base`)**: `sen_codec::builder::blank_jww`로 원본의 주 축척을 승계한 깨끗한 `.jww`를 생성하고, `sen-understand`가 추출한 방 폴리곤(`0:1`), 실명(`0:2`), 그리드(`0:0`)를 자동 작도해 **블록즈케·설비 배치용 바탕 도면**을 즉시 만들어냅니다.
+
+### B. 시뮬레이션 결과 기반 자동 작도 루핑 (`sen-plugin::run_loop`)
+1. 현재 작업 중인 `.jww` 바이트에서 `sen-building-ir/1` 생성
+2. 외부 플러그인 프로세스에 JSON 요청(`sen-plugin-request/1`) 전달
+3. 플러그인이 계산 결과(`results`)와 도면 수정 명령(`draftOps`) 반환
+4. `sen-engine`이 `draftOps`를 L1/L2 검증 후 도면에 반영(`working_bytes` 갱신)
+5. `converged: false`이면 갱신된 도면에서 다시 `Building IR`을 뽑아 다음 회차 반복, `converged: true`이면 최종 `.jww`·추가 도면(`companionSheets`)·결과 리포트 JSON 확정
+
+### C. AI 에이전트 연동 (`sen mcp` & `sen query`)
+- Node.js나 외부 호스트 브리지 없이 순수 Rust stdio JSON-RPC 2.0 MCP 서버(`sen mcp`)로 `sen_inspect`, `sen_understand`, `sen_query`, `sen_draft`, `sen_companion`, `sen_loop`를 직접 제공합니다.
