@@ -166,13 +166,14 @@ pub fn create_companion_bytes(
     extra_ops: &[Value],
 ) -> R<CompanionResult> {
     let source_hash = sha256_hex(source_bytes);
+    let norm = sen_codec::jwc::normalize_to_jww_cow(source_bytes)?;
     let mut ops: Vec<Value> = Vec::new();
     let mut base_bytes = match mode {
-        CompanionMode::Clone => source_bytes.to_vec(),
+        CompanionMode::Clone => norm.as_ref().to_vec(),
         CompanionMode::Blank => {
-            let scale = primary_scale(source_bytes);
+            let scale = primary_scale(&norm);
             if extract_base {
-                ops.extend(extract_base_ops(source_bytes, file_name)?);
+                ops.extend(extract_base_ops(&norm, file_name)?);
             }
             blank_jww(700, scale)
         }
@@ -220,14 +221,16 @@ pub fn create_companion_file(
     title: Option<&str>,
     extra_ops: &[Value],
 ) -> R<Value> {
-    let input = fsx::realpath(&fsx::jww_path(file)?)?;
-    let target = fsx::jww_path(out)?;
+    let input = fsx::realpath(&fsx::cad_path(file)?)?;
+    let target = fsx::cad_path(out)?;
     if target == input {
         return fail_with("E_OUTPUT_PATH", "never overwrite the input drawing");
     }
     let bytes = fsx::read(&fsx::path_buf(&input))?;
     let res = create_companion_bytes(&bytes, Some(&input), mode, extract_base, title, extra_ops)?;
-    fsx::write_new(&fsx::path_buf(&target), &res.bytes)?;
+    let out_bytes = sen_codec::jwc::encode_jww_for_target(&res.bytes, &target)?;
+    let out_hash = sha256_hex(&out_bytes);
+    fsx::write_new(&fsx::path_buf(&target), &out_bytes)?;
     Ok(Obj::new()
         .with("schema", "sen-companion/1")
         .with("input", input)
@@ -235,7 +238,7 @@ pub fn create_companion_file(
         .with("mode", mode.as_str())
         .with("extractBase", extract_base)
         .with("sourceHash", res.source_hash)
-        .with("outputHash", res.output_hash)
+        .with("outputHash", out_hash)
         .with("opsApplied", res.ops_applied)
         .with("entities", res.entities)
         .with("verifiedLevels", Value::Arr(vec!["L1".into(), "L2".into(), "codec-reread".into()]))

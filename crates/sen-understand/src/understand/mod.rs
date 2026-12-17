@@ -128,7 +128,8 @@ fn render_view(m: &Model, i: usize, args: &Obj) -> R<(String, String)> {
 /// `understand <file> --out view.svg`: one view as an image with the recognised elements and their refs drawn over it, for a
 /// person or a vision model to check the reading. --data {"view":N} picks the view (default: the largest drawing).
 pub fn render_file(bytes: &[u8], file_name: Option<&str>, args: &Obj) -> R<(String, String)> {
-    let doc = sen_codec::decode(bytes, None)?;
+    let norm = sen_codec::jwc::normalize_to_jww_cow(bytes)?;
+    let doc = sen_codec::decode(&norm, None)?;
     if let Some(p) = &doc.partial { return fail_with("E_JWW_CODEC_PARTIAL", &p.message); }
     let m = build(&doc, file_name);
     let i = match args.get("view") {
@@ -140,7 +141,10 @@ pub fn render_file(bytes: &[u8], file_name: Option<&str>, args: &Obj) -> R<(Stri
 
 /// `understand <file>`: the outline of the drawing (views, types, layer roles, blocks).
 pub fn outline(bytes: &[u8], file_name: Option<&str>, args: &Obj) -> R<Value> {
-    let doc = sen_codec::decode(bytes, None)?;
+    let fmt = sen_codec::jwc::detect_format(bytes)?;
+    let source_hash = sen_core::fsx::sha256_hex(bytes);
+    let norm = sen_codec::jwc::normalize_to_jww_cow(bytes)?;
+    let doc = sen_codec::decode(&norm, None)?;
     if std::env::var_os("SEN_TRACE").is_some() { eprintln!("decoded {}", doc.entities.len()); }
     if let Some(p) = &doc.partial { return fail_with("E_JWW_CODEC_PARTIAL", &p.message); }
     // {"nameHint":false}: judge the drawing by its content only (measurement)
@@ -175,7 +179,7 @@ pub fn outline(bytes: &[u8], file_name: Option<&str>, args: &Obj) -> R<Value> {
             .with("layers", layers)
             .with("blocks", view_blocks).with("elements", elements(&m, i)).into());
     }
-    Ok(Obj::new().with("schema", "sen-understand/1").with("sourceHash", sen_core::fsx::sha256_hex(bytes)).with("units", "model-mm")
+    Ok(Obj::new().with("schema", "sen-understand/1").with("format", fmt.as_str()).with("sourceHash", source_hash).with("units", "model-mm")
         .with("entityCount", doc.entities.len()).with("primitives", m.flat.prims.len()).with("truncated", m.flat.truncated).with("offSheet", m.off_sheet.len())
         .with("paper", m.flat.paper.map(|(name, b)| Value::from(Obj::new().with("size", name).with("box", boxv(b)))))
         .with("groups", Value::Arr(m.groups.iter().map(|g| Obj::new().with("group", format!("{:X}", g.group)).with("scale", g.scale).with("entityCount", g.count)

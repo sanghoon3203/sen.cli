@@ -9,7 +9,7 @@
 | 크레이트 / 바이너리 | 역할 |
 |---|---|
 | `crates/sen-core` | 크로스플랫폼 안전 파일 I/O(원본 덮어쓰기 차단), 에러, 결정론적 JSON/Math, 레이어 역할 매핑 |
-| `crates/sen-codec` | MFC `CArchive` 기반 `.jww` 무손실 디코더/인코더, `blank_jww` 생성기, `.jwc` (`JWC_DATA`) 컨테이너 라우터 |
+| `crates/sen-codec` | MFC `CArchive` 기반 `.jww` 무손실 디코더/인코더, MS-DOS `.jwc` (`jw_cad(c)data`: `2421B f32` / `2389B u16` 양 프로필) 레코드 단위 무손실 코덱 및 `.jwc ↔ .jww` 양방향 브리지 |
 | `crates/sen-understand` | 뷰 분리, 레이어 역할 추론, 벽·방·개구부·그리드·단면 높이 추출, SVG 증거 렌더러, 공간 질의 8종 및 통합 `Building IR (sen-building-ir/1)` |
 | `crates/sen-engine` | L1/L2 검증 트랜잭션 엔진, Patch v2/Jw 명령/단열 해치/리컬러 실행기, 추가 도면(`companion`: `clone` / `blank --extract-base`) 생성기 |
 | `crates/sen-plugin` | JSON-over-stdio 외부 플러그인 프로토콜(`sen-plugin-request/1` ↔ `sen-plugin-response/1`) 및 다회차 자동 작도 루프 오케스트레이터 |
@@ -35,6 +35,7 @@ cargo build --release
 2. **도면 이해 & 통합 `Building IR` / 시각 증거 SVG 생성**
    ```bash
    sen understand drawing.jww --ir building_ir.json --svg view.svg
+   sen understand legacy.jwc --ir legacy_ir.json --svg legacy.svg
    ```
 3. **AI 에이전트용 공간 질의**
    ```bash

@@ -8,11 +8,14 @@ use sen_core::fsx::sha256_hex;
 use sen_core::json::{Obj, Value};
 
 pub fn build_building_ir(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
-    let doc = sen_codec::decode(bytes, None)?;
+    let fmt = sen_codec::jwc::detect_format(bytes)?;
+    let source_hash = sha256_hex(bytes);
+    let norm = sen_codec::jwc::normalize_to_jww_cow(bytes)?;
+    let doc = sen_codec::decode(&norm, None)?;
     if let Some(p) = &doc.partial {
         return fail_with("E_JWW_CODEC_PARTIAL", &p.message);
     }
-    let outlined = understand::outline(bytes, file_name, &Obj::new())?;
+    let outlined = understand::outline(&norm, file_name, &Obj::new())?;
     let mut texts = Vec::new();
     for e in &doc.entities {
         if let Rec::Moji(m) = &e.rec {
@@ -73,7 +76,8 @@ pub fn build_building_ir(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
 
     Ok(Obj::new()
         .with("schema", "sen-building-ir/1")
-        .with("sourceHash", sha256_hex(bytes))
+        .with("format", fmt.as_str())
+        .with("sourceHash", source_hash)
         .with("fileName", file_name.map(Value::from).unwrap_or(Value::Null))
         .with("version", doc.version)
         .with("units", "model-mm")

@@ -128,11 +128,11 @@ fn help_json() -> Value {
             "commands",
             Value::Arr(vec![
                 "inspect <file.jww|file.jwc>".into(),
-                "understand <file.jww> [--svg <out.svg>] [--ir <out.json>] [--data <json|@file>]".into(),
-                "query <summary|objects|find_text|entities_in_box|entity_details|layer_summary|nearby|measure> <file.jww> [--data <json|@file>]".into(),
-                "draft <file.jww> --out <new.jww> --cmd <patch|jw|hatch.insulation|hatch.lines|pen.recolor> [--params <json|@file>]".into(),
-                "companion <file.jww> --out <new.jww> [--mode <clone|blank>] [--extract-base] [--title <text>] [--ops <json|@file>]".into(),
-                "loop <file.jww> --plugin <cmd> [--out <new.jww>] [--companion-dir <dir>] [--report <report.json>] [--params <json|@file>] [--max-iter <N>]".into(),
+                "understand <file.jww|file.jwc> [--svg <out.svg>] [--ir <out.json>] [--data <json|@file>]".into(),
+                "query <summary|objects|find_text|entities_in_box|entity_details|layer_summary|nearby|measure> <file.jww|file.jwc> [--data <json|@file>]".into(),
+                "draft <file.jww|file.jwc> --out <new.jww|new.jwc> --cmd <patch|jw|hatch.insulation|hatch.lines|pen.recolor> [--params <json|@file>]".into(),
+                "companion <file.jww|file.jwc> --out <new.jww|new.jwc> [--mode <clone|blank>] [--extract-base] [--title <text>] [--ops <json|@file>]".into(),
+                "loop <file.jww|file.jwc> --plugin <cmd> [--out <new.jww|new.jwc>] [--companion-dir <dir>] [--report <report.json>] [--params <json|@file>] [--max-iter <N>]".into(),
                 "mcp".into(),
                 "version".into(),
             ]),
@@ -151,7 +151,7 @@ pub fn cmd_inspect(file: &str) -> R<Value> {
 }
 
 pub fn cmd_understand(file: &str, svg_out: Option<&str>, ir_out: Option<&str>, data: &Obj) -> R<Value> {
-    let resolved = fsx::realpath(&fsx::jww_path(file)?)?;
+    let resolved = fsx::realpath(&fsx::cad_path(file)?)?;
     let bytes = fsx::read(&fsx::path_buf(&resolved))?;
     let name = Path::new(&resolved).file_name().and_then(|n| n.to_str());
     let mut res = understand::outline(&bytes, name, data)?;
@@ -181,7 +181,7 @@ pub fn cmd_understand(file: &str, svg_out: Option<&str>, ir_out: Option<&str>, d
 }
 
 pub fn cmd_query(subcmd: &str, file: &str, args: &Obj) -> R<Value> {
-    let resolved = fsx::realpath(&fsx::jww_path(file)?)?;
+    let resolved = fsx::realpath(&fsx::cad_path(file)?)?;
     let bytes = fsx::read(&fsx::path_buf(&resolved))?;
     query::read_local(&bytes, subcmd, args)
 }

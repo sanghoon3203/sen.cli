@@ -38,7 +38,7 @@ fn tools() -> Value {
         ),
         tool(
             "sen_understand",
-            "Extract architectural views, layers, walls, rooms, openings, grid lines, and Building IR from a .jww file.",
+            "Extract architectural views, layers, walls, rooms, openings, grid lines, and Building IR from a .jww or .jwc file.",
             schema(
                 Obj::new()
                     .with("file", ty("string"))
@@ -50,7 +50,7 @@ fn tools() -> Value {
         ),
         tool(
             "sen_query",
-            "Run deterministic spatial queries (summary, objects, find_text, entities_in_box, entity_details, layer_summary, nearby, measure) on a .jww file.",
+            "Run deterministic spatial queries (summary, objects, find_text, entities_in_box, entity_details, layer_summary, nearby, measure) on a .jww or .jwc file.",
             schema(
                 Obj::new()
                     .with("command", ty("string").with("enum", strs(&[
@@ -64,7 +64,7 @@ fn tools() -> Value {
         ),
         tool(
             "sen_draft",
-            "Apply ordered Patch v2 / Jw / hatch / recolor steps to a .jww and write a brand-new L1/L2-verified .jww copy.",
+            "Apply ordered Patch v2 / Jw / hatch / recolor steps to a .jww or .jwc and write a brand-new L1/L2-verified .jww or .jwc copy.",
             schema(
                 Obj::new()
                     .with("file", ty("string"))
@@ -75,7 +75,7 @@ fn tools() -> Value {
         ),
         tool(
             "sen_companion",
-            "Create a companion drawing (.jww) from an existing drawing in clone or blank mode (optionally auto-drafting extracted rooms & grid).",
+            "Create a companion drawing (.jww or .jwc) from an existing .jww/.jwc drawing in clone or blank mode (optionally auto-drafting extracted rooms & grid).",
             schema(
                 Obj::new()
                     .with("file", ty("string"))

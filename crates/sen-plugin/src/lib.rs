@@ -70,9 +70,9 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
     if cfg.max_iterations == 0 {
         return fail_with("E_CLI_USAGE", "max-iter must be >= 1");
     }
-    let input = fsx::realpath(&fsx::jww_path(cfg.input_file)?)?;
+    let input = fsx::realpath(&fsx::cad_path(cfg.input_file)?)?;
     if let Some(out) = cfg.out_jww {
-        let target = fsx::jww_path(out)?;
+        let target = fsx::cad_path(out)?;
         if target == input {
             return fail_with("E_OUTPUT_PATH", "never overwrite the input drawing");
         }
@@ -80,7 +80,7 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
 
     let source_bytes = fsx::read(&fsx::path_buf(&input))?;
     let source_hash = sha256_hex(&source_bytes);
-    let mut working_bytes = source_bytes;
+    let mut working_bytes = sen_codec::jwc::normalize_to_jww_cow(&source_bytes)?.into_owned();
     let file_name = Path::new(&input)
         .file_name()
         .and_then(|n| n.to_str())
@@ -155,9 +155,12 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
     }
 
     let mut out_written = Value::Null;
+    let mut final_output_hash = sha256_hex(&working_bytes);
     if let Some(out) = cfg.out_jww {
-        let target = fsx::jww_path(out)?;
-        fsx::write_new(&fsx::path_buf(&target), &working_bytes)?;
+        let target = fsx::cad_path(out)?;
+        let out_bytes = sen_codec::jwc::encode_jww_for_target(&working_bytes, &target)?;
+        final_output_hash = sha256_hex(&out_bytes);
+        fsx::write_new(&fsx::path_buf(&target), &out_bytes)?;
         out_written = Value::from(target);
     }
 
@@ -177,7 +180,8 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
                     .and_then(|n| n.to_str())
                     .ok_or_else(|| sen_core::error::Fail::with("E_PLUGIN_SCHEMA", "invalid companion name"))?;
                 let mut fname = safe_name.to_owned();
-                if !fname.to_ascii_lowercase().ends_with(".jww") {
+                let lower = fname.to_ascii_lowercase();
+                if !lower.ends_with(".jww") && !lower.ends_with(".jwc") {
                     fname.push_str(".jww");
                 }
                 let mode_str = item.get("mode").and_then(Value::as_str).unwrap_or("blank");
@@ -196,8 +200,10 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
                     title,
                     extra_ops,
                 )?;
+                let comp_bytes = sen_codec::jwc::encode_jww_for_target(&comp.bytes, &fname)?;
+                let comp_hash = sha256_hex(&comp_bytes);
                 let target_path = dir_path.join(&fname);
-                fsx::write_new(&target_path, &comp.bytes)?;
+                fsx::write_new(&target_path, &comp_bytes)?;
                 companions_written.push(
                     Obj::new()
                         .with("name", fname)
@@ -205,7 +211,7 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
                         .with("mode", mode.as_str())
                         .with("extractBase", extract_base)
                         .with("entities", comp.entities)
-                        .with("outputHash", comp.output_hash)
+                        .with("outputHash", comp_hash)
                         .into(),
                 );
             }
@@ -216,7 +222,7 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
         .with("schema", "sen-loop/1")
         .with("input", input)
         .with("sourceHash", source_hash)
-        .with("outputHash", sha256_hex(&working_bytes))
+        .with("outputHash", final_output_hash)
         .with("plugin", cfg.plugin_cmd)
         .with("converged", converged)
         .with("iterationCount", iterations_log.len())

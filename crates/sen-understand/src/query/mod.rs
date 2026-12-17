@@ -8,9 +8,10 @@ use sen_core::error::{fail_with, R};
 use sen_core::json::{Obj, Value};
 
 pub fn read_local(bytes: &[u8], command: &str, args: &Obj) -> R<Value> {
-    let doc = codec::decode(bytes, None)?;
-    if let Some(p) = &doc.partial { return fail_with("E_JWW_CODEC_PARTIAL", &p.message); }
     let hash = sen_core::fsx::sha256_hex(bytes);
+    let norm = codec::jwc::normalize_to_jww_cow(bytes)?;
+    let doc = codec::decode(&norm, None)?;
+    if let Some(p) = &doc.partial { return fail_with("E_JWW_CODEC_PARTIAL", &p.message); }
     // openDrawingReader builds the index before dispatch, including for objects.
     let index = geometry::Index::new(bytes, &doc, hash.clone())?;
     if command == "summary" {

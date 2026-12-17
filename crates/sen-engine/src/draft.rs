@@ -171,14 +171,16 @@ pub fn draft_file(file: &str, steps: &[DraftStep], out: Option<&str>) -> R<Value
     let Some(out) = out else {
         return fail("E_CLI_USAGE");
     };
-    let input = fsx::realpath(&fsx::jww_path(file)?)?;
-    let target = fsx::jww_path(out)?;
+    let input = fsx::realpath(&fsx::cad_path(file)?)?;
+    let target = fsx::cad_path(out)?;
     if target == input {
         return fail_with("E_OUTPUT_PATH", "never overwrite the input drawing");
     }
-    let bytes = measure("read", || fsx::read(&fsx::path_buf(&input)))?;
-    let source_hash = sha256_hex(&bytes);
-    let (output, done, count) = draft_bytes(&bytes, steps, &input)?;
+    let source_bytes = measure("read", || fsx::read(&fsx::path_buf(&input)))?;
+    let source_hash = sha256_hex(&source_bytes);
+    let norm = sen_codec::jwc::normalize_to_jww_cow(&source_bytes)?;
+    let (output_jww, done, count) = draft_bytes(&norm, steps, &input)?;
+    let output = sen_codec::jwc::encode_jww_for_target(&output_jww, &target)?;
     measure("write", || fsx::write_new(&fsx::path_buf(&target), &output))?;
     let output_hash = sha256_hex(&output);
     Ok(Obj::new()
