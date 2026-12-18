@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Production `sen loop` plugin orchestrating Envelope UA/etaAC + 2.5D Heating/Cooling Physics +
+2-Stage `床ガラリ` A/B/C Placement Recommendation + Multi-Page Automatic PDF Generation.
+
+Usage via `sen loop`:
+  sen loop 1f.jww --extra 2f.jwc --plugin "python3 plugins/sen_sim/cli_plugin.py" \\
+      --out out_sim.jww --companion-dir companions --report sim_report.json \\
+      --params '{"city":"札幌","mode":"both","pdfOut":"report.pdf","applyOption":"A"}'
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from sen_sim.pdf_report import generate_pdf_report
+from sen_sim.physics import extract_building_model, solve_scenario
+from sen_sim.recommender import build_stage1_companion_ops, build_stage2_draft_ops, recommend_grilles
+from sen_sim.uvalue import compute_envelope
+
+
+def _evaluate_review_gate(winter_res: dict[str, Any] | None, summer_res: dict[str, Any] | None) -> dict[str, Any]:
+    """Check designer confirmation gate (<20.0C habitable heating, >3.5C spread, >27.0C cooling)."""
+    reasons: list[str] = []
+    if winter_res:
+        if float(winter_res["habitableMinCoreC"]) < 20.0:
+            reasons.append(f"冬季居室最小温度 {winter_res['habitableMinCoreC']}℃ < 20.0℃")
+        if float(winter_res["habitableSpreadC"]) > 3.5:
+            reasons.append(f"冬季居室間温度差 {winter_res['habitableSpreadC']}℃ > 3.5℃")
+    if summer_res:
+        if float(summer_res["habitableMaxCoreC"]) > 27.0:
+            reasons.append(f"夏季居室最大温度 {summer_res['habitableMaxCoreC']}℃ > 27.0℃")
+    return {
+        "passed": len(reasons) == 0,
+        "requiresDesignerReview": len(reasons) > 0,
+        "reasons": reasons,
+    }
+
+
+def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
+    building_ir = req.get("building") or {}
+    params = req.get("params") or {}
+    iteration = int(req.get("iteration", 1))
+    mode = str(params.get("mode", "both")).lower()
+    apply_option = params.get("applyOption")
+
+    # 1. Envelope UA / etaAC / Insulation Grade / Sash audit
+    uval = compute_envelope(building_ir, params)
+
+    # 2. Extract 3D story model & story coordinate offsets back to source CAD
+    model = extract_building_model(building_ir, uval, params)
+    asm = building_ir.get("assembly") or {}
+    stories_meta = asm.get("stories") or [] if isinstance(asm, dict) else []
+    story_offsets: dict[str, list[float]] = {}
+    primary_source_files: set[str] = set()
+    src_base = os.path.basename(str(req.get("sourceFile") or ""))
+    for st in stories_meta:
+        sid = str(st.get("id", "1F"))
+        off = ((st.get("registration") or {}).get("offset")) or [0.0, 0.0]
+        story_offsets[sid] = [float(off[0]), float(off[1])]
+        sf = st.get("sourceFile")
+        if sf is None or os.path.basename(str(sf)) == src_base:
+            primary_source_files.add(sid)
+
+    multi_file = bool(stories_meta) and len(primary_source_files) < len(stories_meta)
+    target_story = next(iter(sorted(primary_source_files)), "1F") if multi_file else None
+
+    # 3. Initial Heating / Cooling simulations
+    run_heat = mode in ("both", "heating")
+    run_cool = mode in ("both", "cooling")
+    winter_base = solve_scenario(model, "heating", {}, params) if run_heat else None
+    summer_base = solve_scenario(model, "cooling", {}, params) if run_cool else None
+
+    # 4. 2.5D Sub-Zone A/B/C Floor Grille Recommendations
+    recs = recommend_grilles(model, winter_base or solve_scenario(model, "heating", {}, params), summer_base)
+
+    texts = [str(t.get("text") or "") for t in (building_ir.get("texts") or [])]
+    committed_grilles = [t for t in texts if "[床ガラリ-" in t]
+
+    draft_ops: list[dict[str, Any]] = []
+    companion_sheets: list[dict[str, Any]] = []
+    diagnostics = list(uval.get("diagnostics") or [])
+
+    if apply_option is None:
+        # Stage 1: Non-destructive recommendation & comparison sheet
+        stage = "Stage1_Recommend_ABC"
+        winter_final, summer_final = winter_base, summer_base
+        converged = True
+        comp_ops = build_stage1_companion_ops(model, winter_final, summer_final, recs, story_offsets, in_building_coords=len(stories_meta) > 1)
+        companion_sheets.append({
+            "name": "sim_recommend_abc.jww",
+            "mode": "overlay" if len(stories_meta) > 1 else "blank",
+            "extractBase": len(stories_meta) <= 1,
+            "title": "床ガラリ推奨配置(A/B/C)",
+            "ops": comp_ops if target_story is None else [op for op in comp_ops],
+        })
+        diagnostics.append({"level": "info", "message": f"Stage 1: {len(recs['rooms'])}室の床ガラリ候補A/B/Cを算出し推奨図面を発行しました"})
+    else:
+        # Stage 2: Designer selected Option A/B/C -> Pass 1 drafts grilles, Pass 2 verifies & emits final sheets
+        stage = f"Stage2_Applied_{apply_option}"
+        d_ops, chosen_xy = build_stage2_draft_ops(apply_option, recs, story_offsets, target_story=target_story)
+        winter_final = solve_scenario(model, "heating", chosen_xy, params) if run_heat else None
+        summer_final = solve_scenario(model, "cooling", chosen_xy, params) if run_cool else None
+
+        if iteration == 1 and not committed_grilles and d_ops:
+            converged = False
+            draft_ops = d_ops
+            diagnostics.append({"level": "info", "message": f"Stage 2 Pass 1: 選択案({apply_option})の床ガラリを {len(d_ops)} ops で作図中"})
+        else:
+            converged = True
+            if winter_final:
+                w_ops = build_stage1_companion_ops(model, winter_final, None, {"rooms": []}, story_offsets, in_building_coords=len(stories_meta) > 1)
+                companion_sheets.append({
+                    "name": "sim_heating.jww",
+                    "mode": "overlay" if len(stories_meta) > 1 else "blank",
+                    "extractBase": len(stories_meta) <= 1,
+                    "title": f"暖房SIM結果 ({uval['city']})",
+                    "ops": w_ops,
+                })
+            if summer_final:
+                c_ops = build_stage1_companion_ops(model, None, summer_final, {"rooms": []}, story_offsets, in_building_coords=len(stories_meta) > 1)
+                companion_sheets.append({
+                    "name": "sim_cooling.jww",
+                    "mode": "overlay" if len(stories_meta) > 1 else "blank",
+                    "extractBase": len(stories_meta) <= 1,
+                    "title": f"冷房SIM結果 ({uval['city']})",
+                    "ops": c_ops,
+                })
+            diagnostics.append({"level": "info", "message": f"Stage 2 Pass {iteration}: 作図済み床ガラリ({len(committed_grilles)}件)を検証し最終結果・図面を確定"})
+
+    review_gate = _evaluate_review_gate(winter_final, summer_final)
+    if review_gate["requiresDesignerReview"]:
+        diagnostics.append({"level": "warning", "code": "DESIGN_REVIEW_GATE", "message": "; ".join(review_gate["reasons"])})
+
+    pdf_written = None
+    pdf_out = params.get("pdfOut")
+    if pdf_out and converged:
+        pdf_written = generate_pdf_report(
+            str(pdf_out),
+            building_ir,
+            uval,
+            model,
+            winter_final,
+            summer_final,
+            recs,
+            stage,
+            review_gate,
+        )
+
+    return {
+        "schema": "sen-plugin-response/1",
+        "converged": converged,
+        "results": {
+            "stage": stage,
+            "uvalue": uval,
+            "uaValueWM2K": uval["uaValueWM2K"],
+            "etaAC": uval["etaAC"],
+            "heating": winter_final,
+            "cooling": summer_final,
+            "recommendations": recs,
+            "committedGrilles": committed_grilles,
+            "reviewGate": review_gate,
+            "pdfReport": pdf_written,
+        },
+        "draftOps": draft_ops,
+        "companionSheets": companion_sheets,
+        "diagnostics": diagnostics,
+    }
+
+
+def main() -> None:
+    req = json.load(sys.stdin)
+    resp = run_plugin(req)
+    json.dump(resp, sys.stdout, ensure_ascii=False)
+
+
+if __name__ == "__main__":
+    main()

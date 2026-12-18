@@ -61,6 +61,12 @@ cargo build --release
 
    # 2회차 시뮬레이션 결과 작도 루프 + 추가 도면(sim_overlay.jww) 동시 발행
    sen loop drawing.jww --plugin "python3 plugins/examples/sim_loop_plugin.py" --out out_sim.jww --companion-dir companions --report sim_report.json --max-iter 5
+
+   # [실전 2단 플러그인] 1단계: UA/ηAC + 난방/냉방 + 2.5D 床ガラリ 추천안(A/B/C) + PDF 자동 생성
+   sen loop 1f.jww --extra 2f.jwc --plugin "python3 plugins/sen_sim/cli_plugin.py" --companion-dir out_rec --params '{"city":"札幌","mode":"both","pdfOut":"out_rec/report.pdf"}'
+
+   # [실전 2단 플러그인] 2단계: 선택한 추천안(예: A) 확정 작도 → 재해석 검증 → 최종 .jww + .pdf 발행
+   sen loop 1f.jww --extra 2f.jwc --plugin "python3 plugins/sen_sim/cli_plugin.py" --out house_sim.jww --companion-dir out_final --params '{"city":"札幌","mode":"both","applyOption":"A","pdfOut":"out_final/final.pdf"}'
    ```
 6. **순수 Rust MCP 서버 구동**
    ```bash

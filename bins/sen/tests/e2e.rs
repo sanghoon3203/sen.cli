@@ -782,3 +782,97 @@ fn multifile_1f_jww_and_2f_jwc_assembly_and_uvalue_loop() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn sen_sim_stage1_recommend_and_stage2_apply_with_pdf() {
+    let dir = temp_dir("sen_sim_2stage");
+    let blank = blank_jww(700, 100.0);
+    let (mut ops_1f, ops_2f) = build_multistory_ops(Some([16000.0, 0.0]), Some(-12000.0));
+    ops_1f.extend(ops_2f);
+    let (sheet_bytes, _) = apply_ops_bytes(&blank, &ops_1f, "build L3 house for sen_sim").unwrap();
+
+    let src = dir.join("house_l3.jww");
+    std::fs::write(&src, &sheet_bytes).unwrap();
+    let plugin_path = repo_root().join("plugins/sen_sim/cli_plugin.py");
+    let cmd = format!(r#"python3 "{}""#, plugin_path.display());
+
+    // Stage 1: Non-destructive A/B/C grille recommendations + PDF report + companion sheet
+    let pdf1 = dir.join("stage1_report.pdf");
+    let cdir1 = dir.join("comp_stage1");
+    let rep1 = dir.join("rep1.json");
+    let res1 = run_loop(&LoopConfig {
+        input_file: src.to_str().unwrap(),
+        extra_files: &[],
+        plugin_cmd: &cmd,
+        out_jww: None,
+        companion_dir: Some(cdir1.to_str().unwrap()),
+        report_path: Some(rep1.to_str().unwrap()),
+        params: Obj::new()
+            .with("city", "札幌")
+            .with("mode", "both")
+            .with("pdfOut", pdf1.to_str().unwrap())
+            .into(),
+        max_iterations: 4,
+    })
+    .unwrap();
+    assert_eq!(res1.get("converged"), Some(&Value::Bool(true)));
+    assert_eq!(res1.get("iterationCount").and_then(Value::as_f64), Some(1.0));
+    let r1 = res1.get("results").unwrap();
+    assert!(r1.get("uaValueWM2K").and_then(Value::as_f64).unwrap_or(0.0) > 0.0);
+    assert!(r1.get("etaAC").and_then(Value::as_f64).unwrap_or(0.0) > 0.0);
+    assert!(r1.get("heating").and_then(|h| h.get("totalLoadW")).and_then(Value::as_f64).unwrap_or(0.0) > 0.0);
+    assert!(r1.get("cooling").and_then(|c| c.get("totalLoadW")).and_then(Value::as_f64).unwrap_or(0.0) < 0.0);
+    let rec_rooms = r1
+        .get("recommendations")
+        .and_then(|rc| rc.get("rooms"))
+        .and_then(Value::as_arr)
+        .unwrap();
+    assert!(!rec_rooms.is_empty(), "expected room recommendations");
+    assert_eq!(
+        rec_rooms[0]
+            .get("options")
+            .and_then(Value::as_arr)
+            .map(|o| o.len()),
+        Some(3)
+    );
+    assert!(cdir1.join("sim_recommend_abc.jww").exists());
+    let pdf1_bytes = std::fs::read(&pdf1).unwrap();
+    assert!(pdf1_bytes.starts_with(b"%PDF-"), "stage1.pdf must be a valid PDF");
+
+    // Stage 2: Designer selects Option A -> pass 1 drafts [床ガラリ-A], pass 2 verifies & emits PDF + sheets
+    let out2 = dir.join("house_stage2.jww");
+    let cdir2 = dir.join("comp_stage2");
+    let pdf2 = dir.join("stage2_report.pdf");
+    let res2 = run_loop(&LoopConfig {
+        input_file: src.to_str().unwrap(),
+        extra_files: &[],
+        plugin_cmd: &cmd,
+        out_jww: Some(out2.to_str().unwrap()),
+        companion_dir: Some(cdir2.to_str().unwrap()),
+        report_path: None,
+        params: Obj::new()
+            .with("city", "札幌")
+            .with("mode", "both")
+            .with("applyOption", "A")
+            .with("pdfOut", pdf2.to_str().unwrap())
+            .into(),
+        max_iterations: 4,
+    })
+    .unwrap();
+    assert_eq!(res2.get("converged"), Some(&Value::Bool(true)));
+    assert_eq!(res2.get("iterationCount").and_then(Value::as_f64), Some(2.0));
+    let committed = res2
+        .get("results")
+        .and_then(|r| r.get("committedGrilles"))
+        .and_then(Value::as_arr)
+        .unwrap();
+    assert!(!committed.is_empty(), "pass 2 must detect drafted [床ガラリ-A] labels");
+    assert!(out2.exists());
+    assert!(cdir2.join("sim_heating.jww").exists());
+    assert!(cdir2.join("sim_cooling.jww").exists());
+    let pdf2_bytes = std::fs::read(&pdf2).unwrap();
+    assert!(pdf2_bytes.starts_with(b"%PDF-"), "stage2.pdf must be a valid PDF");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

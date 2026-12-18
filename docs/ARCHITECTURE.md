@@ -28,5 +28,10 @@
 4. `sen-engine`이 `draftOps`를 L1/L2 검증 후 도면에 반영(`working_bytes` 갱신)
 5. `converged: false`이면 갱신된 도면에서 다시 `Building IR`을 뽑아 다음 회차 반복, `converged: true`이면 최종 `.jww`·추가 도면(`companionSheets`)·결과 리포트 JSON 확정
 
-### D. AI 에이전트 연동 (`sen mcp` & `sen query`)
+### D. 실전 물리·외피·PDF 플러그인 (`plugins/sen_sim/`)
+- **`uvalue.py`**: JIS 45종 단열재 `λ`·목조 열교비(`在来 83/17`, `2×4 77/23`)·창호 코드 디코딩 기반 `UA`, `ηAC`, 지역별 `断熱等級(4~7)` 산출.
+- **`physics.py`**: 다층 부력·압력(Newton-Raphson) ↔ 열평형 연성 해법(동계 난방 + 하계 일사/SHF 클램프/바닥하 결로 가드) + 실별 **2.5D Sub-Zone(`Perimeter` / `Core-Lower` / `Core-Upper`)** 분할로 `床ガラリ` 좌표에 따른 쇼트서킷·콜드드래프트 변화를 계산.
+- **`recommender.py` & `pdf_report.py`**: 1단계 비파괴 추천안(`A/B/C`) 비교 시트 및 2페이지 A3 PDF 자동 생성 → 2단계 설계자 선택안(`applyOption`) 확정 작도 루프 수행.
+
+### E. AI 에이전트 연동 (`sen mcp` & `sen query`)
 - Node.js나 외부 호스트 브리지 없이 순수 Rust stdio JSON-RPC 2.0 MCP 서버(`sen mcp`)로 `sen_inspect`, `sen_understand`, `sen_query`, `sen_draft`, `sen_companion`, `sen_loop`를 직접 제공합니다.
