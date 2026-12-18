@@ -6,6 +6,7 @@
 //! (`基礎床`, `下屋屋根`, `最上階天井`, `オーバーハング床`, `N/E/S/W 外壁・開口`), and checking
 //! Japanese wood-frame structural wall directness (`上下階壁直下率`).
 
+use super::foundation::{analyze_foundation, FoundationAnalysis};
 use super::grid::{GridAxis, ModuleGrid};
 use super::plan::{plan, Plan};
 use super::prim::{dist, union, Flat, Shape, B, P};
@@ -51,10 +52,62 @@ pub struct RegisteredWall {
 pub struct RegisteredOpening {
     pub ref_id: String,
     pub kind: &'static str,
+    pub door_subtype: &'static str,
+    pub sash_code: Option<String>,
+    pub is_entrance_door: bool,
+    pub orientation: &'static str,
+    pub owner_room_ref: Option<String>,
     pub at: P,
     pub width: f64,
     pub exterior: bool,
     pub walls: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RegisteredOpenBoundary {
+    pub room_a_ref: String,
+    pub room_b_ref: String,
+    pub width_mm: f64,
+    pub at: P,
+    pub transom_drop_mm: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RegisteredChase {
+    pub ref_id: String,
+    pub kind: &'static str,
+    pub at: P,
+    pub bbox: B,
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    pub stud_count: usize,
+    pub pipe_deduction_m2: f64,
+    pub net_area_m2: f64,
+    pub pass_008: bool,
+    pub touches_exterior: bool,
+    pub room_ref: Option<String>,
+    pub hidden_zone_kind: &'static str,
+    pub straight_vertical: bool,
+    pub loss_factor: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RegisteredStair {
+    pub steps: usize,
+    pub pitch_mm: f64,
+    pub width_mm: f64,
+    pub bbox: B,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SectionSummary {
+    pub has_section_view: bool,
+    pub sill_height_mm: Option<f64>,
+    pub inter_floor_mm: Option<f64>,
+    pub eave_level_mm: Option<f64>,
+    pub exhaust_tower_m: Option<f64>,
+    pub eave_overhang_mm: Option<f64>,
+    pub roof_pitch_rise_per_10: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -67,14 +120,19 @@ pub struct StoryAssembly {
     pub scale: f64,
     pub elevation_fl_mm: Option<f64>,
     pub story_height_mm: Option<f64>,
+    pub wall_height_m: f64,
     pub ceiling_height_mm: f64,
     pub ch_source: &'static str,
+    pub north_angle_deg: Option<f64>,
     pub registration: RegistrationInfo,
     pub module_grid: ModuleGrid,
     pub axes_x: Vec<GridAxis>,
     pub axes_y: Vec<GridAxis>,
     pub walls: Vec<RegisteredWall>,
     pub openings: Vec<RegisteredOpening>,
+    pub open_boundaries: Vec<RegisteredOpenBoundary>,
+    pub chases: Vec<RegisteredChase>,
+    pub stairs: Vec<RegisteredStair>,
     pub rooms: Vec<RegisteredRoom>,
     pub stair_boxes: Vec<B>,
     pub floor_area_m2: f64,
@@ -108,10 +166,14 @@ pub struct EnvelopeSummary {
     pub foundation_area_m2: f64,
     pub lower_roof_area_m2: f64,
     pub upper_roof_area_m2: f64,
+    pub projected_roof_area_m2: f64,
+    pub roof_slope_factor: f64,
     pub overhang_floor_area_m2: f64,
     pub total_roof_ceiling_area_m2: f64,
     pub total_conditioned_floor_area_m2: f64,
     pub total_conditioned_volume_m3: f64,
+    pub entrance_door_area_m2: f64,
+    pub entrance_door_orientation: &'static str,
     pub by_orientation: BTreeMap<&'static str, OrientationWallStats>,
 }
 
@@ -132,6 +194,8 @@ pub struct BuildingAssembly {
     pub module_mm: f64,
     pub half_module_mm: f64,
     pub alignment_basis: &'static str,
+    pub section_summary: SectionSummary,
+    pub foundation: Option<FoundationAnalysis>,
     pub stories: Vec<StoryAssembly>,
     pub vertical_links: Vec<VerticalLink>,
     pub envelope: EnvelopeSummary,
@@ -222,6 +286,7 @@ fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>, has_habitable:
 
 struct PlanSnapshot<'a> {
     source_file: Option<&'a str>,
+    model: &'a Model,
     view_idx: usize,
     view: &'a View,
     plan: Plan,
@@ -231,6 +296,39 @@ struct PlanSnapshot<'a> {
     explicit_story: bool,
     has_entry: bool,
     ch_note_mm: Option<f64>,
+}
+
+fn outward_orientation(vec: [f64; 2], north_angle_deg: Option<f64>) -> &'static str {
+    // north_angle_deg = 90.0 means +Y is North (default). Rotate vector to true-North frame.
+    let rot_rad = (90.0 - north_angle_deg.unwrap_or(90.0)).to_radians();
+    let (c, s) = (rot_rad.cos(), rot_rad.sin());
+    let vx = vec[0] * c - vec[1] * s;
+    let vy = vec[0] * s + vec[1] * c;
+    let ang = vy.atan2(vx).to_degrees(); // 90=N, 0=E, -90=S, +-180=W
+    let cw_from_n = ((90.0 - ang) % 360.0 + 360.0) % 360.0;
+    if cw_from_n < 22.5 || cw_from_n >= 337.5 {
+        "N"
+    } else if cw_from_n < 67.5 {
+        "NE"
+    } else if cw_from_n < 112.5 {
+        "E"
+    } else if cw_from_n < 157.5 {
+        "SE"
+    } else if cw_from_n < 202.5 {
+        "S"
+    } else if cw_from_n < 247.5 {
+        "SW"
+    } else if cw_from_n < 292.5 {
+        "W"
+    } else {
+        "NW"
+    }
+}
+
+fn bbox_overlap_area_m2(a: B, b: B) -> f64 {
+    let ox = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let oy = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    (ox * oy) / 1.0e6
 }
 
 fn snap_to_half(val: f64, phase: f64, half: f64) -> f64 {
@@ -442,9 +540,19 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             }
             match v.kind {
                 "plan" | "foundation" => {
+                    let fname_is_fnd = src_file.is_some_and(|n| n.contains("基礎"));
+                    if v.kind == "foundation" && !v.on_paper && !fname_is_fnd {
+                        continue;
+                    }
                     let pl = plan(&model.flat, v, &model.roles[vi]);
                     if pl.rooms.is_empty() && (!v.on_paper || pl.walls.len() < 4) {
                         continue;
+                    }
+                    if v.kind == "foundation" {
+                        let fnd_area: f64 = pl.rooms.iter().map(|r| r.area).sum();
+                        if fnd_area < 12.0 && !fname_is_fnd {
+                            continue;
+                        }
                     }
                     let has_habitable = pl.rooms.iter().any(|r| r.zone_kind == "habitable");
                     let (sid, skind, sord, explicit_story) = detect_story(&model.flat, v, *src_file, has_habitable);
@@ -456,6 +564,7 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                         .map(|n| n.ch_mm);
                     snaps.push(PlanSnapshot {
                         source_file: *src_file,
+                        model,
                         view_idx: vi,
                         view: v,
                         plan: pl,
@@ -541,10 +650,14 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
         keep
     });
 
-    // Aggregate Z levels & section CH notes
+    // Aggregate Z levels, section CH notes, exhaust tower, eaves, sill & roof pitch
     let mut fl_by_story: HashMap<String, f64> = HashMap::new();
     let mut sec_ch_all: Vec<(Option<String>, f64)> = Vec::new();
+    let mut sec_summary = SectionSummary::default();
     for sec in &sections {
+        if !sec.levels.is_empty() {
+            sec_summary.has_section_view = true;
+        }
         for lvl in &sec.levels {
             let z = lvl.stated.or(lvl.measured);
             if let Some(zv) = z {
@@ -553,9 +666,22 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                     "2FL" => { fl_by_story.entry("2F".to_owned()).or_insert(zv); }
                     "3FL" => { fl_by_story.entry("3F".to_owned()).or_insert(zv); }
                     "基礎天端" => { fl_by_story.entry("FND".to_owned()).or_insert(zv); }
+                    "軒高" => { sec_summary.eave_level_mm.get_or_insert(zv); }
                     _ => {}
                 }
             }
+        }
+        if sec_summary.sill_height_mm.is_none() {
+            sec_summary.sill_height_mm = sec.sill_height_mm;
+        }
+        if sec_summary.exhaust_tower_m.is_none() {
+            sec_summary.exhaust_tower_m = sec.exhaust_tower_m;
+        }
+        if sec_summary.eave_overhang_mm.is_none() {
+            sec_summary.eave_overhang_mm = sec.eave_overhang_mm;
+        }
+        if sec_summary.roof_pitch_rise_per_10.is_none() {
+            sec_summary.roof_pitch_rise_per_10 = sec.pitches.first().map(|p| p.rise_per_10);
         }
         for cn in &sec.ceiling_heights {
             sec_ch_all.push((cn.story.clone(), cn.ch_mm));
@@ -568,6 +694,24 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
     let z_1f = *fl_by_story.get("1F").unwrap_or(&500.0);
     let z_2f = *fl_by_story.get("2F").unwrap_or(&(z_1f + 2850.0));
     let z_3f = *fl_by_story.get("3F").unwrap_or(&(z_2f + 2800.0));
+    if sec_summary.sill_height_mm.is_none() {
+        if let Some(zfnd) = fl_by_story.get("FND") {
+            let diff = z_1f - zfnd;
+            if (50.0..=400.0).contains(&diff) {
+                sec_summary.sill_height_mm = Some(r0(diff));
+            }
+        }
+    }
+    let ch1_est = sec_ch_all
+        .iter()
+        .find(|(st, _)| st.as_deref() == Some("1F"))
+        .or_else(|| sec_ch_all.first())
+        .map(|(_, v)| *v)
+        .unwrap_or(2400.0);
+    if fl_by_story.contains_key("2F") {
+        let inter = (z_2f - z_1f - ch1_est).clamp(200.0, 900.0);
+        sec_summary.inter_floor_mm = Some(r0(inter));
+    }
     let z_attic = snaps
         .iter()
         .filter(|s| s.story_kind == "floor")
@@ -645,6 +789,8 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
     )
     .unwrap_or_else(|| shift_box(snaps[datum_idx].view.bbox, datum_offset[0], datum_offset[1]));
 
+    let has_upper_floor = snaps.iter().any(|s| s.story_kind == "floor" && s.story_order >= 2);
+    let mut foundation: Option<FoundationAnalysis> = None;
     let mut stories = Vec::with_capacity(snaps.len());
     for (idx, sn) in snaps.iter().enumerate() {
         let reg = if idx == datum_idx {
@@ -872,15 +1018,126 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             .openings
             .iter()
             .enumerate()
-            .map(|(i, o)| RegisteredOpening {
-                ref_id: format!("{}:opening:{}", sn.story_id, i + 1),
-                kind: o.kind,
-                at: [o.at[0] + dx, o.at[1] + dy],
-                width: o.width,
-                exterior: o.exterior,
-                walls: o.walls.clone(),
+            .map(|(i, o)| {
+                let owner_room_ref = o
+                    .sides
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&ri| sn.plan.rooms.get(ri).is_some_and(|r| r.zone_kind != "exterior"))
+                    .map(|ri| format!("{}:room:{}", sn.story_id, ri + 1))
+                    .next();
+                let scx = (sn.view.bbox[0] + sn.view.bbox[2]) / 2.0;
+                let scy = (sn.view.bbox[1] + sn.view.bbox[3]) / 2.0;
+                let out_vec = if let Some(&wi) = o.walls.first() {
+                    if let Some(w) = sn.plan.walls.get(wi) {
+                        let wdx = (w.b[0] - w.a[0]).abs();
+                        let wdy = (w.b[1] - w.a[1]).abs();
+                        if wdx >= wdy {
+                            [0.0, if o.at[1] >= scy { 1.0 } else { -1.0 }]
+                        } else {
+                            [if o.at[0] >= scx { 1.0 } else { -1.0 }, 0.0]
+                        }
+                    } else {
+                        [o.at[0] - scx, o.at[1] - scy]
+                    }
+                } else {
+                    [o.at[0] - scx, o.at[1] - scy]
+                };
+                let ori = outward_orientation(out_vec, sn.plan.north_angle_deg);
+                RegisteredOpening {
+                    ref_id: format!("{}:opening:{}", sn.story_id, i + 1),
+                    kind: o.kind,
+                    door_subtype: o.door_subtype,
+                    sash_code: o.sash_code.clone(),
+                    is_entrance_door: o.is_entrance_door,
+                    orientation: ori,
+                    owner_room_ref,
+                    at: [o.at[0] + dx, o.at[1] + dy],
+                    width: o.width,
+                    exterior: o.exterior,
+                    walls: o.walls.clone(),
+                }
             })
             .collect();
+
+        let open_boundaries: Vec<RegisteredOpenBoundary> = sn
+            .plan
+            .open_boundaries
+            .iter()
+            .map(|ob| RegisteredOpenBoundary {
+                room_a_ref: format!("{}:room:{}", sn.story_id, ob.room_a + 1),
+                room_b_ref: format!("{}:room:{}", sn.story_id, ob.room_b + 1),
+                width_mm: r0(ob.width_mm),
+                at: [ob.at[0] + dx, ob.at[1] + dy],
+                transom_drop_mm: r0(ob.transom_drop_mm),
+            })
+            .collect();
+
+        let chases: Vec<RegisteredChase> = sn
+            .plan
+            .chases
+            .iter()
+            .map(|ch| RegisteredChase {
+                ref_id: format!("{}:{}", sn.story_id, ch.ref_id),
+                kind: ch.kind,
+                at: [ch.at[0] + dx, ch.at[1] + dy],
+                bbox: shift_box(ch.bbox, dx, dy),
+                width_mm: ch.width_mm,
+                depth_mm: ch.depth_mm,
+                stud_count: ch.stud_count,
+                pipe_deduction_m2: ch.pipe_deduction_m2,
+                net_area_m2: ch.net_area_m2,
+                pass_008: ch.pass_008,
+                touches_exterior: ch.touches_exterior,
+                room_ref: ch.room_idx.map(|ri| format!("{}:room:{}", sn.story_id, ri + 1)),
+                hidden_zone_kind: ch.hidden_zone_kind,
+                straight_vertical: false,
+                loss_factor: 0.5,
+            })
+            .collect();
+
+        let stairs: Vec<RegisteredStair> = sn
+            .plan
+            .stairs
+            .iter()
+            .map(|st| RegisteredStair {
+                steps: st.steps,
+                pitch_mm: r0(st.pitch),
+                width_mm: r0(st.width),
+                bbox: shift_box(st.bbox, dx, dy),
+            })
+            .collect();
+
+        let sill_mm = sec_summary.sill_height_mm.unwrap_or(145.0);
+        let wall_height_m = match sn.story_id.as_str() {
+            "1F" => {
+                if has_upper_floor {
+                    r3(((z_2f - z_1f).max(ceiling_height_mm + 200.0) + sill_mm) / 1000.0)
+                } else {
+                    r3((ceiling_height_mm + sill_mm) / 1000.0)
+                }
+            }
+            "2F" => {
+                if let Some(ev) = sec_summary.eave_level_mm.filter(|&e| e > z_2f + 1800.0 && e <= z_2f + 4500.0) {
+                    r3((ev - z_2f) / 1000.0)
+                } else {
+                    r3(ceiling_height_mm / 1000.0)
+                }
+            }
+            _ => r3(ceiling_height_mm / 1000.0),
+        };
+
+        if sn.story_kind == "foundation" && foundation.is_none() {
+            let mut fa = analyze_foundation(
+                &sn.model.flat,
+                sn.view,
+                &sn.model.roles[sn.view_idx],
+                &sn.plan,
+            );
+            fa.shift(dx, dy);
+            foundation = Some(fa);
+        }
 
         let rooms: Vec<RegisteredRoom> = sn
             .plan
@@ -944,14 +1201,19 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             scale: sn.view.scale,
             elevation_fl_mm: elev,
             story_height_mm,
+            wall_height_m,
             ceiling_height_mm,
             ch_source,
+            north_angle_deg: sn.plan.north_angle_deg,
             registration: reg,
             module_grid: sn.plan.module_grid.clone(),
             axes_x,
             axes_y,
             walls,
             openings,
+            open_boundaries,
+            chases,
+            stairs,
             rooms,
             stair_boxes,
             floor_area_m2,
@@ -1200,21 +1462,67 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
         })
         .sum();
 
-    // Exterior walls & openings by cardinal orientation N / E / S / W
+    // Match 1F chases against 2F floor rooms/chases to classify straight vertical (r=0.7) vs offset (r=0.5)
+    let r2f_bboxes: Vec<B> = stories
+        .iter()
+        .find(|s| s.story_id == "2F")
+        .map(|s2| {
+            s2.rooms
+                .iter()
+                .filter(|r| r.zone_kind == "habitable")
+                .map(|r| r.bbox)
+                .collect()
+        })
+        .unwrap_or_default();
+    let r2f_chases: Vec<P> = stories
+        .iter()
+        .find(|s| s.story_id == "2F")
+        .map(|s2| s2.chases.iter().map(|c| c.at).collect())
+        .unwrap_or_default();
+    for st in &mut stories {
+        for ch in &mut st.chases {
+            let aligned = r2f_chases.iter().any(|&p| dist(p, ch.at) <= 450.0)
+                || r2f_bboxes.iter().any(|&b| super::prim::inside(b, ch.at));
+            ch.straight_vertical = aligned;
+            ch.loss_factor = if aligned { 0.7 } else { 0.5 };
+        }
+    }
+
+    // Compute crawlspace zone overlap with 1F rooms
+    if let (Some(fa), Some(s1)) = (&mut foundation, stories.iter().find(|s| s.story_id == "1F")) {
+        for z in &mut fa.zones {
+            let mut ovs: Vec<(String, f64)> = Vec::new();
+            for r in &s1.rooms {
+                if r.zone_kind == "exterior" {
+                    continue;
+                }
+                let a = bbox_overlap_area_m2(z.bbox, r.bbox);
+                if a >= 0.25 {
+                    ovs.push((r.ref_id.clone(), r2(a)));
+                }
+            }
+            z.overlap_1f_rooms = ovs;
+        }
+    }
+
+    // Exterior walls & openings by 8 orientations rotated by North arrow (true story wall height)
     let mut by_orientation: BTreeMap<&'static str, OrientationWallStats> = BTreeMap::new();
-    for dir in ["N", "E", "S", "W"] {
+    for dir in ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] {
         by_orientation.insert(dir, OrientationWallStats::default());
     }
+    let mut entrance_door_area_m2 = 0.0f64;
+    let mut entrance_door_orientation: &'static str = "E";
+
     for &si in &floor_indices {
         let st = &stories[si];
-        let ch_m = st.ceiling_height_mm / 1000.0;
+        let wall_h_m = st.wall_height_m;
         let sb = st.bbox;
         let scx = (sb[0] + sb[2]) / 2.0;
         let scy = (sb[1] + sb[3]) / 2.0;
         let rbox = indoor_rooms_bbox_reg(&st.rooms);
         let mut wall_dir: Vec<&'static str> = vec!["N"; st.walls.len()];
         let mut segs_by_ori: BTreeMap<&'static str, Vec<(f64, f64, f64)>> = BTreeMap::new();
-        for dir in ["N", "E", "S", "W"] {
+        for dir in ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] {
             segs_by_ori.insert(dir, Vec::new());
         }
 
@@ -1229,18 +1537,17 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             let mid = [(w.a[0] + w.b[0]) / 2.0, (w.a[1] + w.b[1]) / 2.0];
             let dx = (w.b[0] - w.a[0]).abs();
             let dy = (w.b[1] - w.a[1]).abs();
-            let ori = if dx >= dy {
-                if mid[1] >= scy { "N" } else { "S" }
-            } else if mid[0] >= scx {
-                "E"
+            let out_vec = if dx >= dy {
+                [0.0, if mid[1] >= scy { 1.0 } else { -1.0 }]
             } else {
-                "W"
+                [if mid[0] >= scx { 1.0 } else { -1.0 }, 0.0]
             };
+            let ori = outward_orientation(out_vec, st.north_angle_deg);
             wall_dir[wi] = ori;
             if rbox.is_some_and(|rb| !wall_near_box(w.a, w.b, rb, 1200.0)) {
                 continue;
             }
-            let seg = if ori == "N" || ori == "S" {
+            let seg = if dx >= dy {
                 (mid[1], w.a[0].min(w.b[0]), w.a[0].max(w.b[0]))
             } else {
                 (mid[0], w.a[1].min(w.b[1]), w.a[1].max(w.b[1]))
@@ -1252,7 +1559,7 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             let merged_len = merge_collinear_wall_lengths(&segs, 220.0, 20.0);
             let e = by_orientation.get_mut(ori).unwrap();
             e.length_mm += merged_len;
-            e.gross_area_m2 += (merged_len / 1000.0) * ch_m;
+            e.gross_area_m2 += (merged_len / 1000.0) * wall_h_m;
         }
 
         for o in &st.openings {
@@ -1263,17 +1570,13 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                 .walls
                 .first()
                 .and_then(|&wi| st.walls.get(wi).filter(|w| w.exterior).map(|_| wall_dir[wi]))
-                .unwrap_or_else(|| {
-                    if (o.at[1] - scy).abs() >= (o.at[0] - scx).abs() {
-                        if o.at[1] >= scy { "N" } else { "S" }
-                    } else if o.at[0] >= scx {
-                        "E"
-                    } else {
-                        "W"
-                    }
-                });
-            let h_m = if o.kind == "door" { 2.0 } else { 1.2 };
+                .unwrap_or(o.orientation);
+            let h_m = if o.is_entrance_door || o.kind == "door" { 2.2 } else { 1.2 };
             let area = (o.width / 1000.0) * h_m;
+            if o.is_entrance_door {
+                entrance_door_area_m2 += area;
+                entrance_door_orientation = ori;
+            }
             let e = by_orientation.get_mut(ori).unwrap();
             e.opening_area_m2 += area;
             e.opening_count += 1;
@@ -1286,6 +1589,14 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
         st.gross_area_m2 = r2(st.gross_area_m2);
         st.opening_area_m2 = r2(st.opening_area_m2);
     }
+
+    let roof_slope_factor = sec_summary
+        .roof_pitch_rise_per_10
+        .map(|rise| r3((1.0 + (rise / 10.0).powi(2)).sqrt()))
+        .unwrap_or(1.0);
+    let proj_roof_m2 = r2(lower_roof_m2 + upper_roof_m2);
+    let lower_roof_sloped = r2(lower_roof_m2 * roof_slope_factor);
+    let upper_roof_sloped = r2(upper_roof_m2 * roof_slope_factor);
 
     // Japanese Wood-Frame Structural Wall Directness Check (上下階壁直下率: 1F vs 2F)
     let structural_check = {
@@ -1344,16 +1655,22 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
         module_mm: datum_mg.module_mm,
         half_module_mm: datum_mg.half_module_mm,
         alignment_basis: datum_mg.alignment_basis,
+        section_summary: sec_summary,
+        foundation,
         stories,
         vertical_links,
         envelope: EnvelopeSummary {
             foundation_area_m2: r2(foundation_area_m2),
-            lower_roof_area_m2: r2(lower_roof_m2),
-            upper_roof_area_m2: r2(upper_roof_m2),
+            lower_roof_area_m2: lower_roof_sloped,
+            upper_roof_area_m2: upper_roof_sloped,
+            projected_roof_area_m2: proj_roof_m2,
+            roof_slope_factor,
             overhang_floor_area_m2: r2(overhang_floor_m2),
-            total_roof_ceiling_area_m2: r2(lower_roof_m2 + upper_roof_m2),
+            total_roof_ceiling_area_m2: r2(lower_roof_sloped + upper_roof_sloped),
             total_conditioned_floor_area_m2: r2(total_conditioned_floor_area_m2),
             total_conditioned_volume_m3: r2(total_conditioned_volume_m3),
+            entrance_door_area_m2: r2(entrance_door_area_m2),
+            entrance_door_orientation,
             by_orientation,
         },
         structural_check,
@@ -1426,6 +1743,72 @@ impl BuildingAssembly {
                             .into()
                     })
                     .collect();
+                let openings_v: Vec<Value> = s
+                    .openings
+                    .iter()
+                    .map(|o| {
+                        Obj::new()
+                            .with("ref", o.ref_id.as_str())
+                            .with("kind", o.kind)
+                            .with("doorSubtype", o.door_subtype)
+                            .with("sashCode", o.sash_code.as_deref())
+                            .with("isEntranceDoor", o.is_entrance_door)
+                            .with("orientation", o.orientation)
+                            .with("ownerRoomRef", o.owner_room_ref.as_deref())
+                            .with("at", pt(o.at))
+                            .with("width", r0(o.width))
+                            .with("exterior", o.exterior)
+                            .into()
+                    })
+                    .collect();
+                let open_b_v: Vec<Value> = s
+                    .open_boundaries
+                    .iter()
+                    .map(|ob| {
+                        Obj::new()
+                            .with("roomARef", ob.room_a_ref.as_str())
+                            .with("roomBRef", ob.room_b_ref.as_str())
+                            .with("widthMm", ob.width_mm)
+                            .with("at", pt(ob.at))
+                            .with("transomDropMm", ob.transom_drop_mm)
+                            .into()
+                    })
+                    .collect();
+                let chases_v: Vec<Value> = s
+                    .chases
+                    .iter()
+                    .map(|c| {
+                        Obj::new()
+                            .with("ref", c.ref_id.as_str())
+                            .with("kind", c.kind)
+                            .with("at", pt(c.at))
+                            .with("bbox", boxv(c.bbox))
+                            .with("widthMm", c.width_mm)
+                            .with("depthMm", c.depth_mm)
+                            .with("studCount", c.stud_count)
+                            .with("pipeDeductionM2", c.pipe_deduction_m2)
+                            .with("netAreaM2", c.net_area_m2)
+                            .with("pass008", c.pass_008)
+                            .with("touchesExterior", c.touches_exterior)
+                            .with("roomRef", c.room_ref.as_deref())
+                            .with("hiddenZoneKind", c.hidden_zone_kind)
+                            .with("straightVertical", c.straight_vertical)
+                            .with("lossFactor", r2(c.loss_factor))
+                            .into()
+                    })
+                    .collect();
+                let stairs_v: Vec<Value> = s
+                    .stairs
+                    .iter()
+                    .map(|st| {
+                        Obj::new()
+                            .with("steps", st.steps)
+                            .with("pitchMm", st.pitch_mm)
+                            .with("widthMm", st.width_mm)
+                            .with("bbox", boxv(st.bbox))
+                            .into()
+                    })
+                    .collect();
                 Obj::new()
                     .with("id", s.story_id.as_str())
                     .with("kind", s.story_kind)
@@ -1434,8 +1817,10 @@ impl BuildingAssembly {
                     .with("scale", s.scale)
                     .with("elevationFlMm", s.elevation_fl_mm.map(r0))
                     .with("storyHeightMm", s.story_height_mm.map(r0))
+                    .with("wallHeightM", s.wall_height_m)
                     .with("ceilingHeightMm", r0(s.ceiling_height_mm))
                     .with("chSource", s.ch_source)
+                    .with("northAngleDeg", s.north_angle_deg.map(r0))
                     .with("floorAreaM2", s.floor_area_m2)
                     .with("bbox", boxv(s.bbox))
                     .with(
@@ -1453,6 +1838,10 @@ impl BuildingAssembly {
                     .with("axesY", Value::Arr(s.axes_y.iter().map(|a| Obj::new().with("label", a.label.as_str()).with("pos", r0(a.pos)).with("a", pt(a.a)).with("b", pt(a.b)).with("source", a.source).into()).collect()))
                     .with("rooms", rooms_v)
                     .with("walls", walls_v)
+                    .with("openings", openings_v)
+                    .with("openBoundaries", open_b_v)
+                    .with("chases", chases_v)
+                    .with("stairs", stairs_v)
                     .into()
             })
             .collect();
@@ -1491,10 +1880,14 @@ impl BuildingAssembly {
             .with("foundationAreaM2", self.envelope.foundation_area_m2)
             .with("lowerRoofAreaM2", self.envelope.lower_roof_area_m2)
             .with("upperRoofAreaM2", self.envelope.upper_roof_area_m2)
+            .with("projectedRoofAreaM2", self.envelope.projected_roof_area_m2)
+            .with("roofSlopeFactor", self.envelope.roof_slope_factor)
             .with("overhangFloorAreaM2", self.envelope.overhang_floor_area_m2)
             .with("totalRoofCeilingAreaM2", self.envelope.total_roof_ceiling_area_m2)
             .with("totalConditionedFloorAreaM2", self.envelope.total_conditioned_floor_area_m2)
             .with("totalConditionedVolumeM3", self.envelope.total_conditioned_volume_m3)
+            .with("entranceDoorAreaM2", self.envelope.entrance_door_area_m2)
+            .with("entranceDoorOrientation", self.envelope.entrance_door_orientation)
             .with("exteriorWallsByOrientation", ori_obj);
 
         let sc_v = match &self.structural_check {
@@ -1513,6 +1906,15 @@ impl BuildingAssembly {
             None => Value::Null,
         };
 
+        let sec_v = Obj::new()
+            .with("hasSectionView", self.section_summary.has_section_view)
+            .with("sillHeightMm", self.section_summary.sill_height_mm)
+            .with("interFloorMm", self.section_summary.inter_floor_mm)
+            .with("eaveLevelMm", self.section_summary.eave_level_mm)
+            .with("exhaustTowerM", self.section_summary.exhaust_tower_m)
+            .with("eaveOverhangMm", self.section_summary.eave_overhang_mm)
+            .with("roofPitchRisePer10", self.section_summary.roof_pitch_rise_per_10);
+
         Obj::new()
             .with("units", "building-mm")
             .with(
@@ -1523,6 +1925,8 @@ impl BuildingAssembly {
                     .with("halfModuleMm", self.half_module_mm)
                     .with("alignmentBasis", self.alignment_basis),
             )
+            .with("sectionSummary", sec_v)
+            .with("foundation", self.foundation.as_ref().map(|f| f.to_json()).unwrap_or(Value::Null))
             .with("stories", stories_v)
             .with("verticalLinks", links_v)
             .with("envelope", env_v)

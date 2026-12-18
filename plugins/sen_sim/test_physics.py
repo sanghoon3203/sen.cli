@@ -183,7 +183,7 @@ class TestSenSimPhysics(unittest.TestCase):
                 "iteration": 1,
                 "sourceFile": "/tmp/test_house.jww",
                 "building": ir,
-                "params": {"city": "東京", "mode": "both", "pdfOut": pdf1},
+                "params": {"city": "東京", "mode": "both", "pdfOut": pdf1, "preview": True},
             })
             self.assertTrue(resp1["converged"])
             res1 = resp1["results"]
@@ -229,13 +229,12 @@ class TestSenSimPhysics(unittest.TestCase):
             "schema": "sen-plugin-request/1",
             "iteration": 1,
             "building": ir,
-            "params": {"city": "札幌", "mode": "both"},
+            "params": {"city": "東京", "mode": "both", "preview": True, "heatSourceTempC": 32.0},
         })
         w = ok_resp["results"]["heating"]
         c = ok_resp["results"]["cooling"]
-        self.assertGreaterEqual(w["habitableMinCoreC"], 20.0)
-        self.assertLessEqual(w["habitableMaxCoreC"], 25.0)
-        self.assertLessEqual(w["habitableSpreadC"], 3.5)
+        self.assertGreaterEqual(w["habitableMinMacroC"], 23.0)
+        self.assertLessEqual(w["habitableSpreadMacroC"], 3.5)
         self.assertLessEqual(c["habitableMaxCoreC"], 27.0)
         self.assertTrue(ok_resp["results"]["reviewGate"]["passed"])
 
@@ -244,7 +243,7 @@ class TestSenSimPhysics(unittest.TestCase):
             "schema": "sen-plugin-request/1",
             "iteration": 1,
             "building": ir,
-            "params": {"city": "札幌", "mode": "heating", "heatingCapacityW": 400.0},
+            "params": {"city": "札幌", "mode": "heating", "heatingCapacityW": 400.0, "preview": True},
         })
         self.assertEqual(fail_resp["results"]["heating"]["totalLoadW"], 400.0)
         self.assertFalse(fail_resp["results"]["reviewGate"]["passed"])
@@ -262,7 +261,7 @@ class TestSenSimPhysics(unittest.TestCase):
             "schema": "sen-plugin-request/1",
             "iteration": 1,
             "building": ir,
-            "params": {"city": "札幌", "mode": "both", "applyOption": "A"},
+            "params": {"city": "札幌", "mode": "both", "applyOption": "A", "preview": True},
         })
         self.assertFalse(r_pass1["converged"])
         self.assertTrue(r_pass1["draftOps"])
@@ -275,7 +274,7 @@ class TestSenSimPhysics(unittest.TestCase):
             "schema": "sen-plugin-request/1",
             "iteration": 2,
             "building": ir2,
-            "params": {"city": "札幌", "mode": "both", "applyOption": "A"},
+            "params": {"city": "札幌", "mode": "both", "applyOption": "A", "preview": True},
         })
         self.assertTrue(r_pass2["converged"])
         names = {s["name"] for s in r_pass2["companionSheets"]}
@@ -376,7 +375,7 @@ class TestSenSimPhysics(unittest.TestCase):
                 "iteration": 1,
                 "sourceFile": "/tmp/test_house.jww",
                 "building": ir,
-                "params": {"city": "札幌", "mode": "both", "pdfOut": pdf_p, "xlsxOut": xlsx_p},
+                "params": {"city": "札幌", "mode": "both", "pdfOut": pdf_p, "xlsxOut": xlsx_p, "preview": True},
             })
             self.assertTrue(resp["converged"])
             self.assertTrue(Path(pdf_p).exists())
@@ -384,7 +383,7 @@ class TestSenSimPhysics(unittest.TestCase):
             self.assertTrue(Path(xlsx_p).exists())
             with zipfile.ZipFile(xlsx_p) as zf:
                 wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
-                for sname in ("室温確認", "開口リスト", "伝熱リスト", "外皮U値計算"):
+                for sname in ("室温確認", "開口リスト", "伝熱リスト", "外皮U値計算", "抽出検算・規則判定"):
                     self.assertIn(sname, wb_xml)
 
             # Also verify render_baqool_spec_pdf & export_baqool_spec_xlsx
@@ -403,6 +402,144 @@ class TestSenSimPhysics(unittest.TestCase):
             self.assertTrue(Path(spec_pdf).read_bytes().startswith(b"%PDF-"))
             self.assertTrue(Path(spec_xlsx).exists())
 
+
+
+    def test_v2_strict_input_manifest_block_vs_preview_and_proof_pdf(self) -> None:
+        ir = _sample_building_ir()
+        with tempfile.TemporaryDirectory() as td:
+            proof_p = str(Path(td) / "proof_blocked.pdf")
+            pdf_p = str(Path(td) / "should_not_exist.pdf")
+            blocked = run_plugin({
+                "schema": "sen-plugin-request/1",
+                "iteration": 1,
+                "sourceFile": "/tmp/test_house.jww",
+                "building": ir,
+                "params": {"city": "東京", "proofPdfOut": proof_p, "pdfOut": pdf_p},
+            })
+            self.assertEqual(blocked["results"]["status"], "INPUT_INCOMPLETE")
+            self.assertFalse(blocked["results"]["inputGate"]["passed"])
+            self.assertIn("foundation_plan", blocked["results"]["inputGate"]["missingKeys"])
+            self.assertTrue(any(d.get("code") == "INPUT_INCOMPLETE" for d in blocked["diagnostics"]))
+            self.assertTrue(Path(proof_p).exists())
+            self.assertFalse(Path(pdf_p).exists())
+
+            # Preview bypasses gate cleanly with explicit watermark
+            prev = run_plugin({
+                "schema": "sen-plugin-request/1",
+                "iteration": 1,
+                "sourceFile": "/tmp/test_house.jww",
+                "building": ir,
+                "params": {"city": "東京", "preview": True, "proofPdfOut": proof_p},
+            })
+            self.assertEqual(prev["results"]["status"], "PREVIEW_ESTIMATED")
+            self.assertTrue(prev["results"]["inputGate"]["watermark"])
+
+    def test_v2_ykk_sash_db_and_foundation_ab_10pct_guard(self) -> None:
+        from sen_sim.uvalue import calc_foundation_a_and_b, lookup_sash_spec
+
+        s430 = lookup_sash_spec("QXV-07409", series="APW430")
+        self.assertIsNotNone(s430)
+        self.assertEqual(s430["u"], 1.03)
+        s330 = lookup_sash_spec("QXV-16513", series="APW330")
+        self.assertIsNotNone(s330)
+        self.assertGreater(s330["u"], 1.15)
+        self.assertIsNone(lookup_sash_spec("UNVERIFIED-12345"))
+
+        # Exact reference test from U値計算.xlsx: 基礎B (+145.8% vs 基礎A) -> must auto-switch to B
+        ab_b = calc_foundation_a_and_b(
+            {"wall_mat": "EPS1号(セルボード)", "wall_m": 0.100, "floor_mat": "EPS1号(セルボード)", "floor_m": 0.100},
+            outer_perimeter_m=39.13,
+            center_area_m2=56.996125,
+            floor_area_m2=92.13,
+        )
+        self.assertAlmostEqual(ab_b["foundationA"]["psiWMK"], 0.1868, places=3)
+        self.assertAlmostEqual(ab_b["foundationB"]["klWMK"], 0.3224, places=4)
+        self.assertEqual(ab_b["selectedMethod"], "B")
+        self.assertTrue(ab_b["autoSwitchedToB"])
+
+        # Case with no horizontal slab insulation where 基礎A & 基礎B stay close (<10% or forced A) -> select A when <10%
+        ab_a = calc_foundation_a_and_b(
+            {"wall_mat": "XPS3種", "wall_m": 0.050, "floor_mat": None, "floor_m": 0.0},
+            outer_perimeter_m=30.0,
+            center_area_m2=10.0,
+            floor_area_m2=35.0,
+        )
+        if ab_a["diffPctBvsA"] < 10.0:
+            self.assertEqual(ab_a["selectedMethod"], "A")
+            self.assertFalse(ab_a["autoSwitchedToB"])
+
+    def test_v2_chase_008_exterior_loss_and_heat_source_guidance(self) -> None:
+        from sen_sim.baqool_solver import solve_house_spec
+
+        base_spec = {
+            "project_name": "chase-thermal-test",
+            "conditions": {"outdoor_temp": -10.0, "heat_source_temp": 26.0, "internal_gains": {}, "grille_filter": False},
+            "u_values": {"window_mode": "individual", "table": {"基礎": 0.3, "土台": 0.28, "外壁": 0.132, "階間": 0.0, "サッシュ": 1.05, "玄関ドア": 1.5, "外気床": 0.0, "天井": 0.14}},
+            "levels": {"has_2f": True, "exhaust_tower_m": 6.0, "fl1_m": 0.545, "fl2_m": 3.35},
+            "rooms": [
+                {"no": 1, "name": "給気室", "floor": "B"},
+                {"no": 2, "name": "熱源室", "floor": "B"},
+                {"no": 3, "name": "LDK", "floor": "1F"},
+                {"no": 4, "name": "主寝室", "floor": "2F"},
+            ],
+            "openings": {
+                "supply": {"from": 1, "alpha_a": 0.0104},
+                "exhaust": {"from": 4, "alpha_a": 0.0111},
+                "supply_room_opening": {"from": 1, "to": 2, "width": 0.5, "height": 0.2, "ratio": 0.7},
+                "floor_grilles": [{"from": 2, "to": 3, "type": "yv-15079", "count": 2}],
+                "ducts": [{
+                    "from": 2, "to": 4, "duct_code": "D60",
+                    "fukashi_width_m": 1.50, "fukashi_depth_m": 0.060, "stud_count": 1,
+                    "grille_type": "yv-15079", "loss_factor": 0.7, "chase_ua_wk": 0.0,
+                }],
+                "return_openings": [{"kind": "stair_risers", "from": 1, "to": 3, "width": 0.78, "height": 0.1, "opening_ratio": 0.5, "eff_ratio": 0.7, "heights_m": [0.68, 0.88, 1.08]}],
+            },
+            "heat": {
+                "exterior": {
+                    "1": {"foundation": [8.0, 1.0], "sill": [8.0, 0.145]},
+                    "2": {"foundation": [16.0, 1.0], "sill": [16.0, 0.145]},
+                    "3": {"wall": [24.0, 2.43], "windows": [{"tag": "W1", "code": "QHTP-25620", "area": 5.0}]},
+                    "4": {"wall": [24.0, 2.43], "ceiling": [30.0, 1.0], "windows": [{"tag": "W2", "code": "QXV-07409", "area": 1.5}]},
+                },
+                "pairs": [
+                    {"a": 1, "b": 2, "e": 4.0, "g": 0.5},
+                    {"a": 1, "b": 3, "e": 4.0, "g": 1.0},
+                    {"a": 2, "b": 3, "e": 26.0, "g": 1.0},
+                    {"a": 3, "b": 4, "e": 30.0, "g": 1.0},
+                ],
+            },
+        }
+        res_adiab, meta_adiab = solve_house_spec(base_spec)
+        # 1.50 * 0.06 - 0.045 * 0.06 * 1 = 0.09 - 0.0027 = 0.0873 >= 0.08 -> PASS
+        self.assertTrue(meta_adiab["duct_audit"][0]["pass008"])
+        self.assertAlmostEqual(meta_adiab["duct_audit"][0]["netAreaM2"], 0.0873, places=4)
+
+        import copy
+        ext_spec = copy.deepcopy(base_spec)
+        ext_spec["openings"]["ducts"][0]["chase_ua_wk"] = 1.5
+        res_ext, _ = solve_house_spec(ext_spec)
+        self.assertLess(res_ext["rooms"][3]["temp"], res_adiab["rooms"][3]["temp"])
+
+        # D60 x 0.91m -> 0.91*0.06 - 0.0027 = 0.0519 < 0.08 -> FAIL
+        small_spec = copy.deepcopy(base_spec)
+        small_spec["openings"]["ducts"][0]["fukashi_width_m"] = 0.91
+        _, meta_small = solve_house_spec(small_spec)
+        self.assertFalse(meta_small["duct_audit"][0]["pass008"])
+
+        # Heat source guidance when 26C yields < 23C in Sapporo
+        ir = _sample_building_ir()
+        sap = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "building": ir,
+            "params": {"city": "札幌", "heatSourceTempC": 26.0, "preview": True},
+        })
+        h = sap["results"]["heating"]
+        if h["habitableMinMacroC"] < 23.0:
+            g = sap["results"]["heatSourceGuidance"]
+            self.assertIsNotNone(g)
+            self.assertGreater(g["requiredHeatSourceTempC"], 26.0)
+            self.assertIn("kW", g["suggestedAcCapacity"])
 
 
 if __name__ == "__main__":

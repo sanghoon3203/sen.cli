@@ -529,23 +529,33 @@ def _auto_build_notes_lines(
     review_gate: dict[str, Any],
 ) -> list[str]:
     lines: list[str] = []
+    t_hab = float((review_gate.get("targets") or {}).get("habitableMinC", 23.0))
     if review_gate.get("requiresDesignerReview"):
         for r in review_gate.get("reasons") or []:
             lines.append(f"1）要設計確認: {r}")
     else:
-        lines.append("1）冬季居室最小温度 >= 20.0℃、居室間温度差 <= 3.5℃の基準を満たしています。")
+        lines.append(f"1）冬季居室 >= {t_hab:.1f}℃、居室間温度差 <= 3.5℃の目標を満たしています。")
 
-    if winter_res:
+    g = (winter_res or {}).get("heatSourceGuidance")
+    if g:
+        lines.append(
+            f"2）必要熱源提案: 設定 {g.get('requiredHeatSourceTempC')}℃ / 負荷 {float(g.get('heatingLoadW', 0))/1000.0:.2f}kW ({g.get('suggestedAcCapacity')}) で{t_hab:.0f}℃達成可。"
+        )
+    elif winter_res:
         uf = winter_res.get("underfloorTempC")
-        cold = [r["name"] for r in winter_res.get("rooms", []) if r.get("zoneKind") == "habitable" and float(r.get("coreLowerTempC", 99)) < 20.0]
+        cold = [r["name"] for r in winter_res.get("rooms", []) if r.get("zoneKind") == "habitable" and float(r.get("coreLowerTempC", 99)) < t_hab]
         if cold:
-            lines.append(f"2）20℃未満の居室: {', '.join(cold[:4])}（推奨床ガラリA案または放熱調整を検討）")
+            lines.append(f"2）{t_hab:.0f}℃未満の居室: {', '.join(cold[:4])}（推奨床ガラリA案または放熱調整を検討）")
         elif uf is not None:
             lines.append(f"2）床下平均温度は {uf:.1f}℃、暖房負荷は {float(winter_res.get('totalLoadW', 0))/1000.0:.2f}kW です。")
 
-    missing_codes = sorted({s["code"] for s in (uvalue_res.get("sashes") or []) if s.get("u_W_m2K") is None})
-    if missing_codes:
-        lines.append(f"3）未確認サッシュ型番 {len(missing_codes)}件 ({', '.join(missing_codes[:4])} 等) は要個別U値確認。")
+    fnd_c = uvalue_res.get("foundationComparison") or {}
+    chases = (winter_res or {}).get("chaseAudit") or []
+    if fnd_c:
+        pass_cnt = sum(1 for c in chases if c.get("pass008"))
+        lines.append(
+            f"3）基礎式: 基礎{fnd_c.get('selectedMethod', 'A')} (B/A差 {fnd_c.get('diffPctBvsA', 0):+.1f}%) | 風道0.08㎡判定: {pass_cnt}/{len(chases)}合格。"
+        )
     elif recs.get("rooms"):
         r0 = recs["rooms"][0]
         dv = (r0.get("avoidNearDoor") or {}).get("deltaVsOptionA") or {}
@@ -567,6 +577,7 @@ def _generate_pil_pdf(
     recs: dict[str, Any],
     stage: str,
     review_gate: dict[str, Any],
+    input_gate: dict[str, Any] | None = None,
 ) -> None:
     from PIL import Image, ImageDraw
 
@@ -592,6 +603,8 @@ def _generate_pil_pdf(
     gate_tag = "確認:PASS" if review_gate.get("passed") else "要設計確認"
     right_hdr = f"{fname}  |  {city}(R{uvalue_res.get('region', 6)}) UA={ua}({grade}) ηAC={eta}%  |  {gate_tag}  |  ※換気量のm3は1時間当たりを示す"
     _draw_a3_sheet_frame(d1, W, H, "シミュレーション結果", right_hdr, f_title, f_small)
+    if input_gate and input_gate.get("mode") == "preview" and input_gate.get("watermark"):
+        _draw_text_badge(d1, 560, 74, "PREVIEW (未確認図面・仮計算)", f_small, COLORS["red"], align="left", border_rgb=COLORS["red"], pad_x=10, pad_y=4)
 
     stories_order: list[str] = []
     for r in model.rooms:
@@ -810,6 +823,8 @@ def _generate_pil_pdf(
     p2 = Image.new("RGB", (W, H), (255, 255, 255))
     d2 = ImageDraw.Draw(p2)
     _draw_a3_sheet_frame(d2, W, H, "室温確認表・外皮U値監査・床ガラリ比較", right_hdr, f_title, f_small)
+    if input_gate and input_gate.get("mode") == "preview" and input_gate.get("watermark"):
+        _draw_text_badge(d2, 960, 74, "PREVIEW (未確認図面・仮計算)", f_small, COLORS["red"], align="left", border_rgb=COLORS["red"], pad_x=10, pad_y=4)
 
     # Block 1: Envelope UA / etaAC & Sash Audit Summary
     y = 126
@@ -817,7 +832,8 @@ def _generate_pil_pdf(
     y += 38
     d2.rectangle([(58, y), (W - 58, y + 148)], fill=(250, 252, 255), outline=(140, 152, 168), width=2)
     comp = uvalue_res.get("components") or {}
-    d2.text((80, y + 14), _safe_text(f"外皮平均熱貫流率 UA = {ua} W/(m²・K)   |   断熱等級 (地域{uvalue_res.get('region', 6)}): {grade}   |   冷房期 ηAC = {eta}%"), fill=COLORS["blue"], font=f_h2)
+    fnd_c = uvalue_res.get("foundationComparison") or {}
+    d2.text((80, y + 14), _safe_text(f"外皮平均熱貫流率 UA = {ua} W/(m²・K)  |  Q値 = {uvalue_res.get('qValueWM2K', '-')}  |  断熱等級 (地域{uvalue_res.get('region', 6)}): {grade}  |  ηAC={eta}% / ηAH={uvalue_res.get('etaAH', '-')}%  |  採用基礎: 基礎{fnd_c.get('selectedMethod', 'A')} (B/A差 {fnd_c.get('diffPctBvsA', 0):+.1f}%)"), fill=COLORS["blue"], font=f_h2)
     d2.text(
         (80, y + 58),
         _safe_text(
@@ -1241,13 +1257,14 @@ def generate_pdf_report(
     recs: dict[str, Any],
     stage: str,
     review_gate: dict[str, Any],
+    input_gate: dict[str, Any] | None = None,
 ) -> str:
     """Write multi-page official BAQOOL `SIM結果.pdf` report and return resolved path."""
     out = Path(pdf_path).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
         import PIL  # noqa: F401
-        _generate_pil_pdf(out, building_ir, uvalue_res, model, winter_res, summer_res, recs, stage, review_gate)
+        _generate_pil_pdf(out, building_ir, uvalue_res, model, winter_res, summer_res, recs, stage, review_gate, input_gate=input_gate)
     except Exception:
         _generate_minimal_ascii_pdf(out, building_ir, uvalue_res, winter_res, summer_res)
     return str(out)

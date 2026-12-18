@@ -7,7 +7,16 @@ use super::view::View;
 pub struct Level { pub name: String, pub stated: Option<f64>, pub measured: Option<f64>, pub y: f64, pub text: usize, pub line: Option<usize>, x0: f64, x1: f64 }
 pub struct Pitch { pub text: String, pub rise_per_10: f64, pub at: P, pub prim: usize }
 pub struct CeilingNote { pub story: Option<String>, pub ch_mm: f64, pub text: String, pub prim: usize }
-pub struct Section { pub levels: Vec<Level>, pub pitches: Vec<Pitch>, pub ceiling_heights: Vec<CeilingNote>, pub gl: Option<f64>, pub mismatch: Vec<usize> }
+pub struct Section {
+    pub levels: Vec<Level>,
+    pub pitches: Vec<Pitch>,
+    pub ceiling_heights: Vec<CeilingNote>,
+    pub gl: Option<f64>,
+    pub mismatch: Vec<usize>,
+    pub exhaust_tower_m: Option<f64>,
+    pub eave_overhang_mm: Option<f64>,
+    pub sill_height_mm: Option<f64>,
+}
 
 /// Extract ceiling height annotations such as `"CH=2,400"`, `"1F CH2400"`, `"天井高=2,500"`.
 pub fn extract_ch_notes(flat: &Flat, prims: &[usize]) -> Vec<CeilingNote> {
@@ -45,6 +54,47 @@ pub fn extract_ch_notes(flat: &Flat, prims: &[usize]) -> Vec<CeilingNote> {
         }
     }
     notes
+}
+
+fn first_number_after(t: &str, key: &str) -> Option<f64> {
+    let p = t.find(key)?;
+    let rest = t[p + key.len()..].trim_start_matches(['=', ':', '：', ' ', '　']);
+    let num: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .filter(|c| *c != ',')
+        .collect();
+    num.parse::<f64>().ok()
+}
+
+/// Extract eave overhang depth in mm from notes such as `"軒の出=450"`, `"軒の出600"`, `"庇 910"`.
+fn parse_eave_overhang_mm(t: &str) -> Option<f64> {
+    let c: String = t.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let val = first_number_after(&c, "軒の出").or_else(|| first_number_after(&c, "庇出"))?;
+    let mm = if val < 10.0 { val * 1000.0 } else { val };
+    (100.0..=2500.0).contains(&mm).then(|| mm.round())
+}
+
+/// Extract explicit exhaust tower height in m (`"排気塔 5.8m"`, `"換気塔H=5800"`), else `None`.
+fn parse_exhaust_tower_m(t: &str) -> Option<f64> {
+    let c: String = t.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if !(c.contains("排気塔") || c.contains("換気塔") || c.contains("自然換気")) {
+        return None;
+    }
+    if let Some(gl) = gl_value(&c) {
+        let m = (gl / 1000.0 * 10.0).round() / 10.0;
+        return (2.0..=15.0).contains(&m).then_some(m);
+    }
+    for key in ["排気塔H", "換気塔H", "高さH", "H=", "排気塔", "換気塔"] {
+        if let Some(v) = first_number_after(&c, key) {
+            let m = if v > 100.0 { v / 1000.0 } else { v };
+            let r = (m * 10.0).round() / 10.0;
+            if (2.0..=15.0).contains(&r) {
+                return Some(r);
+            }
+        }
+    }
+    None
 }
 
 /// "GL+545" → 545, "GL-100" → -100, "GL±0" → 0 (millimetres above the design GL).
@@ -126,5 +176,48 @@ pub fn section(flat: &Flat, v: &View) -> Section {
     for l in levels { if !out.iter().any(|o| o.name == l.name && (o.y - l.y).abs() < 5.0) { out.push(l); } }
     let mismatch = out.iter().enumerate().filter(|(_, l)| matches!((l.stated, l.measured), (Some(s), Some(m)) if (s - m).abs() > tol)).map(|(k, _)| k).collect();
     let ceiling_heights = extract_ch_notes(flat, &v.prims);
-    Section { levels: out, pitches, ceiling_heights, gl, mismatch }
+
+    let mut exhaust_tower_m: Option<f64> = None;
+    let mut eave_overhang_mm: Option<f64> = None;
+    for &i in &v.prims {
+        let Shape::Text { at, text, .. } = &flat.prims[i].shape else { continue };
+        if eave_overhang_mm.is_none() {
+            eave_overhang_mm = parse_eave_overhang_mm(text);
+        }
+        if exhaust_tower_m.is_none() {
+            exhaust_tower_m = parse_exhaust_tower_m(text);
+            if exhaust_tower_m.is_none()
+                && (text.contains("排気塔") || text.contains("換気塔") || text.contains("自然換気"))
+            {
+                if let Some(gl_y) = gl {
+                    let m = ((at[1] - gl_y) / 1000.0 * 10.0).round() / 10.0;
+                    if (2.0..=15.0).contains(&m) {
+                        exhaust_tower_m = Some(m);
+                    }
+                }
+            }
+        }
+    }
+
+    let z_1fl = out.iter().find(|l| l.name == "1FL").and_then(|l| l.stated.or(l.measured));
+    let z_kiso = out.iter().find(|l| l.name == "基礎天端").and_then(|l| l.stated.or(l.measured));
+    let sill_height_mm = match (z_1fl, z_kiso) {
+        (Some(f), Some(k)) if (50.0..=400.0).contains(&(f - k)) => Some((f - k).round()),
+        _ => None,
+    };
+
+    Section { levels: out, pitches, ceiling_heights, gl, mismatch, exhaust_tower_m, eave_overhang_mm, sill_height_mm }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn section_parses_exhaust_eave_and_sill() {
+        assert_eq!(parse_exhaust_tower_m("排気塔 GL+5,840"), Some(5.8));
+        assert_eq!(parse_exhaust_tower_m("自然換気用換気塔 H=6.2m"), Some(6.2));
+        assert_eq!(parse_eave_overhang_mm("軒の出=600"), Some(600.0));
+        assert_eq!(parse_eave_overhang_mm("軒の出 450"), Some(450.0));
+    }
 }

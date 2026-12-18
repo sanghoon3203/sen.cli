@@ -154,8 +154,9 @@ def export_sen_sim_xlsx(
     summer_res: dict[str, Any] | None,
     review_gate: dict[str, Any],
     stage: str,
+    input_gate: dict[str, Any] | None = None,
 ) -> str:
-    """Write 4-sheet BAQOOL-format verification workbook (`検算.xlsx`) for a `sen_sim` run."""
+    """Write 5-sheet BAQOOL-format verification workbook (`検算.xlsx`) for a `sen_sim` run."""
     w_by_ref = {r["ref"]: r for r in (winter_res or {}).get("rooms", [])}
     c_by_ref = {r["ref"]: r for r in (summer_res or {}).get("rooms", [])}
     fname = building_ir.get("fileName") or "drawing.jww"
@@ -233,28 +234,67 @@ def export_sen_sim_xlsx(
     if model.has_underfloor:
         s3_rows.append(["underfloor", "B", "床下チャンバー", "plenum", 0.0, round(model.underfloor_gnd_ua_wk, 3), 0.0])
 
-    # Sheet 4: 外皮U値計算
+    # Sheet 4: 外皮U値計算 (with 基礎A/B comparison, ηAH, Q値, 8-ori sash audit)
+    fnd_c = uvalue_res.get("foundationComparison") or {}
+    fa = fnd_c.get("foundationA") or {}
+    fb = fnd_c.get("foundationB") or {}
+    eave_s = uvalue_res.get("eaveShading") or {}
     s4_rows: list[list[Any]] = [
-        ["外皮U値・冷房期ηAC・個別サッシュ監査表", "", "", "", "", "", "", ""],
-        ["設計地域", uvalue_res.get("city"), "地域区分", uvalue_res.get("region"), "UA値(W/m2K)", uvalue_res.get("uaValueWM2K"), "断熱等級", uvalue_res.get("insulationGrade")],
-        ["冷房期ηAC(%)", uvalue_res.get("etaAC"), "延床面積(m2)", uvalue_res.get("floorAreaM2"), "外皮総面積(m2)", uvalue_res.get("envelopeAreaM2"), "総熱損失係数Σ(UA)", uvalue_res.get("totalHeatLossWK")],
+        ["外皮U値・ηAC/ηAH・基礎A/B比較・個別サッシュ監査表", "", "", "", "", "", "", "", "", ""],
+        ["設計地域", uvalue_res.get("city"), "地域区分", uvalue_res.get("region"), "UA値(W/m2K)", uvalue_res.get("uaValueWM2K"), "Q値(W/m2K)", uvalue_res.get("qValueWM2K"), "断熱等級", uvalue_res.get("insulationGrade")],
+        ["冷房期ηAC(%)", uvalue_res.get("etaAC"), "暖房期ηAH(%)", uvalue_res.get("etaAH"), "延床面積(m2)", uvalue_res.get("floorAreaM2"), "外皮総面積(m2)", uvalue_res.get("envelopeAreaM2"), "総熱損失Σ(UA)", uvalue_res.get("totalHeatLossWK")],
+        ["基礎A(新)ψA/QA", f"{fa.get('psiWMK', '-')} / {fa.get('qWK', '-')}", "基礎B(旧)ψB/QB", f"{fb.get('psiEffWMK', '-')} / {fb.get('qWK', '-')}", "B vs A差(%)", fnd_c.get("diffPctBvsA"), "採用基礎式", f"基礎{fnd_c.get('selectedMethod', 'A')}", "庇補正fC/fH", f"{eave_s.get('fC', '-')} / {eave_s.get('fH', '-')}"],
         [],
-        ["No", "型番(コード)", "幅W(m)", "高H(m)", "面積(m2)", "個別U値(W/m2K)", "熱損失UA(W/K)", "確認状態"],
+        ["No", "シリーズ", "型番(コード)", "方位", "幅W(m)", "高H(m)", "面積(m2)", "U値(W/m2K)", "ηC / ηH", "確認状態"],
     ]
     for idx, s in enumerate(uvalue_res.get("sashes", []), start=1):
         u_val = s.get("u_W_m2K")
         area = float(s.get("area_m2", 0.0))
-        status = "確定(カタログ/指定)" if u_val is not None else "未確認(要回答)"
+        status = f"確定({s.get('uSource', 'catalog')})" if u_val is not None else "未確認(要回答)"
+        eta_str = f"{s.get('etaC', '-')} / {s.get('etaH', '-')}"
         s4_rows.append([
             idx,
+            s.get("series", "APW430"),
             s.get("code", ""),
+            s.get("orientation", "-"),
             s.get("w_m"),
             s.get("h_m"),
             round(area, 3),
             u_val,
-            round(area * float(u_val), 4) if u_val is not None else None,
+            eta_str,
             status,
         ])
+
+    # Sheet 5: 抽出検算・規則判定 (InputManifest, Foundation AC3640, ふかし壁/PS >= 0.08m2, Heat Source Guidance)
+    ig = input_gate or {}
+    fa_aud = (winter_res or {}).get("foundationAudit") or {}
+    ac_aud = fa_aud.get("acPlacement") or {}
+    conn_aud = fa_aud.get("connectivity") or {}
+    s5_rows: list[list[Any]] = [
+        ["BAQOOL v2 抽出検算・建築規則判定シート", "", "判定状態", ig.get("status", "UNKNOWN"), "モード", ig.get("mode", "-")],
+        ["チェック項目", "状態", "詳細", "", "", ""],
+    ]
+    for chk in ig.get("checks") or []:
+        s5_rows.append([chk.get("label", ""), "OK" if chk.get("ok") else "MISSING", chk.get("detail", ""), "", "", ""])
+    s5_rows.append([])
+    s5_rows.append(["基礎・AC 3,640mm クリアランス & BFS 接続監査", "基礎方式", fa_aud.get("method", "-"), "全区画接続", conn_aud.get("allConnected", "-"), "孤立区画", str(conn_aud.get("isolatedZones", []))])
+    s5_rows.append(["AC 3,640mm 前方障害なし", ac_aud.get("clearance3640Ok", True), "障害距離(mm)", ac_aud.get("clearDistMm", 3640), "ショートサーキットリスク", ac_aud.get("shortCircuitRisk", False)])
+    s5_rows.append([])
+    s5_rows.append(["ふかし壁 / PS 対象室", "種別/コード", "幅(mm)×奥行(mm)", "純有効面積A_net(m2)", "0.08m2基準", "隠蔽優先区分 / 経路", "熱損失UA(W/K)"])
+    for ch in (winter_res or {}).get("chaseAudit") or []:
+        s5_rows.append([
+            ch.get("toRoomName", ""),
+            f"{ch.get('kind', 'fukashi')} / {ch.get('ductCode', 'D105')}",
+            f"{int(ch.get('widthMm', 910))}×{int(ch.get('depthMm', 105))}",
+            round(float(ch.get("netAreaM2", 0.0)), 4),
+            "PASS" if ch.get("pass008") else "FAIL (<0.08)",
+            f"{ch.get('hiddenZone', '-')} / {'直上直下(r=0.7)' if ch.get('straightVertical') else '横引折曲(r=0.5)'}",
+            ch.get("chaseUaWK", 0.0),
+        ])
+    g = (winter_res or {}).get("heatSourceGuidance")
+    if g:
+        s5_rows.append([])
+        s5_rows.append(["熱源室設定温度ガイダンス", "目標居室最小(℃)", g.get("targetHabitableC"), "必要熱源設定(℃)", g.get("requiredHeatSourceTempC"), "必要負荷(W)", f"{g.get('heatingLoadW')}W ({g.get('suggestedAcCapacity')})"])
 
     return _write_xlsx_package(
         Path(xlsx_path),
@@ -262,7 +302,8 @@ def export_sen_sim_xlsx(
             ("室温確認", s1_rows, {1, 2, 9}, [18, 10, 18, 16, 12, 13, 13, 13, 12, 16, 13, 13, 15]),
             ("開口リスト", s2_rows, {1}, [8, 14, 26, 16, 16, 14]),
             ("伝熱リスト", s3_rows, {1, 8}, [20, 18, 16, 18, 16, 16, 14]),
-            ("外皮U値計算", s4_rows, {1, 2, 5}, [14, 20, 12, 12, 14, 16, 16, 22]),
+            ("外皮U値計算", s4_rows, {1, 2, 6}, [8, 12, 18, 8, 10, 10, 12, 13, 15, 22]),
+            ("抽出検算・規則判定", s5_rows, {1, 2, 9, 12}, [28, 16, 24, 18, 14, 24, 14]),
         ],
     )
 

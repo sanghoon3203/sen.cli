@@ -19,7 +19,16 @@ from typing import Any
 CP_AIR_J_KGK = 1006.0
 RHO_AIR_20C = 1.205
 HEAT_CAPACITY_M3H_WK = 0.34  # rho * cp / 3600 [W/(m3/h * K)]
-SOLAR_PEAK_W_M2 = {"N": 90.0, "E": 260.0, "S": 320.0, "W": 380.0}
+SOLAR_PEAK_W_M2 = {
+    "N": 90.0,
+    "NE": 185.0,
+    "E": 260.0,
+    "SE": 300.0,
+    "S": 320.0,
+    "SW": 365.0,
+    "W": 380.0,
+    "NW": 210.0,
+}
 
 
 def _solve_linear(A: list[list[float]], b: list[float]) -> list[float]:
@@ -437,7 +446,10 @@ def extract_building_model(
             )
             r.ua_out_wk = round(ua_out, 4)
             r.solar_win_w_factor = round(
-                sum(r.win_m2_by_ori.get(o, 0.0) * SOLAR_PEAK_W_M2[o] * eta_c for o in ("N", "E", "S", "W")),
+                sum(
+                    r.win_m2_by_ori.get(o, 0.0) * SOLAR_PEAK_W_M2.get(o, 260.0) * eta_c
+                    for o in r.win_m2_by_ori
+                ),
                 2,
             )
 

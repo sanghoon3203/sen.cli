@@ -10,6 +10,7 @@
 //! judge what stays ambiguous.
 
 pub mod assembly;
+pub mod foundation;
 pub mod grid;
 pub mod layers;
 pub mod plan;

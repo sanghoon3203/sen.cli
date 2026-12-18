@@ -216,9 +216,14 @@ def compile_house_spec(
     extra_set_temps = {int(k): float(v) for k, v in (cond.get("set_temps") or {}).items() if float(v) > 0.0}
 
     rooms = sorted(spec["rooms"], key=lambda r: int(r["no"]))
-    n = len(rooms)
-    if n < 1:
+    n_base = len(rooms)
+    if n_base < 1:
         raise ValueError("At least 1 room is required")
+
+    op = spec["openings"]
+    duct_specs = list(op.get("ducts") or [])
+    ext_chase_ducts = [di for di, d in enumerate(duct_specs) if float(d.get("chase_ua_wk") or 0.0) > 0.0]
+    n = n_base + len(ext_chase_ducts)
 
     lv = spec["levels"]
     fl1 = float(lv.get("fl1_m", 0.545))
@@ -311,15 +316,17 @@ def compile_house_spec(
                 "z": float(ret.get("z", fl1)),
             })
 
-    names = ["外気"] + [r["name"] for r in rooms]
+    names = ["外気"] + [r["name"] for r in rooms] + [
+        f"風道_{d.get('to', di)}" for di, d in enumerate(duct_specs) if di in ext_chase_ducts
+    ]
     set_temp = [0.0] * (n + 1)
     set_temp[2] = heat_source_temp
     for rno, t in extra_set_temps.items():
-        if 1 <= rno <= n:
+        if 1 <= rno <= n_base:
             set_temp[rno] = t
     gain = [0.0] * (n + 1)
     for rno, w in internal_gains.items():
-        if 1 <= rno <= n:
+        if 1 <= rno <= n_base:
             gain[rno] = w
 
     u_tbl = spec["u_values"]["table"]
@@ -422,21 +429,63 @@ def compile_house_spec(
             if uc > 0:
                 openings.append(Opening(int(it["from"]), int(it["to"]), 0.0098 * uc, z_bot, "UC20"))
 
-    for d in op.get("ducts") or []:
+    duct_audit: list[dict[str, Any]] = []
+    ext_chase_cursor = n_base + 1
+    for di, d in enumerate(duct_specs):
         loss_f = float(d.get("loss_factor", 0.7))
-        d_aa = DUCT_A_MAP.get(str(d.get("duct_code", "D105")), 0.0575)
-        l1 = d_aa * float(d.get("count_a1", 1))
-        l2 = d_aa * float(d.get("count_a2", 1))
+        if d.get("net_area_m2") is not None:
+            a_net = max(0.005, float(d["net_area_m2"]))
+            l1 = a_net * 0.7
+            l2 = a_net * 0.7
+        elif d.get("fukashi_width_m") is not None and d.get("fukashi_depth_m") is not None:
+            fw = float(d["fukashi_width_m"])
+            fd = float(d["fukashi_depth_m"])
+            studs = float(d.get("stud_count", max(0, int(fw / 0.91))))
+            p_ded = float(d.get("pipe_deduction_m2", 0.0))
+            a_net = max(0.005, fw * fd - 0.045 * fd * studs - p_ded)
+            l1 = a_net * 0.7
+            l2 = a_net * 0.7
+        else:
+            d_aa = DUCT_A_MAP.get(str(d.get("duct_code", "D105")), 0.0575)
+            l1 = d_aa * float(d.get("count_a1", 1))
+            l2 = d_aa * float(d.get("count_a2", 1))
+            a_net = round(l1 / 0.7, 4)
+
         l3 = _resolve_grille_alpha({"type": d.get("grille_type", "150x800"), "alpha_a": d.get("alpha_a3")}, grille_filter)
-        tot = (1.0 / math.sqrt(1.0 / (l1 * l1) + 1.0 / (l2 * l2) + 1.0 / (l3 * l3))) * loss_f
-        openings.append(Opening(int(d["from"]), int(d["to"]), tot, heights["O10"], "風道"))
+        tot = (1.0 / math.sqrt(1.0 / max(l1 * l1, 1e-12) + 1.0 / max(l2 * l2, 1e-12) + 1.0 / max(l3 * l3, 1e-12))) * loss_f
+        c_ua = float(d.get("chase_ua_wk") or 0.0)
+        chase_node = None
+        if c_ua > 0.0 and di in ext_chase_ducts:
+            chase_node = ext_chase_cursor
+            ext_chase_cursor += 1
+            ka[0][chase_node] = round(c_ua, 4)
+            # Two series legs each sqrt(2)*tot keep net airflow resistance identical to single opening `tot`
+            seg_aa = tot * math.sqrt(2.0)
+            z_mid = (heights["O8"] + heights["O10"]) * 0.5
+            openings.append(Opening(int(d["from"]), chase_node, seg_aa, z_mid, "風道(外皮側入口)"))
+            openings.append(Opening(chase_node, int(d["to"]), seg_aa, heights["O10"], "風道(外皮側出口)"))
+        else:
+            openings.append(Opening(int(d["from"]), int(d["to"]), tot, heights["O10"], "風道"))
+
+        duct_audit.append({
+            "from": int(d["from"]),
+            "to": int(d["to"]),
+            "ductCode": str(d.get("duct_code", "D105")),
+            "netAreaM2": round(a_net, 4),
+            "pass008": a_net >= 0.08,
+            "lossFactor": loss_f,
+            "effAlphaA": round(tot, 5),
+            "chaseUaWK": round(c_ua, 4),
+            "chaseNode": chase_node,
+        })
 
     for e in doorless_expanded + other_direct + return_expanded:
         openings.append(Opening(int(e["from"]), int(e["to"]), round(float(e["alpha_a"]), 4), float(e["z"]), e.get("name", "その他開口")))
 
     meta = {
         "project_name": spec.get("project_name"),
-        "rooms": n,
+        "rooms": n_base,
+        "total_nodes": n,
         "conditions_used": {
             "outdoor_temp": outdoor,
             "heat_source_temp": heat_source_temp,
@@ -444,6 +493,7 @@ def compile_house_spec(
             "grille_filter": grille_filter,
         },
         "window_audit": window_audit,
+        "duct_audit": duct_audit,
         "assumptions": assumptions,
     }
     return (
@@ -727,4 +777,86 @@ def solve_house_spec(
         spec, conditions_override, allow_average_window_u=allow_average_window_u
     )
     res = solve_converged(h_in, a_in, input_label=str(spec.get("project_name") or "house_spec"))
+    base_n = int(meta.get("rooms") or len(res["rooms"]))
+    if len(res["rooms"]) > base_n:
+        res["chaseNodes"] = res["rooms"][base_n:]
+        res["rooms"] = res["rooms"][:base_n]
     return res, meta
+
+
+def solve_required_heat_source_temp(
+    spec: dict[str, Any],
+    *,
+    target_habitable_c: float = 23.0,
+    target_nonhab_c: float = 20.0,
+    min_c: float = 26.0,
+    max_c: float = 36.0,
+    allow_average_window_u: bool = False,
+) -> dict[str, Any]:
+    """Find minimum heat-source setpoint (0.5C precision) achieving `target_habitable_c`."""
+    hab_nos = {
+        int(r["no"]) for r in spec.get("rooms") or []
+        if r.get("floor") in ("1F", "2F", "3F") and r.get("zone_kind", "habitable") == "habitable"
+    }
+    nonhab_nos = {
+        int(r["no"]) for r in spec.get("rooms") or []
+        if r.get("floor") in ("1F", "2F", "3F") and r.get("zone_kind") in ("non-habitable", "bath", "stair")
+    }
+
+    def _eval(t_set: float) -> tuple[float, float, float, float, dict[str, Any]]:
+        sim, _ = solve_house_spec(
+            spec,
+            {"heat_source_temp": round(t_set, 1)},
+            allow_average_window_u=allow_average_window_u,
+        )
+        t_map = {int(r["no"]): float(r["temp"]) for r in sim["rooms"]}
+        h_temps = [t_map[no] for no in hab_nos if no in t_map]
+        nh_temps = [t_map[no] for no in nonhab_nos if no in t_map]
+        h_min = min(h_temps) if h_temps else 0.0
+        h_spread = (max(h_temps) - h_min) if h_temps else 0.0
+        nh_min = min(nh_temps) if nh_temps else h_min
+        return h_min, nh_min, h_spread, float(sim["heatingLoad"]), sim
+
+    lo_step = int(round(min_c * 2))
+    hi_step = int(round(max_c * 2))
+    best = None
+    best_max = _eval(hi_step / 2.0)
+    if best_max[0] < target_habitable_c:
+        req_c = max_c
+        res_tuple = best_max
+        achievable = False
+    else:
+        achievable = True
+        l_idx, r_idx = lo_step, hi_step
+        res_tuple = best_max
+        while l_idx <= r_idx:
+            mid = (l_idx + r_idx) // 2
+            cur = _eval(mid / 2.0)
+            if cur[0] >= target_habitable_c:
+                best = (mid / 2.0, cur)
+                r_idx = mid - 1
+            else:
+                l_idx = mid + 1
+        req_c, res_tuple = best if best is not None else (max_c, best_max)
+
+    h_min, nh_min, h_spread, load_w, _ = res_tuple
+    if load_w <= 2400.0:
+        ac_class = "2.8 kW (10畳クラス)"
+    elif load_w <= 3600.0:
+        ac_class = "4.0 kW (14畳クラス)"
+    elif load_w <= 5200.0:
+        ac_class = "5.6 kW (18畳クラス)"
+    else:
+        ac_class = "7.1 kW (23畳クラス)"
+
+    return {
+        "targetHabitableC": target_habitable_c,
+        "targetNonHabitableC": target_nonhab_c,
+        "requiredHeatSourceTempC": round(req_c, 1),
+        "achievableAtMax": achievable,
+        "habitableMinC": round(h_min, 2),
+        "nonHabitableMinC": round(nh_min, 2),
+        "habitableSpreadC": round(h_spread, 2),
+        "heatingLoadW": round(load_w, 1),
+        "suggestedAcCapacity": ac_class,
+    }

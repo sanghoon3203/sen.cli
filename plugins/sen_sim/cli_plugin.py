@@ -19,20 +19,38 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sen_sim.excel_export import export_sen_sim_xlsx
+from sen_sim.manifest import evaluate_input_manifest
+from sen_sim.model_builder import optimize_baqool_v2
 from sen_sim.pdf_report import generate_pdf_report
 from sen_sim.physics import extract_building_model, solve_scenario
+from sen_sim.proof_pdf import generate_extraction_proof_pdf
 from sen_sim.recommender import build_stage1_companion_ops, build_stage2_draft_ops, recommend_grilles
 from sen_sim.uvalue import compute_envelope
 
 
-def _evaluate_review_gate(winter_res: dict[str, Any] | None, summer_res: dict[str, Any] | None) -> dict[str, Any]:
-    """Check designer confirmation gate (<20.0C habitable heating, >3.5C spread, >27.0C cooling)."""
+def _evaluate_review_gate(
+    winter_res: dict[str, Any] | None,
+    summer_res: dict[str, Any] | None,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Check designer confirmation gate (居室 >=23.0C, spread <=3.5C, 非居室 >=20.0C, cooling <=27.0C)."""
+    params = params or {}
+    t_hab_min = float(params.get("targetHabitableMinC", 23.0))
+    t_spread_max = float(params.get("targetMaxSpreadC", 3.5))
+    t_nonhab_min = float(params.get("targetNonHabitableMinC", 20.0))
+
     reasons: list[str] = []
+    nonhab_warnings: list[str] = []
     if winter_res:
-        if float(winter_res["habitableMinCoreC"]) < 20.0:
-            reasons.append(f"冬季居室最小温度 {winter_res['habitableMinCoreC']}℃ < 20.0℃")
-        if float(winter_res["habitableSpreadC"]) > 3.5:
-            reasons.append(f"冬季居室間温度差 {winter_res['habitableSpreadC']}℃ > 3.5℃")
+        h_min = float(winter_res.get("habitableMinMacroC", winter_res.get("habitableMinCoreC", 0.0)))
+        if h_min < t_hab_min:
+            reasons.append(f"冬季居室最小温度 {h_min:.2f}℃ < {t_hab_min:.1f}℃")
+        h_spread = float(winter_res.get("habitableSpreadMacroC", winter_res.get("habitableSpreadC", 0.0)))
+        if h_spread > t_spread_max:
+            reasons.append(f"冬季居室間温度差 {h_spread:.2f}℃ > {t_spread_max:.1f}℃")
+        nh_min = winter_res.get("nonHabitableMinMacroC")
+        if nh_min is not None and float(nh_min) < t_nonhab_min:
+            nonhab_warnings.append(f"非居室最小温度 {float(nh_min):.2f}℃ < {t_nonhab_min:.1f}℃")
     if summer_res:
         if float(summer_res["habitableMaxCoreC"]) > 27.0:
             reasons.append(f"夏季居室最大温度 {summer_res['habitableMaxCoreC']}℃ > 27.0℃")
@@ -40,6 +58,13 @@ def _evaluate_review_gate(winter_res: dict[str, Any] | None, summer_res: dict[st
         "passed": len(reasons) == 0,
         "requiresDesignerReview": len(reasons) > 0,
         "reasons": reasons,
+        "nonHabitableWarnings": nonhab_warnings,
+        "targets": {
+            "habitableMinC": t_hab_min,
+            "maxSpreadC": t_spread_max,
+            "nonHabitableMinC": t_nonhab_min,
+        },
+        "heatSourceGuidance": (winter_res or {}).get("heatSourceGuidance"),
     }
 
 
@@ -50,8 +75,36 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     mode = str(params.get("mode", "both")).lower()
     apply_option = params.get("applyOption")
 
-    # 1. Envelope UA / etaAC / Insulation Grade / Sash audit
+    # 1. Envelope UA / etaAC / Foundation A vs B / Insulation Grade / Sash audit
     uval = compute_envelope(building_ir, params)
+
+    # 1.5 Mandatory Input Completeness Gate (strict vs preview)
+    manifest = evaluate_input_manifest(building_ir, uval, params)
+    diagnostics = list(uval.get("diagnostics") or [])
+    if manifest.get("watermark"):
+        diagnostics.append({"level": "warning", "code": "PREVIEW_ESTIMATED", "message": manifest["actionablePrompt"]})
+
+    if not manifest["passed"]:
+        proof_written = None
+        if params.get("proofPdfOut"):
+            proof_written = generate_extraction_proof_pdf(str(params["proofPdfOut"]), building_ir, uval, manifest)
+        diagnostics.insert(0, {"level": "error", "code": "INPUT_INCOMPLETE", "message": manifest["actionablePrompt"]})
+        return {
+            "schema": "sen-plugin-response/1",
+            "converged": True,
+            "results": {
+                "status": "INPUT_INCOMPLETE",
+                "stage": "Stage0_InputGateBlocked",
+                "inputGate": manifest,
+                "uvalue": uval,
+                "uaValueWM2K": uval["uaValueWM2K"],
+                "etaAC": uval["etaAC"],
+                "proofPdfReport": proof_written,
+            },
+            "draftOps": [],
+            "companionSheets": [],
+            "diagnostics": diagnostics,
+        }
 
     # 2. Extract 3D story model & story coordinate offsets back to source CAD
     model = extract_building_model(building_ir, uval, params)
@@ -72,14 +125,21 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     multi_file = bool(stories_meta) and len(primary_source_files) < len(stories_meta)
     target_story = next(iter(sorted(primary_source_files)), "1F") if multi_file else None
 
-    # 3. Initial Heating / Cooling simulations
+    # 3. Initial Heating (BAQOOL v2 unified optimizer) & Cooling simulations
     run_heat = mode in ("both", "heating")
     run_cool = mode in ("both", "cooling")
-    winter_base = solve_scenario(model, "heating", {}, params) if run_heat else None
+    use_legacy = str(params.get("engine", "baqool_v2")).lower() == "legacy"
+
+    def _run_heating(xy_map: dict[str, tuple[float, float]] | None = None) -> dict[str, Any]:
+        if use_legacy:
+            return solve_scenario(model, "heating", xy_map or {}, params)
+        return optimize_baqool_v2(building_ir, uval, model, params, xy_map or {})
+
+    winter_base = _run_heating({}) if run_heat else None
     summer_base = solve_scenario(model, "cooling", {}, params) if run_cool else None
 
     # 4. 2.5D Sub-Zone A/B/C Floor Grille Recommendations
-    recs = recommend_grilles(model, winter_base or solve_scenario(model, "heating", {}, params), summer_base)
+    recs = recommend_grilles(model, winter_base or _run_heating({}), summer_base)
 
     texts = [str(t.get("text") or "") for t in (building_ir.get("texts") or [])]
     committed_grilles = [
@@ -90,7 +150,6 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     draft_ops: list[dict[str, Any]] = []
     compose_req: dict[str, Any] | None = None
     companion_sheets: list[dict[str, Any]] = []
-    diagnostics = list(uval.get("diagnostics") or [])
 
     if apply_option is None:
         # Stage 1: Non-destructive recommendation & comparison sheet
@@ -110,7 +169,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
         # Stage 2: Designer selected Option A/B/C -> Pass 1 drafts grilles, Pass 2 verifies & emits final sheets
         stage = f"Stage2_Applied_{apply_option}"
         d_ops, chosen_xy = build_stage2_draft_ops(apply_option, recs, story_offsets, target_story=target_story, overlay_target=overlay_target)
-        winter_final = solve_scenario(model, "heating", chosen_xy, params) if run_heat else None
+        winter_final = _run_heating(chosen_xy) if run_heat else None
         summer_final = solve_scenario(model, "cooling", chosen_xy, params) if run_cool else None
 
         if iteration == 1 and not committed_grilles and d_ops:
@@ -138,7 +197,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
                     "kind": "floor_grille",
                     "room": rrec.get("roomName") or rref,
                     "preferredXy": xy_local,
-                    "spec": "床ガラリ：W165*L807(城東テクノYV-15079)",
+                    "spec": f"床ガラリ：城東テクノ {rrec.get('grilleSpec', 'YV-15079')}",
                     "note": f"※{opt_letter}案 居住域{w_sub.get('coreLowerTempC', 21.0)}℃/窓際{w_sub.get('perimeterTempC', 20.0)}℃",
                 })
             if comp_items:
@@ -169,9 +228,22 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
                 })
             diagnostics.append({"level": "info", "message": f"Stage 2 Pass {iteration}: 作図済み床ガラリ({len(committed_grilles)}件)を検証し最終結果・図面を確定"})
 
-    review_gate = _evaluate_review_gate(winter_final, summer_final)
+    review_gate = _evaluate_review_gate(winter_final, summer_final, params)
     if review_gate["requiresDesignerReview"]:
         diagnostics.append({"level": "warning", "code": "DESIGN_REVIEW_GATE", "message": "; ".join(review_gate["reasons"])})
+
+    proof_written = None
+    proof_out = params.get("proofPdfOut")
+    if proof_out and converged:
+        proof_written = generate_extraction_proof_pdf(
+            str(proof_out),
+            building_ir,
+            uval,
+            manifest,
+            foundation_audit=(winter_final or {}).get("foundationAudit"),
+            chase_audit=(winter_final or {}).get("chaseAudit"),
+            winter_res=winter_final,
+        )
 
     pdf_written = None
     pdf_out = params.get("pdfOut")
@@ -186,6 +258,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             recs,
             stage,
             review_gate,
+            input_gate=manifest,
         )
 
     xlsx_written = None
@@ -200,21 +273,29 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             summer_final,
             review_gate,
             stage,
+            input_gate=manifest,
         )
 
     resp: dict[str, Any] = {
         "schema": "sen-plugin-response/1",
         "converged": converged,
         "results": {
+            "status": manifest["status"],
             "stage": stage,
+            "inputGate": manifest,
             "uvalue": uval,
             "uaValueWM2K": uval["uaValueWM2K"],
             "etaAC": uval["etaAC"],
+            "etaAH": uval.get("etaAH"),
             "heating": winter_final,
             "cooling": summer_final,
             "recommendations": recs,
             "committedGrilles": committed_grilles,
+            "foundationAudit": (winter_final or {}).get("foundationAudit"),
+            "chaseAudit": (winter_final or {}).get("chaseAudit"),
+            "heatSourceGuidance": (winter_final or {}).get("heatSourceGuidance"),
             "reviewGate": review_gate,
+            "proofPdfReport": proof_written,
             "pdfReport": pdf_written,
             "xlsxReport": xlsx_written,
         },

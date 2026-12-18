@@ -102,11 +102,12 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
         .map(|(n, b)| (b.as_slice(), Some(n.as_str())))
         .collect();
 
-    let want_pdf = cfg
-        .params
-        .get("pdfOut")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
+    let want_pdf = ["pdfOut", "proofPdfOut"].iter().any(|k| {
+        cfg.params
+            .get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    });
     let extra_backdrops: Vec<Value> = if want_pdf {
         let mut bs = Vec::with_capacity(loaded_extras.len());
         for (ename, ebytes) in &loaded_extras {

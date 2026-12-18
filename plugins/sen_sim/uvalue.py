@@ -8,9 +8,13 @@ Pure Python stdlib implementation supporting:
 """
 from __future__ import annotations
 
+import csv
+import json
 import math
 import re
 import unicodedata
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from pathlib import Path
 from typing import Any
 
 INSULATION_LAMBDA: dict[str, float] = {
@@ -154,14 +158,97 @@ KNOWN_SASH_U: dict[str, float] = {
 
 # Cooling orientation incident-solar adjustment factors (nu_C, Region 6 representative)
 NU_COOLING: dict[str, float] = {"N": 0.329, "E": 0.512, "S": 0.434, "W": 0.512}
-# Outer surface solar absorptance * outer surface R_se multiplier (wall/roof contribution to etaAC)
-SOLAR_EXT_WALL_FAC = 0.025 * 0.65
-SOLAR_ROOF_FAC = 0.020 * 0.70
+# Complete MLIT 8-region x 8-orientation tables from U値計算.xlsx
+ORIENTATIONS_8 = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+NU_COOLING_TABLE: dict[int, dict[str, float]] = {
+    1: {"N": 0.329, "NE": 0.430, "E": 0.545, "SE": 0.560, "S": 0.502, "SW": 0.526, "W": 0.508, "NW": 0.411, "TOP": 1.0, "BOTTOM": 0.0},
+    2: {"N": 0.341, "NE": 0.412, "E": 0.503, "SE": 0.527, "S": 0.507, "SW": 0.548, "W": 0.529, "NW": 0.428, "TOP": 1.0, "BOTTOM": 0.0},
+    3: {"N": 0.335, "NE": 0.390, "E": 0.468, "SE": 0.487, "S": 0.476, "SW": 0.550, "W": 0.553, "NW": 0.447, "TOP": 1.0, "BOTTOM": 0.0},
+    4: {"N": 0.322, "NE": 0.426, "E": 0.518, "SE": 0.508, "S": 0.437, "SW": 0.481, "W": 0.481, "NW": 0.401, "TOP": 1.0, "BOTTOM": 0.0},
+    5: {"N": 0.373, "NE": 0.437, "E": 0.500, "SE": 0.500, "S": 0.472, "SW": 0.520, "W": 0.518, "NW": 0.442, "TOP": 1.0, "BOTTOM": 0.0},
+    6: {"N": 0.341, "NE": 0.431, "E": 0.512, "SE": 0.498, "S": 0.434, "SW": 0.491, "W": 0.504, "NW": 0.427, "TOP": 1.0, "BOTTOM": 0.0},
+    7: {"N": 0.307, "NE": 0.415, "E": 0.509, "SE": 0.490, "S": 0.412, "SW": 0.479, "W": 0.495, "NW": 0.406, "TOP": 1.0, "BOTTOM": 0.0},
+    8: {"N": 0.325, "NE": 0.414, "E": 0.515, "SE": 0.528, "S": 0.480, "SW": 0.517, "W": 0.505, "NW": 0.411, "TOP": 1.0, "BOTTOM": 0.0},
+}
+NU_HEATING_TABLE: dict[int, dict[str, float]] = {
+    1: {"N": 0.260, "NE": 0.333, "E": 0.564, "SE": 0.823, "S": 0.935, "SW": 0.790, "W": 0.535, "NW": 0.325, "TOP": 1.0, "BOTTOM": 0.0},
+    2: {"N": 0.263, "NE": 0.341, "E": 0.554, "SE": 0.766, "S": 0.856, "SW": 0.753, "W": 0.544, "NW": 0.341, "TOP": 1.0, "BOTTOM": 0.0},
+    3: {"N": 0.284, "NE": 0.348, "E": 0.540, "SE": 0.751, "S": 0.851, "SW": 0.750, "W": 0.542, "NW": 0.351, "TOP": 1.0, "BOTTOM": 0.0},
+    4: {"N": 0.256, "NE": 0.330, "E": 0.531, "SE": 0.724, "S": 0.815, "SW": 0.723, "W": 0.527, "NW": 0.326, "TOP": 1.0, "BOTTOM": 0.0},
+    5: {"N": 0.238, "NE": 0.310, "E": 0.568, "SE": 0.846, "S": 0.983, "SW": 0.815, "W": 0.538, "NW": 0.297, "TOP": 1.0, "BOTTOM": 0.0},
+    6: {"N": 0.261, "NE": 0.325, "E": 0.579, "SE": 0.833, "S": 0.936, "SW": 0.763, "W": 0.523, "NW": 0.317, "TOP": 1.0, "BOTTOM": 0.0},
+    7: {"N": 0.227, "NE": 0.281, "E": 0.543, "SE": 0.843, "S": 1.023, "SW": 0.848, "W": 0.548, "NW": 0.284, "TOP": 1.0, "BOTTOM": 0.0},
+    8: {"N": 0.0, "NE": 0.0, "E": 0.0, "SE": 0.0, "S": 0.0, "SW": 0.0, "W": 0.0, "NW": 0.0, "TOP": 0.0, "BOTTOM": 0.0},
+}
+# Opaque envelope solar absorptance * R_se factor (`η = 0.034 * U` from U値計算.xlsx)
+OPAQUE_ETA_FACTOR = 0.034
+YKK_SASH_DB_PATH = Path(__file__).resolve().parent / "data" / "ykk_sash_db.json"
+_YKK_SASH_DB_CACHE: dict[str, Any] | None = None
 
 DEFAULT_WALL_SPEC = {"in_mat": "HGW16k", "in_m": 0.105, "out_mat": "PF1種2号CⅡ", "out_m": 0.030}
 DEFAULT_CEILING_SPEC = {"mat": "BGW18k", "m": 0.300, "outer_only": False}
 DEFAULT_FLOOR_EXT_SPEC = {"in_mat": "HGW16k", "in_m": 0.200, "out_mat": None, "out_m": 0.0}
 DEFAULT_FOUNDATION_SPEC = {"wall_mat": "XPS3種", "wall_m": 0.060, "floor_mat": "XPS1種", "floor_m": 0.025}
+
+
+def _roundup(val: float, digits: int) -> float:
+    q = Decimal(10) ** (-digits)
+    d = Decimal(str(round(val, digits + 8))).quantize(q, rounding=ROUND_CEILING)
+    return float(d)
+
+
+def _rounddown(val: float, digits: int) -> float:
+    q = Decimal(10) ** (-digits)
+    d = Decimal(str(round(val, digits + 8))).quantize(q, rounding=ROUND_FLOOR)
+    return float(d)
+
+
+def _load_ykk_sash_db(reload: bool = False) -> dict[str, Any]:
+    global _YKK_SASH_DB_CACHE
+    if _YKK_SASH_DB_CACHE is not None and not reload:
+        return _YKK_SASH_DB_CACHE
+    if YKK_SASH_DB_PATH.exists():
+        try:
+            _YKK_SASH_DB_CACHE = json.loads(YKK_SASH_DB_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            _YKK_SASH_DB_CACHE = {"entries": {}}
+    else:
+        _YKK_SASH_DB_CACHE = {"entries": {}}
+    return _YKK_SASH_DB_CACHE
+
+
+def import_ykk_sash_csv(csv_path: str | Path, db_path: str | Path | None = None, series: str = "APW430") -> int:
+    """Import YKK AP WindEye/performance CSV rows (`code,u,etaCShading,etaHShading,wMm,hMm,windowType`) into the JSON DB."""
+    target = Path(db_path) if db_path else YKK_SASH_DB_PATH
+    db = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {"schema": "sen-ykk-sash-db/1", "entries": {}}
+    entries = db.setdefault("entries", {}).setdefault(series, {})
+    count = 0
+    with Path(csv_path).open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            code = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(row.get("code") or ""))).upper()
+            if not code or row.get("u") in (None, ""):
+                continue
+            w_mm = int(float(row.get("wMm") or 0))
+            h_mm = int(float(row.get("hMm") or 0))
+            area_m2 = round((w_mm / 1000.0) * (h_mm / 1000.0), 2) if (w_mm and h_mm) else float(row.get("areaM2") or 0.0)
+            entries[code] = {
+                "windowType": row.get("windowType") or "サッシ",
+                "wMm": w_mm,
+                "hMm": h_mm,
+                "areaM2": area_m2,
+                "u": float(row["u"]),
+                "etaCShading": float(row.get("etaCShading") or 0.21),
+                "etaHShading": float(row.get("etaHShading") or 0.20),
+                "etaCGain": float(row.get("etaCGain") or 0.41),
+                "etaHGain": float(row.get("etaHGain") or 0.43),
+                "source": "csv_imported",
+            }
+            count += 1
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
+    _load_ykk_sash_db(reload=True)
+    return count
 
 
 def resolve_lambda(mat: str | float | None) -> float | None:
@@ -181,6 +268,9 @@ def resolve_lambda(mat: str | float | None) -> float | None:
     for alias, target in _SORTED_ALIASES:
         if unicodedata.normalize("NFKC", alias).upper() == up:
             return INSULATION_LAMBDA[target]
+    for k in sorted(INSULATION_LAMBDA, key=len, reverse=True):
+        if unicodedata.normalize("NFKC", k).upper() in up:
+            return INSULATION_LAMBDA[k]
     for alias, target in _SORTED_ALIASES:
         if unicodedata.normalize("NFKC", alias).upper() in up:
             return INSULATION_LAMBDA[target]
@@ -210,6 +300,97 @@ def parse_insulation_expr(expr: str) -> list[tuple[str, float]]:
 
 def _parallel_u(terms: list[tuple[float, float]]) -> float:
     return round(sum(ratio / max(r_tot, 1e-6) for ratio, r_tot in terms if ratio > 0), 4)
+
+
+def calc_foundation_a_and_b(
+    fnd_cfg: dict[str, Any],
+    outer_perimeter_m: float,
+    center_area_m2: float,
+    floor_area_m2: float | None = None,
+    method_override: str | None = None,
+) -> dict[str, Any]:
+    """Compute both MLIT `基礎A(新)` and legacy `基礎B(旧)`, selecting B if Q_B >= 1.10 * Q_A."""
+    d_fw = float(fnd_cfg.get("wall_m", 0.0) or 0.0)
+    lam_fw = resolve_lambda(fnd_cfg.get("wall_mat"))
+    rw = (d_fw / lam_fw) if (lam_fw and d_fw > 0) else 0.0
+
+    d_ff = float(fnd_cfg.get("floor_m", 0.0) or 0.0)
+    lam_ff = resolve_lambda(fnd_cfg.get("floor_mat"))
+    rf = (d_ff / lam_ff) if (lam_ff and d_ff > 0) else 0.0
+
+    perim = max(float(outer_perimeter_m), 4.0)
+    fp_area = max(float(floor_area_m2 or fnd_cfg.get("floor_area_m2") or 55.0), 10.0)
+    c_area = max(0.0, float(center_area_m2 if center_area_m2 is not None else max(0.0, fp_area - perim + 4.0)))
+
+    # Foundation A (MLIT Notification Formula)
+    ins_side = str(fnd_cfg.get("insulation_side") or "exterior").lower()
+    r1 = float(fnd_cfg.get("r1", rw if ins_side != "interior" else 0.0))
+    r4 = float(fnd_cfg.get("r4", rw if ins_side == "interior" else 0.0))
+    r2 = float(fnd_cfg.get("r2", 0.0))
+    r3 = float(fnd_cfg.get("r3", rf))
+    h1 = min(float(fnd_cfg.get("h1_m", 0.4)), 0.4)
+    h2 = float(fnd_cfg.get("h2_m", 0.0))
+    w1 = float(fnd_cfg.get("w1_m", 0.51 if r1 > 0 else 0.0))
+    w2 = float(fnd_cfg.get("w2_m", 0.0))
+    w3 = float(fnd_cfg.get("w3_m", 0.9 if r3 > 0 else 0.0))
+    w_fold = min(max(w2, w3), 0.9)
+
+    rise_term = r1 * (h1 + w1) + r4 * max(h1 - h2, 0.0)
+    base_term = max(0.0, (r2 + 0.5 * r3) * w_fold)
+    psi_a_raw = (
+        1.8
+        - (1.36 * (rise_term ** 0.15) if rise_term > 0 else 0.0)
+        - 0.01 * (6.14 - r1) * (base_term ** 0.5)
+    )
+    psi_a = max(0.05, psi_a_raw)
+    q_a = perim * psi_a
+
+    # Foundation B (Legacy exponential formula from U値計算.xlsx `基礎B(旧)`)
+    kl_raw = 1.30 * math.exp(-0.73 * (rw ** 0.32) - 0.231 * (rf ** 0.42))
+    kf_raw = 0.21 * math.exp(-0.157 * (rw ** 0.30) - 0.20 * rf)
+    kl = _roundup(kl_raw, 4)
+    kf = _roundup(kf_raw, 4)
+    psi_b_eff = kl + (kf * c_area / perim)
+    q_b = perim * psi_b_eff
+
+    diff_pct = ((q_b - q_a) / q_a * 100.0) if q_a > 1e-9 else 0.0
+    ov = str(method_override).upper() if method_override else None
+    if ov == "B":
+        selected = "B"
+        auto_switched = False
+        reason = "ユーザー指定により基礎B(旧)を採用"
+    elif ov == "A":
+        selected = "A"
+        auto_switched = False
+        reason = "ユーザー指定により基礎A(新)を採用"
+    elif q_b >= 1.10 * q_a:
+        selected = "B"
+        auto_switched = True
+        reason = f"基礎Bの熱損失が基礎Aより{diff_pct:+.1f}%大きいため(>=10%基準)安全側の基礎B(旧)を自動採用"
+    else:
+        selected = "A"
+        auto_switched = False
+        reason = f"基礎B/A差が{diff_pct:+.1f}%(10%未満)のため高精度な基礎A(新)を採用"
+
+    psi_sel = psi_b_eff if selected == "B" else psi_a
+    q_sel = q_b if selected == "B" else q_a
+    u_equiv = max(0.05, q_sel / fp_area)
+
+    return {
+        "selectedMethod": selected,
+        "autoSwitchedToB": auto_switched,
+        "reason": reason,
+        "outerPerimeterM": round(perim, 3),
+        "centerAreaM2": round(c_area, 3),
+        "rw": round(rw, 4),
+        "rf": round(rf, 4),
+        "foundationA": {"psiWMK": round(psi_a, 4), "qWK": round(q_a, 4)},
+        "foundationB": {"klWMK": kl, "kfWM2K": kf, "psiEffWMK": round(psi_b_eff, 4), "qWK": round(q_b, 4)},
+        "diffPctBvsA": round(diff_pct, 1),
+        "selectedPsiWMK": round(psi_sel, 4),
+        "qWK": round(q_sel, 4),
+        "uEquivWM2K": round(u_equiv, 4),
+    }
 
 
 def calc_component_u_values(spec: dict[str, Any]) -> dict[str, float]:
@@ -298,20 +479,13 @@ def calc_component_u_values(spec: dict[str, Any]) -> dict[str, float]:
     d_fw = float(fd.get("wall_m", 0.0) or 0.0)
     lam_fw = resolve_lambda(fd.get("wall_mat"))
     if lam_fw is not None and d_fw > 0:
-        rw = d_fw / lam_fw
-        d_ff = float(fd.get("floor_m", 0.0) or 0.0)
-        lam_ff = resolve_lambda(fd.get("floor_mat"))
-        rf = (d_ff / lam_ff) if (lam_ff and d_ff > 0) else 0.0
-        kl = 1.30 * math.exp(-0.73 * (rw ** 0.32) - 0.231 * (rf ** 0.42))
-        kf = 0.21 * math.exp(-0.157 * (rw ** 0.30) - 0.20 * rf)
-        out["foundation_psi"] = round(kl, 4)
-        out["foundation_kf"] = round(kf, 4)
-        # Convert slab psi + kf to equivalent U over 1F footprint for clean envelope table reporting
         floor_1f = max(float(fd.get("floor_area_m2", 55.0) or 55.0), 10.0)
         perim = max(float(fd.get("perim_m", 4.0 * math.sqrt(floor_1f))), 4.0)
-        c_area = max(0.0, floor_1f - perim + 4.0)
-        u_eff = (kl * perim + kf * c_area) / floor_1f
-        out["foundation"] = round(max(0.12, u_eff), 4)
+        c_area = float(fd.get("center_area_m2", max(0.0, floor_1f - perim + 4.0)))
+        ab = calc_foundation_a_and_b(fd, perim, c_area, floor_1f, spec.get("foundation_method"))
+        out["foundation_psi"] = ab["selectedPsiWMK"]
+        out["foundation_kf"] = ab["foundationB"]["kfWM2K"]
+        out["foundation"] = ab["uEquivWM2K"]
     else:
         out["foundation"] = float(spec.get("u_foundation", 0.34))
 
@@ -358,15 +532,67 @@ def decode_sash_code(text: str) -> dict[str, Any] | None:
     return None
 
 
-def lookup_sash_u(code: str, overrides: dict[str, float] | None = None) -> float | None:
+def lookup_sash_spec(
+    code: str | None,
+    overrides: dict[str, Any] | None = None,
+    series: str = "APW430",
+    solar_type: str = "shading",
+) -> dict[str, Any] | None:
+    """Look up YKK AP sash U, etaC, etaH, dimensions and provenance from overrides or ykk_sash_db.json."""
+    if not code:
+        return None
     norm = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(code))).upper()
     if overrides:
         for k, v in overrides.items():
-            if re.sub(r"\s+", "", k).upper() == norm:
-                return float(v)
+            if re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(k))).upper() == norm:
+                if isinstance(v, dict):
+                    return {
+                        "code": norm,
+                        "series": v.get("series", series),
+                        "u": float(v["u"]),
+                        "etaC": float(v.get("etaC", 0.24)),
+                        "etaH": float(v.get("etaH", 0.23)),
+                        "wMm": v.get("wMm"),
+                        "hMm": v.get("hMm"),
+                        "areaM2": v.get("areaM2"),
+                        "source": "user_override",
+                    }
+                return {
+                    "code": norm,
+                    "series": series,
+                    "u": float(v),
+                    "etaC": 0.24,
+                    "etaH": 0.23,
+                    "source": "user_override",
+                }
+    db = _load_ykk_sash_db()
+    entries = db.get("entries") or {}
+    ser_key = re.sub(r"[^A-Z0-9]", "", str(series).upper()) or "APW430"
+    search_order = [ser_key] + [s for s in ("APW430", "APW431", "APW330", "APW331") if s != ser_key]
+    for sk in search_order:
+        hit = (entries.get(sk) or {}).get(norm)
+        if hit:
+            use_gain = str(solar_type).lower() == "gain"
+            return {
+                "code": norm,
+                "series": sk,
+                "windowType": hit.get("windowType", "サッシ"),
+                "wMm": hit.get("wMm"),
+                "hMm": hit.get("hMm"),
+                "areaM2": hit.get("areaM2"),
+                "u": float(hit["u"]),
+                "etaC": float(hit["etaCGain"] if use_gain else hit["etaCShading"]),
+                "etaH": float(hit["etaHGain"] if use_gain else hit["etaHShading"]),
+                "source": hit.get("source", "ykk_db"),
+            }
     if norm in KNOWN_SASH_U:
-        return KNOWN_SASH_U[norm]
+        return {"code": norm, "series": "APW430", "u": KNOWN_SASH_U[norm], "etaC": 0.22, "etaH": 0.21, "source": "known_sash_u"}
     return None
+
+
+def lookup_sash_u(code: str, overrides: dict[str, float] | None = None, series: str = "APW430") -> float | None:
+    spec = lookup_sash_spec(code, overrides=overrides, series=series)
+    return float(spec["u"]) if spec else None
 
 
 def lookup_city_climate(city: str | None) -> tuple[str, int, float, float]:
@@ -637,6 +863,12 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
 
     asm = building_ir.get("assembly") or {}
     env = asm.get("envelope") if isinstance(asm, dict) else None
+    sec_sum = asm.get("sectionSummary") if isinstance(asm, dict) else None
+    fnd_asm = asm.get("foundation") if isinstance(asm, dict) else None
+
+    sash_series = str(params.get("sashSeries", "APW430"))
+    solar_type = str(params.get("glassSolarType", "shading"))
+    fnd_method_ov = params.get("foundationMethod")
 
     u_spec = dict(params.get("insulation") or {})
     det_spec = detected.get("spec") or {}
@@ -644,23 +876,47 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         if part not in u_spec and part in det_spec:
             u_spec[part] = det_spec[part]
     u_spec.setdefault("structure", params.get("structure", "軸組"))
+    if fnd_method_ov:
+        u_spec["foundation_method"] = fnd_method_ov
     for k in ("u_wall", "u_roof", "u_overhang", "u_foundation"):
         if params.get(k) is not None:
             u_spec[k] = params[k]
-    if env and env.get("foundationAreaM2"):
-        fnd_cfg = dict(u_spec.get("foundation") or {})
-        fnd_cfg.setdefault("floor_area_m2", float(env["foundationAreaM2"]))
-        u_spec["foundation"] = fnd_cfg
+    fnd_area_hint = float((env or {}).get("foundationAreaM2") or 55.0)
+    fnd_perim_hint = float((fnd_asm or {}).get("outerPerimeterM") or 0.0)
+    if fnd_perim_hint <= 0.0 and env:
+        by_ori_pre = env.get("exteriorWallsByOrientation") or {}
+        # Estimate 1F outer perimeter from orientation stats if no foundation plan yet
+        perim_est = sum(float(st.get("lengthMm", 0.0)) for st in by_ori_pre.values()) / 1000.0
+        stories_pre = asm.get("stories") or [] if isinstance(asm, dict) else []
+        if len(stories_pre) >= 2 and perim_est > 0:
+            perim_est *= 0.55
+        if perim_est > 8.0:
+            fnd_perim_hint = perim_est
+    if fnd_perim_hint <= 0.0:
+        fnd_perim_hint = 4.0 * math.sqrt(max(fnd_area_hint, 10.0))
+    fnd_cfg = dict(u_spec.get("foundation") or {})
+    if "wall_mat" not in fnd_cfg and "wall_m" not in fnd_cfg:
+        for dk, dv in DEFAULT_FOUNDATION_SPEC.items():
+            fnd_cfg.setdefault(dk, dv)
+    fnd_cfg.setdefault("floor_area_m2", fnd_area_hint)
+    fnd_cfg.setdefault("perim_m", fnd_perim_hint)
+    u_spec["foundation"] = fnd_cfg
 
     comp_u = calc_component_u_values(u_spec)
     u_wall = float(params.get("u_wall", comp_u["wall"]))
     u_roof = float(params.get("u_roof", comp_u["roof"]))
     u_overhang = float(params.get("u_overhang", comp_u["overhang_floor"]))
     u_foundation = float(params.get("u_foundation", comp_u["foundation"]))
+    u_door = float(params.get("u_door", 1.50))
     u_window_default = float(params.get("u_window", 1.15))
-    eta_window = float(params.get("windowEtaC", 0.45))
+    eta_window_default = float(params.get("windowEtaC", 0.24))
 
-    # Scan texts for Japanese sash codes (preferring onPaper texts per sourceFile when available)
+    # Eave overhang shading factor fC / fH (Japanese Building Energy Conservation simplified linear relation)
+    eave_mm = float(params.get("eaveOverhangMm") or (sec_sum or {}).get("eaveOverhangMm") or 450.0)
+    f_c_eave = round(max(0.55, min(0.95, 0.93 - 0.0003 * eave_mm)), 3)
+    f_h_eave = round(max(0.65, min(0.96, 0.96 - 0.00018 * eave_mm)), 3)
+
+    # Scan texts & spatially matched assembly openings for Japanese sash codes
     has_on_paper_by_src: dict[str, bool] = {}
     for t in raw_texts:
         src = str(t.get("sourceFile") or "")
@@ -673,6 +929,44 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     seen_sash_pos: set[tuple[str, int, int, str]] = set()
     missing_codes: list[str] = []
     diagnostics: list[dict[str, Any]] = []
+
+    # 1. Prefer assembly-matched exterior openings when available (each knows exact orientation & room)
+    matched_openings_used = False
+    for st in (asm.get("stories") or []) if isinstance(asm, dict) else []:
+        sid = str(st.get("id") or "1F")
+        for op in st.get("openings") or []:
+            if not op.get("exterior"):
+                continue
+            code = op.get("sashCode")
+            is_ent = bool(op.get("isEntranceDoor"))
+            if is_ent:
+                continue
+            if code:
+                dec = decode_sash_code(code) or {"raw": code, "code": code, "w_m": round(float(op.get("width", 900.0)) / 1000.0, 3), "h_m": 1.2, "area_m2": round(float(op.get("width", 900.0)) / 1000.0 * 1.2, 3)}
+                spec = lookup_sash_spec(dec["code"], win_overrides, series=sash_series, solar_type=solar_type)
+                dec["story"] = sid
+                dec["orientation"] = op.get("orientation") or "S"
+                dec["ownerRoomRef"] = op.get("ownerRoomRef")
+                dec["at"] = op.get("at")
+                dec["matchedGeometry"] = True
+                if spec:
+                    dec["u_W_m2K"] = spec["u"]
+                    dec["etaC"] = spec["etaC"]
+                    dec["etaH"] = spec["etaH"]
+                    dec["series"] = spec["series"]
+                    dec["uSource"] = spec["source"]
+                else:
+                    dec["u_W_m2K"] = None
+                    dec["etaC"] = eta_window_default
+                    dec["etaH"] = eta_window_default
+                    if dec["code"] not in missing_codes:
+                        missing_codes.append(dec["code"])
+                sashes.append(dec)
+                matched_openings_used = True
+                at_op = op.get("at") or [0.0, 0.0]
+                seen_sash_pos.add((str(st.get("sourceFile") or ""), int(round(float(at_op[0]) / 100.0)), int(round(float(at_op[1]) / 100.0)), dec["code"]))
+
+    # 2. Scan remaining visible text labels for sash codes
     for t in raw_texts:
         src = str(t.get("sourceFile") or "")
         if has_on_paper_by_src.get(src) and t.get("onPaper") is False:
@@ -682,15 +976,22 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         if dec:
             at = t.get("at") or [0.0, 0.0]
             pos_key = (src, int(round(float(at[0]) / 100.0)), int(round(float(at[1]) / 100.0)), dec["code"])
-            if pos_key in seen_sash_pos:
+            if pos_key in seen_sash_pos or (matched_openings_used and any(s.get("code") == dec["code"] and s.get("matchedGeometry") for s in sashes)):
                 continue
             seen_sash_pos.add(pos_key)
             if src:
                 dec["sourceFile"] = src
-            u_val = lookup_sash_u(dec["code"], win_overrides)
-            dec["u_W_m2K"] = u_val
-            sashes.append(dec)
-            if u_val is None:
+            spec = lookup_sash_spec(dec["code"], win_overrides, series=sash_series, solar_type=solar_type)
+            if spec:
+                dec["u_W_m2K"] = spec["u"]
+                dec["etaC"] = spec["etaC"]
+                dec["etaH"] = spec["etaH"]
+                dec["series"] = spec["series"]
+                dec["uSource"] = spec["source"]
+            else:
+                dec["u_W_m2K"] = None
+                dec["etaC"] = eta_window_default
+                dec["etaH"] = eta_window_default
                 if dec["code"] not in missing_codes:
                     missing_codes.append(dec["code"])
                 if strict_win:
@@ -700,6 +1001,19 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
                         "message": f"개별 창호 U값 미확인 ({dec['code']}, {dec['w_m']}x{dec['h_m']}m)",
                         "sash": dec,
                     })
+            sashes.append(dec)
+
+    if strict_win and missing_codes:
+        existing_codes = {d.get("sash", {}).get("code") for d in diagnostics if d.get("code") == "MISSING_WINDOW_U"}
+        for s in sashes:
+            if s.get("u_W_m2K") is None and s["code"] not in existing_codes:
+                diagnostics.append({
+                    "level": "warning",
+                    "code": "MISSING_WINDOW_U",
+                    "message": f"개별 창호 U값 미확인 ({s['code']}, {s['w_m']}x{s['h_m']}m)",
+                    "sash": s,
+                })
+                existing_codes.add(s["code"])
 
     if missing_codes and not strict_win:
         diagnostics.append({
@@ -714,10 +1028,12 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         tot_a = sum(s["area_m2"] for s in known)
         if tot_a > 0:
             u_window = round(sum(s["area_m2"] * s["u_W_m2K"] for s in known) / tot_a, 3)
+            eta_window = round(sum(s["area_m2"] * float(s.get("etaC", eta_window_default)) for s in known) / tot_a, 3)
+            eta_window_h = round(sum(s["area_m2"] * float(s.get("etaH", eta_window_default)) for s in known) / tot_a, 3)
         else:
-            u_window = u_window_default
+            u_window, eta_window, eta_window_h = u_window_default, eta_window_default, eta_window_default
     else:
-        u_window = u_window_default
+        u_window, eta_window, eta_window_h = u_window_default, eta_window_default, eta_window_default
 
     if env and (float(env.get("totalRoofCeilingAreaM2", 0.0)) > 0.0 or float(env.get("totalConditionedFloorAreaM2", 0.0)) > 0.0):
         floor_area_m2 = round(float(env.get("totalConditionedFloorAreaM2", 0.0)), 2)
@@ -729,8 +1045,8 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         roof_m2 = upper_roof_m2 + lower_roof_m2
         overhang_m2 = float(env.get("overhangFloorAreaM2", 0.0))
         foundation_m2 = float(env.get("foundationAreaM2", 0.0))
+        vol_m3 = float(env.get("totalConditionedVolumeM3") or (floor_area_m2 * 2.4))
     else:
-        # Flat fallback for single-view plans
         views = building_ir.get("views") or []
         rooms = [r for v in views for r in ((v.get("elements") or {}).get("rooms") or [])]
         floor_area_m2 = round(sum(float(r.get("area", 0.0)) for r in rooms), 2)
@@ -752,25 +1068,56 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         roof_m2 = floor_area_m2
         overhang_m2 = 0.0
         foundation_m2 = floor_area_m2
+        vol_m3 = floor_area_m2 * 2.4
 
-    envelope_area_m2 = round(net_wall_m2 + opening_m2 + roof_m2 + overhang_m2 + foundation_m2, 2)
+    # Recompute foundation A/B comparison on exact foundation_m2 & perimeter
+    center_a = max(0.0, foundation_m2 - fnd_perim_hint + 4.0)
+    fnd_cmp = calc_foundation_a_and_b(fnd_cfg, fnd_perim_hint, center_a, max(foundation_m2, 10.0), fnd_method_ov)
+    if params.get("u_foundation") is None and "foundation" in det_spec:
+        u_foundation = fnd_cmp["uEquivWM2K"]
+    elif params.get("u_foundation") is None and isinstance(params.get("insulation"), dict) and "foundation" in params["insulation"]:
+        u_foundation = fnd_cmp["uEquivWM2K"]
+
+    # Separate entrance door if detected or provided
+    door_area_m2 = float(env.get("entranceDoorAreaM2", 0.0) if env else 0.0)
+    door_ori = str(env.get("entranceDoorOrientation", "E") if env else "E")
+    if door_area_m2 > 0:
+        opening_m2 = max(0.0, opening_m2 - door_area_m2)
+
+    envelope_area_m2 = round(net_wall_m2 + opening_m2 + door_area_m2 + roof_m2 + overhang_m2 + foundation_m2, 2)
     q_wall = net_wall_m2 * u_wall
     q_win = opening_m2 * u_window
+    q_door = door_area_m2 * u_door
     q_roof = roof_m2 * u_roof
     q_overhang = overhang_m2 * u_overhang
     q_foundation = foundation_m2 * u_foundation
-    total_q = round(q_wall + q_win + q_roof + q_overhang + q_foundation, 3)
-    ua = round(total_q / envelope_area_m2, 3) if envelope_area_m2 > 0 else 0.0
+    total_q = round(q_wall + q_win + q_door + q_roof + q_overhang + q_foundation, 1)
+    ua_raw = (total_q / envelope_area_m2) if envelope_area_m2 > 0 else 0.0
+    ua = _roundup(ua_raw, 2) if envelope_area_m2 > 0 else 0.0
+    q_value = round((total_q + 0.35 * 0.5 * vol_m3) / max(floor_area_m2, 1.0), 2) if floor_area_m2 > 0 else 0.0
 
-    # Cooling season etaAC = (sum m_i) / A_env * 100 [%]
+    # Cooling etaAC & Heating etaAH using MLIT 8-region x 8-orientation tables & eta = 0.034 * U
+    nu_c_map = NU_COOLING_TABLE.get(region, NU_COOLING_TABLE[6])
+    nu_h_map = NU_HEATING_TABLE.get(region, NU_HEATING_TABLE[6])
     m_c_sum = 0.0
-    for ori in ("N", "E", "S", "W"):
+    m_h_sum = 0.0
+    for ori in ORIENTATIONS_8:
         st = by_ori.get(ori) or {}
-        nu = NU_COOLING[ori]
-        m_c_sum += float(st.get("openingAreaM2", 0.0)) * eta_window * nu
-        m_c_sum += float(st.get("netWallAreaM2", 0.0)) * u_wall * SOLAR_EXT_WALL_FAC * nu
-    m_c_sum += roof_m2 * u_roof * SOLAR_ROOF_FAC * 1.0
-    eta_ac = round((m_c_sum / envelope_area_m2) * 100.0, 2) if envelope_area_m2 > 0 else 0.0
+        nu_c = nu_c_map.get(ori, 0.45)
+        nu_h = nu_h_map.get(ori, 0.50)
+        win_a = float(st.get("openingAreaM2", 0.0))
+        wall_a = float(st.get("netWallAreaM2", 0.0))
+        m_c_sum += win_a * eta_window * f_c_eave * nu_c
+        m_h_sum += win_a * eta_window_h * f_h_eave * nu_h
+        m_c_sum += wall_a * (u_wall * OPAQUE_ETA_FACTOR) * nu_c
+        m_h_sum += wall_a * (u_wall * OPAQUE_ETA_FACTOR) * nu_h
+    if door_area_m2 > 0:
+        m_c_sum += door_area_m2 * 0.05 * nu_c_map.get(door_ori, 0.50)
+        m_h_sum += door_area_m2 * 0.05 * nu_h_map.get(door_ori, 0.50)
+    m_c_sum += roof_m2 * (u_roof * OPAQUE_ETA_FACTOR) * 1.0
+    m_h_sum += roof_m2 * (u_roof * OPAQUE_ETA_FACTOR) * 1.0
+    eta_ac = _roundup((m_c_sum / envelope_area_m2) * 100.0, 1) if envelope_area_m2 > 0 else 0.0
+    eta_ah = _rounddown((m_h_sum / envelope_area_m2) * 100.0, 1) if envelope_area_m2 > 0 else 0.0
 
     grade = classify_grade(region, ua)
 
@@ -782,12 +1129,18 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         "floorAreaM2": floor_area_m2,
         "envelopeAreaM2": envelope_area_m2,
         "totalHeatLossWK": total_q,
+        "uaRawWM2K": round(ua_raw, 4),
         "uaValueWM2K": ua,
+        "qValueWM2K": q_value,
         "etaAC": eta_ac,
+        "etaAH": eta_ah,
+        "eaveShading": {"overhangMm": eave_mm, "fC": f_c_eave, "fH": f_h_eave},
         "insulationGrade": grade,
+        "foundationComparison": fnd_cmp,
         "components": {
             "wall": {"u": round(u_wall, 4), "areaM2": round(net_wall_m2, 2), "qWK": round(q_wall, 2)},
-            "window": {"u": round(u_window, 4), "etaC": eta_window, "areaM2": round(opening_m2, 2), "qWK": round(q_win, 2)},
+            "window": {"u": round(u_window, 4), "etaC": eta_window, "etaH": eta_window_h, "areaM2": round(opening_m2, 2), "qWK": round(q_win, 2)},
+            "door": {"u": round(u_door, 4), "areaM2": round(door_area_m2, 2), "qWK": round(q_door, 2)},
             "roof": {"u": round(u_roof, 4), "upperM2": round(upper_roof_m2, 2), "lowerM2": round(lower_roof_m2, 2), "areaM2": round(roof_m2, 2), "qWK": round(q_roof, 2)},
             "overhangFloor": {"u": round(u_overhang, 4), "areaM2": round(overhang_m2, 2), "qWK": round(q_overhang, 2)},
             "foundation": {"u": round(u_foundation, 4), "areaM2": round(foundation_m2, 2), "qWK": round(q_foundation, 2)},

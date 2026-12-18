@@ -183,6 +183,7 @@ def recommend_grilles(
             "roomName": rz.name,
             "story": rz.story,
             "zoneKind": rz.zone_kind,
+            "grilleSpec": wr.get("grilleSpec") or "YV-15079",
             "options": ranked,
             "avoidNearDoor": avoid_info,
         })

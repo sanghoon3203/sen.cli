@@ -815,6 +815,7 @@ fn sen_sim_stage1_recommend_and_stage2_apply_with_pdf() {
         params: Obj::new()
             .with("city", "札幌")
             .with("mode", "both")
+            .with("preview", true)
             .with("pdfOut", pdf1.to_str().unwrap())
             .into(),
         max_iterations: 4,
@@ -859,6 +860,7 @@ fn sen_sim_stage1_recommend_and_stage2_apply_with_pdf() {
             .with("city", "札幌")
             .with("mode", "both")
             .with("applyOption", "A")
+            .with("preview", true)
             .with("pdfOut", pdf2.to_str().unwrap())
             .into(),
         max_iterations: 4,
@@ -877,6 +879,120 @@ fn sen_sim_stage1_recommend_and_stage2_apply_with_pdf() {
     assert!(cdir2.join("sim_cooling.jww").exists());
     let pdf2_bytes = std::fs::read(&pdf2).unwrap();
     assert!(pdf2_bytes.starts_with(b"%PDF-"), "stage2.pdf must be a valid PDF");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sen_sim_v2_strict_gate_and_foundation_proof() {
+    let dir = temp_dir("sen_sim_v2_strict");
+    let blank = blank_jww(700, 100.0);
+    let (mut ops_house, ops_2f) = build_multistory_ops(Some([16000.0, 0.0]), Some(-12000.0));
+    ops_house.extend(ops_2f);
+    // Add insulation & section notes to house sheet
+    ops_house.push(text_op("0:D", [200.0, -10200.0], "排気塔 GL+6,200"));
+    ops_house.push(text_op("0:D", [200.0, -10600.0], "軒の出=600"));
+    ops_house.push(text_op("0:D", [8200.0, 3200.0], "グラスウール t=105+外張硬質ウレタンパネル t=60"));
+    ops_house.push(text_op("0:D", [8200.0, 2900.0], "吹込用グラスウール-18k t=300"));
+    ops_house.push(text_op("0:D", [8200.0, 2600.0], "基礎断熱 XPS3種 t=100"));
+    let (house_bytes, _) = apply_ops_bytes(&blank, &ops_house, "build v2 house").unwrap();
+    let house_path = dir.join("house_v2.jww");
+    std::fs::write(&house_path, &house_bytes).unwrap();
+
+    let plugin_path = repo_root().join("plugins/sen_sim/cli_plugin.py");
+    let cmd = format!(r#"{} "{}""#, python_exe(), plugin_path.display());
+
+    // 1. Strict mode WITHOUT foundation plan must block cleanly with INPUT_INCOMPLETE
+    let blocked_pdf = dir.join("should_not_exist.pdf");
+    let blocked_res = run_loop(&LoopConfig {
+        input_file: house_path.to_str().unwrap(),
+        extra_files: &[],
+        plugin_cmd: &cmd,
+        out_jww: None,
+        companion_dir: None,
+        report_path: None,
+        params: Obj::new()
+            .with("city", "札幌")
+            .with("pdfOut", blocked_pdf.to_str().unwrap())
+            .into(),
+        max_iterations: 2,
+    })
+    .unwrap();
+    let r_blk = blocked_res.get("results").unwrap();
+    assert_eq!(r_blk.get("status").and_then(Value::as_str), Some("INPUT_INCOMPLETE"));
+    assert!(!blocked_pdf.exists(), "strict incomplete run must not emit SIM結果.pdf");
+
+    // 2. Build a synthetic 基礎伏図 (with 布基礎 wall, 人通口 gap, 給気室/熱源室/床下AC, 通り芯)
+    let mut ops_fnd = vec![
+        line_op("0:1", [-60.0, -60.0], [7340.0, -60.0]),
+        line_op("0:1", [7340.0, -60.0], [7340.0, 3700.0]),
+        line_op("0:1", [7340.0, 3700.0], [-60.0, 3700.0]),
+        line_op("0:1", [-60.0, 3700.0], [-60.0, -60.0]),
+        // Bay 1: 給気室 + 熱源室 (left: 60..3580) with 人通口 opening in wall x=3640
+        line_op("0:1", [60.0, 60.0], [3580.0, 60.0]),
+        line_op("0:1", [3580.0, 60.0], [3580.0, 1400.0]),
+        line_op("0:1", [3580.0, 2200.0], [3580.0, 3580.0]),
+        line_op("0:1", [3580.0, 3580.0], [60.0, 3580.0]),
+        line_op("0:1", [60.0, 3580.0], [60.0, 60.0]),
+        // Bay 2: 東側床下 (3700..7220)
+        line_op("0:1", [3700.0, 60.0], [7220.0, 60.0]),
+        line_op("0:1", [7220.0, 60.0], [7220.0, 3580.0]),
+        line_op("0:1", [7220.0, 3580.0], [3700.0, 3580.0]),
+        line_op("0:1", [3700.0, 3580.0], [3700.0, 2200.0]),
+        line_op("0:1", [3700.0, 1400.0], [3700.0, 60.0]),
+        text_op("0:D", [200.0, 4200.0], "基礎伏図 (布基礎)"),
+        text_op("0:D", [1400.0, 1800.0], "熱源室 床下AC"),
+        text_op("0:D", [5200.0, 1800.0], "床下 人通口"),
+        text_op("0:D", [5200.0, 900.0], "耐圧版 土間コン"),
+    ];
+    for (lbl, x) in [("X1", 0.0), ("X2", 3640.0), ("X3", 7280.0)] {
+        ops_fnd.push(line_op("0:0", [x, -1100.0], [x, 4200.0]));
+        ops_fnd.push(arc_circle_op("0:0", [x, -1100.0], 350.0, 9));
+        ops_fnd.push(text_op("0:0", [x - 100.0, -1200.0], lbl));
+    }
+    for (lbl, y) in [("Y1", 0.0), ("Y2", 3640.0)] {
+        ops_fnd.push(line_op("0:0", [-1100.0, y], [7800.0, y]));
+        ops_fnd.push(arc_circle_op("0:0", [-1100.0, y], 350.0, 9));
+        ops_fnd.push(text_op("0:0", [-1200.0, y - 100.0], lbl));
+    }
+    let (fnd_bytes, _) = apply_ops_bytes(&blank, &ops_fnd, "build fnd").unwrap();
+    let fnd_path = dir.join("fnd_v2.jww");
+    std::fs::write(&fnd_path, &fnd_bytes).unwrap();
+
+    let proof_pdf = dir.join("proof.pdf");
+    let sim_pdf = dir.join("sim_v2.pdf");
+    let sim_xlsx = dir.join("kenzan_v2.xlsx");
+    let ok_res = run_loop(&LoopConfig {
+        input_file: house_path.to_str().unwrap(),
+        extra_files: &[fnd_path.to_str().unwrap().to_owned()],
+        plugin_cmd: &cmd,
+        out_jww: None,
+        companion_dir: None,
+        report_path: None,
+        params: Obj::new()
+            .with("city", "東京")
+            .with("heatSourceTempC", 30.0)
+            .with("proofPdfOut", proof_pdf.to_str().unwrap())
+            .with("pdfOut", sim_pdf.to_str().unwrap())
+            .with("xlsxOut", sim_xlsx.to_str().unwrap())
+            .into(),
+        max_iterations: 2,
+    })
+    .unwrap();
+    let r_ok = ok_res.get("results").unwrap();
+    assert_eq!(
+        r_ok.get("status").and_then(Value::as_str),
+        Some("VERIFIED_COMPLETE"),
+        "unexpected inputGate: {:?}",
+        r_ok.get("inputGate")
+    );
+    assert_eq!(
+        r_ok.get("foundationAudit").and_then(|f| f.get("source")).and_then(Value::as_str),
+        Some("cad_foundation")
+    );
+    assert!(std::fs::read(&proof_pdf).unwrap().starts_with(b"%PDF-"));
+    assert!(std::fs::read(&sim_pdf).unwrap().starts_with(b"%PDF-"));
+    assert!(sim_xlsx.exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

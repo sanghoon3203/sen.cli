@@ -15,8 +15,24 @@ pub struct Wall {
     pub grid_axis: Option<char>, pub grid_coord: Option<f64>, pub on_module: bool,
     dir: usize, o0: f64, o1: f64, t0: f64, t1: f64,
 }
-pub struct Opening { pub kind: &'static str, pub at: P, pub width: f64, pub walls: Vec<usize>, pub sides: [Option<usize>; 2], pub exterior: bool, pub evidence: Vec<usize>, pub confidence: f64,
+pub struct Opening { pub kind: &'static str, pub door_subtype: &'static str, pub sash_code: Option<String>, pub sash_text: Option<String>, pub is_entrance_door: bool, pub at: P, pub width: f64, pub walls: Vec<usize>, pub sides: [Option<usize>; 2], pub exterior: bool, pub evidence: Vec<usize>, pub confidence: f64,
     dir: usize, o0: f64, o1: f64, t0: f64, t1: f64 }
+pub struct OpenBoundary { pub room_a: usize, pub room_b: usize, pub width_mm: f64, pub at: P, pub transom_drop_mm: f64 }
+pub struct ChaseCandidate {
+    pub ref_id: String,
+    pub kind: &'static str,
+    pub at: P,
+    pub bbox: B,
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    pub stud_count: usize,
+    pub pipe_deduction_m2: f64,
+    pub net_area_m2: f64,
+    pub pass_008: bool,
+    pub touches_exterior: bool,
+    pub room_idx: Option<usize>,
+    pub hidden_zone_kind: &'static str,
+}
 pub struct Room {
     pub names: Vec<String>, pub zone_kind: &'static str, pub labels: Vec<usize>, pub area: f64, pub label_area: Option<f64>,
     pub bbox: B, pub polygon: Vec<P>, pub openings: Vec<usize>, pub neighbours: Vec<usize>,
@@ -27,7 +43,9 @@ pub struct DimCheck { pub prim: usize, pub text: String, pub measured: f64 }
 pub struct Plan {
     /// "layers": faces taken from the wall layers; "geometry": from every layer that is not hatch, text, dimension...
     pub basis: &'static str,
-    pub walls: Vec<Wall>, pub openings: Vec<Opening>, pub rooms: Vec<Room>, pub stairs: Vec<Stair>, pub grid: Vec<GridLine>,
+    pub walls: Vec<Wall>, pub openings: Vec<Opening>, pub open_boundaries: Vec<OpenBoundary>, pub chases: Vec<ChaseCandidate>,
+    pub rooms: Vec<Room>, pub stairs: Vec<Stair>, pub grid: Vec<GridLine>,
+    pub north_angle_deg: Option<f64>,
     pub module_grid: super::grid::ModuleGrid,
     pub dims: usize, pub dim_mismatch: Vec<DimCheck>, pub loose_labels: Vec<usize>, pub cell: f64,
     /// room labels that fell in the region open to the outside (the walls leak there)
@@ -433,8 +451,9 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         if at_end && swing == 0 && sash == 0 && (hop_gaps[n - gaps.len()] || width > 1000.0) { continue; }
         if openings.iter().any(|o| o.dir == d && o.t0 < t1 && o.t1 > t0 && o.o0 < o1 && o.o1 > o0) { continue; }
         let kind = if swing > 0 { "door" } else if sash > 0 { "window" } else { "opening" };
+        let door_subtype = if swing > 0 { "swing" } else if sash >= 2 { "window" } else { "open" };
         let confidence = if swing > 0 { 0.85 } else if sash >= 2 { 0.75 } else if sash == 1 { 0.6 } else if at_end { 0.35 } else { 0.4 };
-        openings.push(Opening { kind, at: f.from((t0 + t1) / 2.0, (o0 + o1) / 2.0), width, walls: vec![wa, wb], sides: [None, None], exterior: false, evidence: ev, confidence, dir: d, o0, o1, t0, t1 });
+        openings.push(Opening { kind, door_subtype, sash_code: None, sash_text: None, is_entrance_door: false, at: f.from((t0 + t1) / 2.0, (o0 + o1) / 2.0), width, walls: vec![wa, wb], sides: [None, None], exterior: false, evidence: ev, confidence, dir: d, o0, o1, t0, t1 });
     }
 
     // rooms: the regions that walls and openings close
@@ -488,7 +507,9 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
                 [[d, 0.0], [-d, 0.0], [0.0, d], [0.0, -d], [d, d], [-d, d], [d, -d], [-d, -d]].iter().filter_map(|o| ras.region([mid[0] + o[0], mid[1] + o[1]])).max_by_key(|r| sizes_hint(&ras, *r)) })
         });
         if let (Some(a), Some(r)) = (stated_area(text), reg) { area_texts.push((r, a)); }
-        if !is_room_name(text) { continue; }
+        let is_room_or_fnd = is_room_name(text)
+            || (v.kind == "foundation" && ["給気室", "熱源室", "床下", "土間コン"].iter().any(|k| text.contains(k)));
+        if !is_room_or_fnd { continue; }
         match reg {
             Some(r) if r != 0 => {
                 let k = *room_of.entry(r).or_insert_with(|| {
@@ -506,6 +527,30 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         }
     }
     for (r, a) in area_texts { if let Some(&k) = room_of.get(&r) { let room = &mut rooms[k]; room.label_area = Some(room.label_area.unwrap_or(0.0) + a); } }
+    if v.kind == "foundation" {
+        let mut auto_idx = 0usize;
+        for (r_id, &cnt) in sizes.iter().enumerate().skip(1) {
+            let r_u32 = r_id as u32;
+            if room_of.contains_key(&r_u32) { continue; }
+            let area_m2 = cnt as f64 * cell * cell / 1.0e6;
+            if area_m2 < 1.0 { continue; }
+            let b = boxes[r_id];
+            auto_idx += 1;
+            let k = rooms.len();
+            room_of.insert(r_u32, k);
+            rooms.push(Room {
+                names: vec![format!("床下{auto_idx}")],
+                zone_kind: "non-habitable",
+                labels: Vec::new(),
+                area: area_m2,
+                label_area: None,
+                bbox: [ras.x0 + b[0] as f64 * cell, ras.y0 + b[1] as f64 * cell, ras.x0 + (b[2] + 1) as f64 * cell, ras.y0 + (b[3] + 1) as f64 * cell],
+                polygon: ras.outline(r_u32, b),
+                openings: Vec::new(),
+                neighbours: Vec::new(),
+            });
+        }
+    }
     for r in &mut rooms { r.zone_kind = super::view::classify_room_zone(&r.names); }
 
     // relations: which rooms an opening joins, which walls face the outside
@@ -517,6 +562,18 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         for (s, r) in regs.iter().enumerate() { o.sides[s] = r.and_then(|r| room_of.get(&r).copied()); }
         if o.kind == "window" && !o.exterior && o.sides[0].is_some() && o.sides[1].is_some() { o.kind = "sliding-door"; }
         for s in o.sides.into_iter().flatten() { if !rooms[s].openings.contains(&k) { rooms[s].openings.push(k); } }
+        let has_bath = o.sides.into_iter().flatten().any(|s| rooms[s].zone_kind == "bath" || rooms[s].names.iter().any(|n| n.contains("浴室") || n.to_ascii_uppercase().contains("UB")));
+        if o.kind == "window" && !o.exterior && o.sides[0].is_some() && o.sides[1].is_some() {
+            o.kind = "sliding-door";
+            o.door_subtype = "sliding";
+        }
+        if !o.exterior && has_bath && matches!(o.kind, "door" | "sliding-door" | "opening") {
+            o.door_subtype = "bath_airtight";
+        } else if o.exterior && o.kind == "window" {
+            o.door_subtype = "window";
+        } else if o.kind == "door" && o.door_subtype == "open" {
+            o.door_subtype = "swing";
+        }
         if let [Some(a), Some(b)] = o.sides {
             if a != b {
                 if !rooms[a].neighbours.contains(&b) { rooms[a].neighbours.push(b); }
@@ -534,6 +591,117 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         }
         w.exterior = Some(out * 2 > n);
     }
+
+    // Extract 1:1 nearest sash codes for exterior openings & entrance doors
+    let sash_texts: Vec<(usize, P, String, String, bool)> = v.prims.iter().filter_map(|&i| {
+        let Shape::Text { at, end, text, .. } = &flat.prims[i].shape else { return None };
+        let mid = [(at[0] + end[0]) / 2.0, (at[1] + end[1]) / 2.0];
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let up = compact.to_ascii_uppercase();
+        let is_ent = compact.contains("玄関ドア") || compact.contains("玄関戸") || up == "D-1" || up == "SD-1";
+        let code = extract_sash_token(&up);
+        if code.is_some() || is_ent {
+            Some((i, mid, code.unwrap_or_else(|| compact.clone()), text.clone(), is_ent))
+        } else {
+            None
+        }
+    }).collect();
+
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (oi, o) in openings.iter().enumerate() {
+        if !o.exterior { continue; }
+        for (ti, &(_, t_pt, _, _, _)) in sash_texts.iter().enumerate() {
+            let d = dist(o.at, t_pt);
+            if d <= 1650.0 {
+                pairs.push((d, oi, ti));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut used_o = vec![false; openings.len()];
+    let mut used_t = vec![false; sash_texts.len()];
+    for (_, oi, ti) in pairs {
+        if used_o[oi] || used_t[ti] { continue; }
+        used_o[oi] = true;
+        used_t[ti] = true;
+        let (_, _, ref code, ref raw, is_ent) = sash_texts[ti];
+        openings[oi].sash_code = Some(code.clone());
+        openings[oi].sash_text = Some(raw.clone());
+        if is_ent {
+            openings[oi].is_entrance_door = true;
+            openings[oi].kind = "door";
+            openings[oi].door_subtype = "door";
+        }
+    }
+    for o in &mut openings {
+        if o.exterior && o.kind == "door" && o.sides.into_iter().flatten().any(|s| rooms[s].names.iter().any(|n| n.contains("玄関"))) {
+            o.is_entrance_door = true;
+            o.door_subtype = "door";
+        }
+    }
+
+    // Detect doorless open room-to-room boundaries (for BAQOOL 4-strip bidirectional convection)
+    let mut open_boundaries: Vec<OpenBoundary> = Vec::new();
+    for ra in 0..rooms.len() {
+        if rooms[ra].zone_kind == "exterior" { continue; }
+        for rb in (ra + 1)..rooms.len() {
+            if rooms[rb].zone_kind == "exterior" { continue; }
+            let b1 = rooms[ra].bbox;
+            let b2 = rooms[rb].bbox;
+            let x_ov = b1[2].min(b2[2]) - b1[0].max(b2[0]);
+            let y_ov = b1[3].min(b2[3]) - b1[1].max(b2[1]);
+            let mut cand: Option<(f64, P, bool, f64, f64, f64)> = None; // (span, mid, horiz, coord_perp, lo, hi)
+            if x_ov >= 600.0 {
+                for &ya in &[b1[1], b1[3]] {
+                    for &yb in &[b2[1], b2[3]] {
+                        if (ya - yb).abs() <= 260.0 {
+                            let lo = b1[0].max(b2[0]);
+                            let hi = b1[2].min(b2[2]);
+                            let ym = (ya + yb) / 2.0;
+                            cand = Some((hi - lo, [(lo + hi) / 2.0, ym], true, ym, lo, hi));
+                        }
+                    }
+                }
+            }
+            if cand.is_none() && y_ov >= 600.0 {
+                for &xa in &[b1[0], b1[2]] {
+                    for &xb in &[b2[0], b2[2]] {
+                        if (xa - xb).abs() <= 260.0 {
+                            let lo = b1[1].max(b2[1]);
+                            let hi = b1[3].min(b2[3]);
+                            let xm = (xa + xb) / 2.0;
+                            cand = Some((hi - lo, [xm, (lo + hi) / 2.0], false, xm, lo, hi));
+                        }
+                    }
+                }
+            }
+            let Some((span, mid, is_h, c_perp, lo, hi)) = cand else { continue };
+            let wall_cov: f64 = walls.iter().filter(|w| {
+                if is_h {
+                    ((w.a[1] + w.b[1]) / 2.0 - c_perp).abs() <= 260.0
+                        && (w.a[1] - w.b[1]).abs() <= 50.0
+                } else {
+                    ((w.a[0] + w.b[0]) / 2.0 - c_perp).abs() <= 260.0
+                        && (w.a[0] - w.b[0]).abs() <= 50.0
+                }
+            }).map(|w| {
+                let (w0, w1) = if is_h { (w.a[0].min(w.b[0]), w.a[0].max(w.b[0])) } else { (w.a[1].min(w.b[1]), w.a[1].max(w.b[1])) };
+                (w1.min(hi) - w0.max(lo)).max(0.0)
+            }).sum();
+            let has_door = openings.iter().any(|o| dist(o.at, mid) <= span * 0.6 && o.door_subtype != "open");
+            if wall_cov < span * 0.45 && !has_door {
+                let net_open = (span - wall_cov).max(600.0);
+                let transom = find_nearby_transom(flat, &v.prims, mid);
+                open_boundaries.push(OpenBoundary { room_a: ra, room_b: rb, width_mm: net_open, at: mid, transom_drop_mm: transom });
+            }
+        }
+    }
+
+    // Extract ふかし壁 (D45/D60/D75/D105/D140) and PS vertical air-chase candidates (>= 0.08 m2 rule)
+    let chases = extract_chase_candidates(flat, v, &walls, &rooms);
+
+    // Extract true North arrow angle (deg, 90.0 = +Y)
+    let north_angle_deg = detect_north_arrow(flat, v);
 
     // grid lines & Japanese residential module inference (`通り芯`, 910/1000mm)
     let walls_box = super::prim::bbox(walls.iter().flat_map(|w| [w.a, w.b])).unwrap_or(v.bbox);
@@ -555,5 +723,195 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         if let Ok(val) = digits.parse::<f64>() { let m = dist(*a, *b); if (val - m).abs() > (m * 0.005).max(2.0) { dim_mismatch.push(DimCheck { prim: i, text: text.clone(), measured: m }); } }
     }
     let basis = if single_line { "single-line" } else { basis };
-    Plan { basis, walls, openings, rooms, stairs, grid, module_grid, dims, dim_mismatch, loose_labels: loose, cell, labels_outside: outside }
+    Plan { basis, walls, openings, open_boundaries, chases, rooms, stairs, grid, north_angle_deg, module_grid, dims, dim_mismatch, loose_labels: loose, cell, labels_outside: outside }
+}
+
+fn extract_sash_token(up: &str) -> Option<String> {
+    // Match standard YKK / Japanese sash codes e.g. QHTP-25620, QXF-074033, QXV07409
+    let bytes = up.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'Q' || bytes[i] == b'A' || bytes[i] == b'K' {
+            let sub = &up[i..];
+            let mut end = 0usize;
+            let mut seen_digit = false;
+            for (idx, ch) in sub.char_indices() {
+                if ch.is_ascii_alphanumeric() || ch == '-' {
+                    if ch.is_ascii_digit() { seen_digit = true; }
+                    end = idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if seen_digit && end >= 7 {
+                let cand = &sub[..end];
+                let d_cnt = cand.bytes().filter(|b| b.is_ascii_digit()).count();
+                if d_cnt >= 5 && (cand.starts_with("QX") || cand.starts_with("QH") || cand.starts_with("APW") || cand.starts_with("K")) {
+                    return Some(cand.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_nearby_transom(flat: &Flat, prims: &[usize], mid: P) -> f64 {
+    for &i in prims {
+        let Shape::Text { at, text, .. } = &flat.prims[i].shape else { continue };
+        if dist(*at, mid) > 1500.0 { continue; }
+        if text.contains("垂れ壁") || text.contains("垂壁") || text.contains("下り壁") {
+            let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(mm) = digits.parse::<f64>() {
+                if (100.0..=1200.0).contains(&mm) {
+                    return mm;
+                }
+            }
+            return 400.0;
+        }
+    }
+    0.0
+}
+
+fn classify_hidden_zone(room_name: &str, nearby: &str) -> &'static str {
+    let all = format!("{room_name} {nearby}");
+    let up = all.to_ascii_uppercase();
+    if ["カップボード", "食器棚", "背面収納", "キッチン"].iter().any(|k| all.contains(k)) {
+        "cupboard"
+    } else if all.contains("パイプ") || up.contains("PS") {
+        "ps"
+    } else if ["収納", "押入", "物入", "納戸", "階段下", "パントリー", "クローゼット"].iter().any(|k| all.contains(k))
+        || ["CL", "WIC", "SCL", "SIC", "FCL"].iter().any(|k| up.contains(k))
+    {
+        "closet"
+    } else {
+        "exposed"
+    }
+}
+
+fn extract_chase_candidates(flat: &Flat, v: &View, walls: &[Wall], rooms: &[Room]) -> Vec<ChaseCandidate> {
+    let mut out = Vec::new();
+    let mut count = 0usize;
+
+    let find_room = |pt: P| -> Option<usize> {
+        rooms.iter().enumerate().filter(|(_, r)| r.zone_kind != "exterior")
+            .find(|(_, r)| super::prim::inside(r.bbox, pt))
+            .map(|(idx, _)| idx)
+    };
+
+    for &i in &v.prims {
+        let Shape::Text { at, end, text, .. } = &flat.prims[i].shape else { continue };
+        let up = text.to_ascii_uppercase();
+        let is_fukashi = text.contains("ふかし") || text.contains("フカシ") || text.contains("風道")
+            || ["D45", "D60", "D75", "D105", "D140"].iter().any(|k| up.contains(k));
+        let is_ps = (up == "PS" || up.starts_with("PS(") || up.starts_with("PS ") || text.contains("パイプスペース"))
+            && text.chars().count() <= 24;
+        if !is_fukashi && !is_ps {
+            continue;
+        }
+        let mid = [(at[0] + end[0]) / 2.0, (at[1] + end[1]) / 2.0];
+        if out.iter().any(|c: &ChaseCandidate| dist(c.at, mid) < 400.0) {
+            continue;
+        }
+
+        let depth_mm = if up.contains("D45") { 45.0 }
+            else if up.contains("D60") { 60.0 }
+            else if up.contains("D75") { 75.0 }
+            else if up.contains("D140") { 140.0 }
+            else if is_ps { 400.0 }
+            else { 105.0 };
+
+        let width_mm = parse_chase_width_mm(&up).unwrap_or(if is_ps { 450.0 } else { 910.0 });
+        let (w_m, d_m) = (width_mm / 1000.0, depth_mm / 1000.0);
+        let stud_count = if is_ps { 0 } else { ((width_mm / 910.0).floor().max(0.0)) as usize };
+        let pipe_deduction_m2 = if is_ps { 0.0143 } else { 0.0 };
+        let net_area_m2 = ((w_m * d_m - 0.045 * d_m * stud_count as f64 - pipe_deduction_m2).max(0.0) * 10000.0).round() / 10000.0;
+        let touches_exterior = walls.iter().any(|w| {
+            w.exterior == Some(true) && point_to_seg_dist(mid, w.a, w.b) <= 450.0
+        });
+        let r_idx = find_room(mid);
+        let r_name = r_idx.map(|ri| rooms[ri].names.join(" ")).unwrap_or_default();
+        let hidden_zone_kind = classify_hidden_zone(&r_name, text);
+        count += 1;
+        out.push(ChaseCandidate {
+            ref_id: format!("chase:{count}"),
+            kind: if is_ps { "ps" } else { "fukashi" },
+            at: mid,
+            bbox: [mid[0] - width_mm * 0.5, mid[1] - depth_mm * 0.5, mid[0] + width_mm * 0.5, mid[1] + depth_mm * 0.5],
+            width_mm,
+            depth_mm,
+            stud_count,
+            pipe_deduction_m2,
+            net_area_m2,
+            pass_008: net_area_m2 >= 0.08,
+            touches_exterior,
+            room_idx: r_idx,
+            hidden_zone_kind,
+        });
+    }
+    out
+}
+
+fn parse_chase_width_mm(up: &str) -> Option<f64> {
+    if let Some(p) = up.find("W=") {
+        let num: String = up[p + 2..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if let Ok(v) = num.parse::<f64>() {
+            let mm = if v < 10.0 { v * 1000.0 } else { v };
+            if (200.0..=5000.0).contains(&mm) { return Some(mm); }
+        }
+    }
+    for sep in ['×', 'X', '*'] {
+        if let Some(p) = up.find(sep) {
+            let left: String = up[..p].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+            if let Ok(v) = left.parse::<f64>() {
+                if (200.0..=5000.0).contains(&v) { return Some(v); }
+            }
+        }
+    }
+    None
+}
+
+fn point_to_seg_dist(p: P, a: P, b: P) -> f64 {
+    let vx = b[0] - a[0];
+    let vy = b[1] - a[1];
+    let l2 = vx * vx + vy * vy;
+    if l2 <= 1e-9 { return dist(p, a); }
+    let t = (((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / l2).clamp(0.0, 1.0);
+    dist(p, [a[0] + t * vx, a[1] + t * vy])
+}
+
+fn detect_north_arrow(flat: &Flat, v: &View) -> Option<f64> {
+    for &i in &v.prims {
+        let Shape::Text { at, end, text, .. } = &flat.prims[i].shape else { continue };
+        let c: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if c == "N" || c == "真北" || c == "北" {
+            let mid = [(at[0] + end[0]) / 2.0, (at[1] + end[1]) / 2.0];
+            // Check for a circle nearby (`r 60..600 mm`) + arrow line from circle center toward text
+            let circ = v.prims.iter().find_map(|&j| {
+                let Shape::Arc { c: cc, r, full, .. } = &flat.prims[j].shape else { return None };
+                if *full && (60.0..=600.0).contains(r) && dist(*cc, mid) <= r * 2.5 { Some(*cc) } else { None }
+            });
+            if let Some(cc) = circ {
+                let ang = (mid[1] - cc[1]).atan2(mid[0] - cc[0]).to_degrees();
+                return Some(((ang % 360.0) + 360.0) % 360.0);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chase_net_area_and_sash_token_extraction() {
+        assert_eq!(extract_sash_token("QHTP-25620"), Some("QHTP-25620".to_owned()));
+        assert_eq!(extract_sash_token("P-1(QXV-07409)"), Some("QXV-07409".to_owned()));
+        assert_eq!(extract_sash_token("TEXT"), None);
+        // D60 x W1820 with 1 stud: 1.82*0.06 - 0.045*0.06*1 = 0.1092 - 0.0027 = 0.1065 >= 0.08
+        let a_d60_ok = 1.82 * 0.06 - 0.045 * 0.06 * 1.0;
+        assert!(a_d60_ok >= 0.08);
+        // D60 x W910: 0.91*0.06 - 0.0027 = 0.0519 < 0.08
+        let a_d60_fail = 0.91 * 0.06 - 0.045 * 0.06 * 1.0;
+        assert!(a_d60_fail < 0.08);
+    }
 }
