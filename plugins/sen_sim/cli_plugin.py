@@ -81,7 +81,10 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     recs = recommend_grilles(model, winter_base or solve_scenario(model, "heating", {}, params), summer_base)
 
     texts = [str(t.get("text") or "") for t in (building_ir.get("texts") or [])]
-    committed_grilles = [t for t in texts if "[床ガラリ-" in t or "床ガラリ：" in t or "床ガラリ:" in t]
+    committed_grilles = [
+        t for t in texts
+        if "[床ガラリ-" in t or (iteration > 1 and ("床ガラリ：" in t or "床ガラリ:" in t))
+    ]
 
     draft_ops: list[dict[str, Any]] = []
     compose_req: dict[str, Any] | None = None

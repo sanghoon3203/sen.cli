@@ -307,12 +307,24 @@ def calc_component_u_values(spec: dict[str, Any]) -> dict[str, float]:
 def decode_sash_code(text: str) -> dict[str, Any] | None:
     """Decode Japanese sash labels such as QHTP-25620, QXF-074033, W1650xH1100, or 16511."""
     s = unicodedata.normalize("NFKC", str(text)).replace(" ", "").upper()
-    m_wh = re.search(r"W?(\d{3,4})\s*[×X*]\s*H?(\d{3,4})", s)
+    skip_terms = (
+        "ニッチ", "人通口", "ガラリ", "点検口", "換気", "ダクト", "パイプ", "枕",
+        "棚", "収納", "吊戸", "階段", "テーブル", "ダイニング", "サイズ", "カウンター",
+        "巾木", "基礎", "柱", "梁", "配線", "給気", "排気", "床下", "吹抜", "土間",
+        "下地", "上端", "有効", "ピッチ", "階高", "天井高", "建具", "レンジフード",
+    )
+    if any(k in s for k in skip_terms):
+        return None
+    m_wh = re.search(r"(W)?(\d{3,4})\s*[×X*]\s*(H)?(\d{3,4})", s)
     if m_wh:
-        w_mm, h_mm = int(m_wh.group(1)), int(m_wh.group(2))
-        if 200 <= w_mm <= 4500 and 200 <= h_mm <= 3200:
-            w_m, h_m = w_mm / 1000.0, h_mm / 1000.0
-            return {"raw": text.strip(), "code": s, "w_m": round(w_m, 3), "h_m": round(h_m, 3), "area_m2": round(w_m * h_m, 4)}
+        has_wh_or_sash = bool(m_wh.group(1) or m_wh.group(3)) or any(
+            k in s for k in ("窓", "サッシ", "FIX", "APW", "EW", "TW", "サーモス", "エルスター")
+        )
+        if has_wh_or_sash:
+            w_mm, h_mm = int(m_wh.group(2)), int(m_wh.group(4))
+            if 200 <= w_mm <= 4500 and 200 <= h_mm <= 3200:
+                w_m, h_m = w_mm / 1000.0, h_mm / 1000.0
+                return {"raw": text.strip(), "code": s, "w_m": round(w_m, 3), "h_m": round(h_m, 3), "area_m2": round(w_m * h_m, 4)}
 
     m6 = re.search(r"(?:^|[-_A-Z])(\d{3})(\d{3})(?:$|[^0-9])", s)
     if m6:
@@ -405,25 +417,55 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     u_window_default = float(params.get("u_window", 1.15))
     eta_window = float(params.get("windowEtaC", 0.45))
 
-    # Scan texts for Japanese sash codes
+    # Scan texts for Japanese sash codes (preferring onPaper texts per sourceFile when available)
+    raw_texts = list(building_ir.get("texts") or [])
+    has_on_paper_by_src: dict[str, bool] = {}
+    for t in raw_texts:
+        src = str(t.get("sourceFile") or "")
+        if t.get("onPaper") is True:
+            has_on_paper_by_src[src] = True
+
     win_overrides = params.get("windowUOverrides") or {}
     strict_win = bool(params.get("strictWindowU", False))
     sashes: list[dict[str, Any]] = []
+    seen_sash_pos: set[tuple[str, int, int, str]] = set()
+    missing_codes: list[str] = []
     diagnostics: list[dict[str, Any]] = []
-    for t in building_ir.get("texts") or []:
+    for t in raw_texts:
+        src = str(t.get("sourceFile") or "")
+        if has_on_paper_by_src.get(src) and t.get("onPaper") is False:
+            continue
         txt = str(t.get("text") or "")
         dec = decode_sash_code(txt)
         if dec:
+            at = t.get("at") or [0.0, 0.0]
+            pos_key = (src, int(round(float(at[0]) / 100.0)), int(round(float(at[1]) / 100.0)), dec["code"])
+            if pos_key in seen_sash_pos:
+                continue
+            seen_sash_pos.add(pos_key)
+            if src:
+                dec["sourceFile"] = src
             u_val = lookup_sash_u(dec["code"], win_overrides)
             dec["u_W_m2K"] = u_val
             sashes.append(dec)
-            if u_val is None and strict_win:
-                diagnostics.append({
-                    "level": "warning",
-                    "code": "MISSING_WINDOW_U",
-                    "message": f"개별 창호 U값 미확인 ({dec['code']}, {dec['w_m']}x{dec['h_m']}m)",
-                    "sash": dec,
-                })
+            if u_val is None:
+                if dec["code"] not in missing_codes:
+                    missing_codes.append(dec["code"])
+                if strict_win:
+                    diagnostics.append({
+                        "level": "warning",
+                        "code": "MISSING_WINDOW_U",
+                        "message": f"개별 창호 U값 미확인 ({dec['code']}, {dec['w_m']}x{dec['h_m']}m)",
+                        "sash": dec,
+                    })
+
+    if missing_codes and not strict_win:
+        diagnostics.append({
+            "level": "warning",
+            "code": "UNCONFIRMED_WINDOW_U_PREVIEW",
+            "message": f"개별 창호 U값 미확인 {len(missing_codes)}종 ({', '.join(missing_codes[:8])}) — 실무 제출 전 windowUOverrides 입력 필요",
+            "missingCodes": missing_codes,
+        })
 
     if sashes and any(s["u_W_m2K"] is not None for s in sashes):
         known = [s for s in sashes if s["u_W_m2K"] is not None]

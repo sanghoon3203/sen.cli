@@ -28,6 +28,38 @@ pub fn build_building_ir_with_extras(
     let outlined = understand::outline(&norm, file_name, &Obj::new())?;
     let primary_model = understand::build(&doc, file_name);
 
+    let collect_doc_texts = |d: &sen_codec::Doc, flat_paper: Option<(&'static str, [f64; 4])>, fname: Option<&str>, out: &mut Vec<Value>| {
+        let p_frame = flat_paper.map(|(_, b)| {
+            let (pw, ph) = ((b[2] - b[0]) * 0.06, (b[3] - b[1]) * 0.06);
+            [b[0] - pw, b[1] - ph, b[2] + pw, b[3] + ph]
+        });
+        for e in &d.entities {
+            if let Rec::Moji(m) = &e.rec {
+                let g = m.b.glayer as usize;
+                let s = d.header.scale(g);
+                let scale = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+                let on_paper = p_frame.is_none_or(|f| {
+                    m.start[0] >= f[0] && m.start[0] <= f[2] && m.start[1] >= f[1] && m.start[1] <= f[3]
+                });
+                let mut obj = Obj::new()
+                    .with("id", e.id.as_str())
+                    .with("layer", e.layer())
+                    .with("text", m.text.text.as_str())
+                    .with("paperAt", Value::Arr(vec![m.start[0].into(), m.start[1].into()]))
+                    .with("at", Value::Arr(vec![(m.start[0] * scale).into(), (m.start[1] * scale).into()]))
+                    .with("height", m.size_y)
+                    .with("onPaper", on_paper);
+                if let Some(fnm) = fname {
+                    obj.set("sourceFile", fnm);
+                }
+                out.push(obj.into());
+            }
+        }
+    };
+
+    let mut texts: Vec<Value> = Vec::new();
+    collect_doc_texts(&doc, primary_model.flat.paper, file_name, &mut texts);
+
     let mut extra_models: Vec<(Option<&str>, understand::Model)> = Vec::with_capacity(extras.len());
     for &(ebytes, ename) in extras {
         let enorm = sen_codec::jwc::normalize_to_jww_cow(ebytes)?;
@@ -35,7 +67,9 @@ pub fn build_building_ir_with_extras(
         if let Some(p) = &edoc.partial {
             return fail_with("E_JWW_CODEC_PARTIAL", &p.message);
         }
-        extra_models.push((ename, understand::build(&edoc, ename)));
+        let em = understand::build(&edoc, ename);
+        collect_doc_texts(&edoc, em.flat.paper, ename, &mut texts);
+        extra_models.push((ename, em));
     }
 
     let mut inputs: Vec<(Option<&str>, &understand::Model)> = Vec::with_capacity(1 + extra_models.len());
@@ -45,25 +79,6 @@ pub fn build_building_ir_with_extras(
     }
     let assembly = assemble_models(&inputs);
     let asm_json = assembly.as_ref().map(|a| a.to_json()).unwrap_or(Value::Null);
-
-    let mut texts: Vec<Value> = Vec::new();
-    for e in &doc.entities {
-        if let Rec::Moji(m) = &e.rec {
-            let g = m.b.glayer as usize;
-            let s = doc.header.scale(g);
-            let scale = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-            texts.push(
-                Obj::new()
-                    .with("id", e.id.as_str())
-                    .with("layer", e.layer())
-                    .with("text", m.text.text.as_str())
-                    .with("paperAt", Value::Arr(vec![m.start[0].into(), m.start[1].into()]))
-                    .with("at", Value::Arr(vec![(m.start[0] * scale).into(), (m.start[1] * scale).into()]))
-                    .with("height", m.size_y)
-                    .into(),
-            );
-        }
-    }
 
     let mut total_views = 0usize;
     let mut total_rooms = 0usize;

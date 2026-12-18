@@ -281,6 +281,24 @@ class TestSenSimPhysics(unittest.TestCase):
         names = {s["name"] for s in r_pass2["companionSheets"]}
         self.assertEqual(names, {"sim_heating.jww", "sim_cooling.jww"})
 
+    def test_non_window_niche_and_offpaper_sash_filtering(self) -> None:
+        from sen_sim.uvalue import decode_sash_code
+        for bad in ("ﾆｯﾁ:300×600", "ﾘﾓｺﾝﾆｯﾁ:550×300", "床下人通口 600×530", "リタンガラリ：600×600(木製、FRR製等)", "325×300"):
+            self.assertIsNone(decode_sash_code(bad), f"must reject non-window: {bad}")
+        for ok in ("QHTP-25620", "QXF-165033", "QXS-11911", "QXV-06011"):
+            self.assertIsNotNone(decode_sash_code(ok), f"must decode sash: {ok}")
+
+        ir = _sample_building_ir()
+        ir["texts"] = [
+            {"id": "s1", "sourceFile": "02.1F.jww", "onPaper": True, "at": [1000, 1000], "text": "QHTP-25620"},
+            {"id": "s_off", "sourceFile": "02.1F.jww", "onPaper": False, "at": [1000, 15000], "text": "QXS-11911"},
+            {"id": "s_niche", "sourceFile": "02.1F.jww", "onPaper": True, "at": [2000, 1000], "text": "ﾆｯﾁ:300×600"},
+            {"id": "s_2f", "sourceFile": "03.2F.jww", "onPaper": True, "at": [1000, 1000], "text": "QXS-11911"},
+        ]
+        uval = compute_envelope(ir, {"city": "札幌", "strictWindowU": False})
+        codes = [s["code"] for s in uval["sashes"]]
+        self.assertEqual(codes, ["QHTP-25620", "QXS-11911"])
+
 
 if __name__ == "__main__":
     unittest.main()

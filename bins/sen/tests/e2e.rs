@@ -1443,3 +1443,69 @@ fn e2e_diff_grammar_extraction() {
         Some(1.0)
     );
 }
+
+#[test]
+fn e2e_on_paper_vs_off_paper_plan_separation_and_room_filter() {
+    let blank = blank_jww(700, 50.0);
+    let mut ops = vec![
+        // A3 sheet frame on group 1 (scale=1.0 -> paper mm directly: 420x297)
+        //Wait: blank_jww uses header scale=50 across groups; put paper frame via lines on 0:1 won't trigger 1:1 sheet,
+        // wait let's check view::views: scaled group (>1.0) beside unscaled? No, flat.paper comes from paper_size() if present,
+        // or let's build entities inside A3 (model mm +-10500, +-7425) AND a stacked off-paper copy at y=[14000..18000]
+        // Connected box 1 (on-paper 1F plan: 0..6000 x 0..3600)
+        line_op("0:1", [0.0, 0.0], [6000.0, 0.0]),
+        line_op("0:1", [6000.0, 0.0], [6000.0, 3600.0]),
+        line_op("0:1", [6000.0, 3600.0], [0.0, 3600.0]),
+        line_op("0:1", [0.0, 3600.0], [0.0, 0.0]),
+        line_op("0:1", [120.0, 120.0], [5880.0, 120.0]),
+        line_op("0:1", [5880.0, 120.0], [5880.0, 3480.0]),
+        line_op("0:1", [5880.0, 3480.0], [120.0, 3480.0]),
+        line_op("0:1", [120.0, 3480.0], [120.0, 120.0]),
+        text_op("0:6", [1500.0, 1800.0], "LDK"),
+        // Non-room construction notes that MUST be filtered by is_room_name
+        text_op("0:6", [2000.0, 1200.0], "ホールダウン"),
+        text_op("0:6", [2400.0, 1400.0], "キッチンパネル範囲"),
+        text_op("0:6", [1000.0, -500.0], "1階平面図"),
+    ];
+    // Add off-paper stacked revision copy at y = 14000..17600 with "基礎伏図"
+    for &(ax, ay, bx, by) in &[
+        (0.0, 14000.0, 6000.0, 14000.0),
+        (6000.0, 14000.0, 6000.0, 17600.0),
+        (6000.0, 17600.0, 0.0, 17600.0),
+        (0.0, 17600.0, 0.0, 14000.0),
+        (120.0, 14120.0, 5880.0, 14120.0),
+        (5880.0, 14120.0, 5880.0, 17480.0),
+        (5880.0, 17480.0, 120.0, 17480.0),
+        (120.0, 17480.0, 120.0, 14120.0),
+    ] {
+        ops.push(line_op("0:1", [ax, ay], [bx, by]));
+    }
+    ops.push(text_op("0:6", [1500.0, 15500.0], "玄関"));
+    ops.push(text_op("0:6", [1500.0, 13400.0], "基礎伏図"));
+    // Even add a couple cross-lines in the gap on a second group 2:0 to ensure views() keeps them separate
+    ops.push(line_op("2:0", [100.0, 100.0], [5900.0, 100.0]));
+    ops.push(line_op("2:0", [5900.0, 100.0], [5900.0, 3500.0]));
+
+    let (bytes, _) = apply_ops_bytes(&blank, &ops, "on-paper vs off-paper test").unwrap();
+    let ir_val = ir::build_building_ir(&bytes, Some("02.1階平面図.jww")).unwrap();
+    let stories = ir_val
+        .get("assembly")
+        .and_then(|a| a.get("stories"))
+        .and_then(Value::as_arr)
+        .unwrap();
+    // On-paper 1F view must be classified as 1F (never FND) and deduplicated cleanly
+    let one_f = stories.iter().find(|s| s.get("id").and_then(Value::as_str) == Some("1F"));
+    assert!(one_f.is_some(), "expected clean 1F story: {stories:?}");
+    let one_f_cnt = stories.iter().filter(|s| s.get("id").and_then(Value::as_str) == Some("1F")).count();
+    assert_eq!(one_f_cnt, 1, "must deduplicate same-(sourceFile, storyId) views: {stories:?}");
+
+    let rooms = one_f.unwrap().get("rooms").and_then(Value::as_arr).unwrap();
+    let names: Vec<&str> = rooms
+        .iter()
+        .flat_map(|r| r.get("names").and_then(Value::as_arr).into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(names.contains(&"LDK"), "expected LDK in 1F rooms: {names:?}");
+    assert!(!names.contains(&"ホールダウン"), "ホールダウン must not be parsed as room: {names:?}");
+    assert!(!names.contains(&"キッチンパネル範囲"), "キッチンパネル範囲 must not be parsed as room: {names:?}");
+}

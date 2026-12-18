@@ -139,7 +139,13 @@ pub fn is_room_name(t: &str) -> bool {
     let n = t.chars().count();
     // "UB1616" is the size code of a unit bath, written inside the 浴室
     if t.starts_with("UB") && t[2..].starts_with(|c: char| c.is_ascii_digit()) { return false; }
-    (2..=12).contains(&n) && (t.ends_with('室') || ROOM_WORDS.iter().any(|w| t.contains(w))) && !["台", "機", "器", "庫", "ボックス", "図", "参照", "詳細"].iter().any(|w| t.contains(w))
+    let skip = [
+        "台", "機", "器", "庫", "ボックス", "図", "参照", "詳細",
+        "ホールダウン", "パネル", "推奨", "サイズ", "ナリ", "地中梁",
+        "コンクリート", "コン", "ナシ", "なし", "無し", "範囲", "下地",
+        "上端", "見切", "取付", "配管", "ダクト", "ガラリ", "点検口", "人通口", "ニッチ",
+    ];
+    (2..=12).contains(&n) && (t.ends_with('室') || ROOM_WORDS.iter().any(|w| t.contains(w))) && !skip.iter().any(|w| t.contains(w))
 }
 /// "GL+545", "1FL", "設計GL", "軒高", "最高の高さ", "CH=2,430": a height reference, which only sections and elevations carry.
 pub fn is_level_text(t: &str) -> bool {
@@ -309,11 +315,36 @@ pub fn views(flat: &Flat, file_name: Option<&str>) -> Views {
     }
     // parts: the pieces of each group that sit together on the paper (paper mm boxes)
     struct Piece { group: u8, scale: f64, prims: Vec<usize>, paper: B }
+    let piece_on_paper = |pb: B, fr: Option<B>| -> bool {
+        fr.is_none_or(|f| super::prim::inside(f, [(pb[0] + pb[2]) * 0.5, (pb[1] + pb[3]) * 0.5]))
+    };
     let mut pieces: Vec<Piece> = Vec::new();
     for g in groups {
         let Some(inside) = kept.get(&g) else { continue };
         let scale = flat.scales[g as usize];
-        for prims in split_group(flat, inside, scale) {
+        let mut chunks: Vec<Vec<usize>> = Vec::new();
+        if scale > 1.0 {
+            if let Some(f) = frame {
+                let (fw, fh) = (f[2] - f[0], f[3] - f[1]);
+                let f_pad = [f[0] - fw * 0.06, f[1] - fh * 0.06, f[2] + fw * 0.06, f[3] + fh * 0.06];
+                let (on_p, off_p): (Vec<usize>, Vec<usize>) =
+                    inside.iter().copied().partition(|&i| super::prim::inside(f_pad, paper_mid(i)));
+                if on_p.len() >= 25 && off_p.len() >= 25 {
+                    let mut pts_on: Vec<P> = on_p.iter().map(|&i| paper_mid(i)).collect();
+                    let mut pts_off: Vec<P> = off_p.iter().map(|&i| paper_mid(i)).collect();
+                    if let (Some(bon), Some(boff)) = (robust_box(&mut pts_on, 0.0), robust_box(&mut pts_off, 0.0)) {
+                        if box_gap(bon, boff) >= 15.0 || overlap_share(bon, boff) < 0.15 {
+                            chunks.extend(split_group(flat, &on_p, scale));
+                            chunks.extend(split_group(flat, &off_p, scale));
+                        }
+                    }
+                }
+            }
+        }
+        if chunks.is_empty() {
+            chunks = split_group(flat, inside, scale);
+        }
+        for prims in chunks {
             let b = boxed(&prims);
             pieces.push(Piece { group: g, scale, paper: [b[0] / scale, b[1] / scale, b[2] / scale, b[3] / scale], prims });
         }
@@ -323,9 +354,21 @@ pub fn views(flat: &Flat, file_name: Option<&str>) -> Views {
     fn root(p: &mut [usize], mut i: usize) -> usize { while p[i] != i { p[i] = p[p[i]]; i = p[i]; } i }
     for i in 0..pieces.len() { for j in i + 1..pieces.len() {
         let (a, b) = (&pieces[i], &pieces[j]);
-        if a.group != b.group && (a.scale / b.scale - 1.0).abs() < 0.01 && overlap_share(a.paper, b.paper) >= 0.6 {
-            let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
-            if ri != rj { parent[rj] = ri; }
+        if a.group != b.group
+            && (a.scale / b.scale - 1.0).abs() < 0.01
+            && piece_on_paper(a.paper, frame) == piece_on_paper(b.paper, frame)
+            && overlap_share(a.paper, b.paper) >= 0.6
+        {
+            let iw = (a.paper[2].min(b.paper[2]) - a.paper[0].max(b.paper[0])).max(0.0);
+            let ih = (a.paper[3].min(b.paper[3]) - a.paper[1].max(b.paper[1])).max(0.0);
+            let inter = iw * ih;
+            let area_a = (a.paper[2] - a.paper[0]).max(0.0) * (a.paper[3] - a.paper[1]).max(0.0);
+            let area_b = (b.paper[2] - b.paper[0]).max(0.0) * (b.paper[3] - b.paper[1]).max(0.0);
+            let iou = inter / (area_a + area_b - inter).max(1e-9);
+            if iou >= 0.25 || area_a.max(area_b) <= area_a.min(area_b) * 4.5 {
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                if ri != rj { parent[rj] = ri; }
+            }
         }
     } }
     if std::env::var_os("SEN_TRACE").is_some() { eprintln!("pieces {}", pieces.len()); }

@@ -187,13 +187,15 @@ fn norm_story_tag(s: &str) -> Option<(&'static str, &'static str, i32)> {
     }
 }
 
-fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>) -> (&'static str, &'static str, i32, bool) {
-    if v.kind == "foundation" {
+fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>, has_habitable: bool) -> (&'static str, &'static str, i32, bool) {
+    if v.kind == "foundation" && !has_habitable {
         return ("FND", "foundation", 0, true);
     }
     if let Some(title) = &v.title {
         if let Some((id, kind, ord)) = norm_story_tag(title) {
-            return (id, kind, ord, true);
+            if !(has_habitable && id == "FND") {
+                return (id, kind, ord, true);
+            }
         }
     }
     // Short heading text inside the view
@@ -201,14 +203,18 @@ fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>) -> (&'static s
         if let Shape::Text { text, .. } = &flat.prims[pi].shape {
             if text.chars().count() <= 18 && (text.contains("平面") || text.contains("階") || text.contains('F') || text.contains("小屋裏") || text.contains("ロフト")) {
                 if let Some((id, kind, ord)) = norm_story_tag(text) {
-                    return (id, kind, ord, true);
+                    if !(has_habitable && id == "FND") {
+                        return (id, kind, ord, true);
+                    }
                 }
             }
         }
     }
     if let Some(fname) = source_file {
         if let Some((id, kind, ord)) = norm_story_tag(fname) {
-            return (id, kind, ord, true);
+            if !(has_habitable && id == "FND") {
+                return (id, kind, ord, true);
+            }
         }
     }
     ("1F", "floor", 1, false)
@@ -340,7 +346,11 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             match v.kind {
                 "plan" | "foundation" => {
                     let pl = plan(&model.flat, v, &model.roles[vi]);
-                    let (sid, skind, sord, explicit_story) = detect_story(&model.flat, v, *src_file);
+                    if pl.rooms.is_empty() && (!v.on_paper || pl.walls.len() < 4) {
+                        continue;
+                    }
+                    let has_habitable = pl.rooms.iter().any(|r| r.zone_kind == "habitable");
+                    let (sid, skind, sord, explicit_story) = detect_story(&model.flat, v, *src_file, has_habitable);
                     let has_entry = v.prims.iter().any(|&i| {
                         matches!(&model.flat.prims[i].shape, Shape::Text { text, .. } if text.contains("玄関") || text.contains("ポーチ"))
                     });
@@ -366,6 +376,16 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                 _ => {}
             }
         }
+    }
+
+    // If a source file has any plan view with recognized rooms, drop empty 0-room fragment views from that file
+    let files_with_rooms: std::collections::HashSet<Option<&str>> = snaps
+        .iter()
+        .filter(|s| !s.plan.rooms.is_empty())
+        .map(|s| s.source_file)
+        .collect();
+    if !files_with_rooms.is_empty() {
+        snaps.retain(|s| !s.plan.rooms.is_empty() || !files_with_rooms.contains(&s.source_file));
     }
 
     if snaps.is_empty() {
@@ -402,6 +422,27 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             }
         }
     }
+
+    // Deduplicate same `(source_file, story_id)` (e.g., an on-paper 1F plan + an off-paper revision copy)
+    let mut best_by_key: HashMap<(Option<String>, String), usize> = HashMap::new();
+    let score_snap = |s: &PlanSnapshot<'_>| -> (usize, usize, usize) {
+        (usize::from(s.view.on_paper), s.plan.rooms.len(), s.plan.walls.len())
+    };
+    for (i, s) in snaps.iter().enumerate() {
+        let key = (s.source_file.map(str::to_owned), s.story_id.clone());
+        match best_by_key.get(&key).copied() {
+            None => { best_by_key.insert(key, i); }
+            Some(prev) if score_snap(s) > score_snap(&snaps[prev]) => { best_by_key.insert(key, i); }
+            _ => {}
+        }
+    }
+    let keep_indices: std::collections::HashSet<usize> = best_by_key.into_values().collect();
+    let mut idx_cur = 0usize;
+    snaps.retain(|_| {
+        let keep = keep_indices.contains(&idx_cur);
+        idx_cur += 1;
+        keep
+    });
 
     // Aggregate Z levels & section CH notes
     let mut fl_by_story: HashMap<String, f64> = HashMap::new();
