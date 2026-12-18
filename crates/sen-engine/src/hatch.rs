@@ -238,7 +238,7 @@ pub fn insulation_ops(doc: &Document, params: &Obj) -> R<(Vec<Value>, Obj)> {
     if wall_layers.is_some() || wall_colors.is_some() || !named.is_empty() {
         let lset: Option<HashSet<String>> = match (&wall_layers, &wall_colors) { (Some(w), _) => Some(w.iter().cloned().collect()), (None, Some(_)) => None, _ => Some(named.iter().map(|s| s.to_string()).collect()) };
         let cset = wall_colors.clone();
-        let f = move |s: &Seg| lset.as_ref().map_or(true, |l| l.contains(&s.layer)) && cset.as_ref().map_or(true, |c| s.color.map_or(false, |x| c.contains(&(x as f64))));
+        let f = move |s: &Seg| lset.as_ref().is_none_or(|l| l.contains(&s.layer)) && cset.as_ref().is_none_or(|c| s.color.is_some_and(|x| c.contains(&(x as f64))));
         let mut seen = Vec::new();
         for s in lines.iter().filter(|s| f(s)) { if !seen.contains(&s.layer) { seen.push(s.layer.clone()); } }
         chosen_layers = seen;
@@ -370,7 +370,7 @@ pub fn insulation_ops(doc: &Document, params: &Obj) -> R<(Vec<Value>, Obj)> {
         match groups.iter_mut().find(|x| x.0 == g) { Some(x) => x.1 += 1, None => groups.push((g, 1)) }
     }
     let mut gsorted = groups.clone();
-    gsorted.sort_by(|p, q| q.1.cmp(&p.1));
+    gsorted.sort_by_key(|p| std::cmp::Reverse(p.1));
     let g = gsorted.first().map(|x| x.0.clone()).unwrap_or_else(|| segs[0].layer.split(':').next().unwrap().to_owned());
     let gi = usize::from_str_radix(&g, 16).unwrap_or(99);
     let usable = |id: &str| layers.iter().any(|l| l.id == id) && matches!(role_of.get(id), Some(None) | Some(Some("hatch")));

@@ -35,7 +35,7 @@ fn rect(ax:usize,u0:f64,u1:f64,v0:f64,v1:f64)->Box4 {if ax==0{[u0,v0,u1,v1]}else
 fn ray(lines:&[&Line],p:Pt,d:Pt)->f64 {
     let mut best=f64::INFINITY;for l in lines{let e=[l.b[0]-l.a[0],l.b[1]-l.a[1]];let den=d[0]*e[1]-d[1]*e[0];if den.abs()<1e-9{continue;}
         let t=((l.a[0]-p[0])*e[1]-(l.a[1]-p[1])*e[0])/den;let s=((l.a[0]-p[0])*d[1]-(l.a[1]-p[1])*d[0])/den;
-        if t>1.0&&s>=0.0&&s<=1.0{best=best.min(t);}
+        if t>1.0&&(0.0..=1.0).contains(&s){best=best.min(t);}
     }best
 }
 // The recognizer's anchored ASCII patterns, without adding a regex dependency to Cargo.toml.
@@ -72,7 +72,7 @@ fn add_col(cols:&mut Vec<Col>,c:Pt,size:f64,ids:Vec<String>,hatched:bool,how:&'s
 pub fn objects(doc:&Doc)->Vec<Value> {
     let mut counts:Vec<(String,usize)>=vec![];
     for e in &doc.entities{let g=format!("{:X}",e.rec.base().glayer);if let Some(x)=counts.iter_mut().find(|x|x.0==g){x.1+=1;}else{counts.push((g,1));}}
-    let count_len=counts.len();counts.retain(|x|x.0!="0"||count_len==1);counts.sort_by(|a,b|b.1.cmp(&a.1));let main=counts.first().map_or("0",|x|&x.0);
+    let count_len=counts.len();counts.retain(|x|x.0!="0"||count_len==1);counts.sort_by_key(|a|std::cmp::Reverse(a.1));let main=counts.first().map_or("0",|x|&x.0);
     let layer=|s:&str|format!("{}:{}",main,s);let in_group=|e:&Entity|e.layer().starts_with(&format!("{}:",main));
     let standards=(0..16).any(|g|format!("{:X}",g)==main&&doc.header.layer_name(g,6)=="窓");
     let office=(standards||doc.entities.iter().any(|e|e.layer()==layer("5")))&&doc.entities.iter().any(|e|e.layer()==layer("D"));
@@ -183,7 +183,9 @@ pub fn objects(doc:&Doc)->Vec<Value> {
     }
     cols.sort_by(|p,q|cmp(q.c[1],p.c[1]).then_with(||cmp(p.c[0],q.c[0])));
     for (i,k) in cols.into_iter().enumerate(){let conf=if office{if k.hatched{0.85}else{0.7}}else{0.45};let mut ids=HashSet::new();let line_ids:Vec<_>=k.ids.into_iter().filter(|s|ids.insert(s.clone())).collect();
-        let mut evidence=vec![ev(format!("□{}{}",js_number(k.size),if k.how=="block"{"（図形）"}else{""}),format!("□{}{}",js_number(k.size),if k.how=="block"{"(블록)"}else{""}))];if office{evidence.push(ev("柱レイヤ 1:2","기둥 레이어 1:2"));}if k.hatched{evidence.push(ev("×印/塗り","×표시/채움"));}
+        let mut evidence=vec![ev(format!("□{}{}",js_number(k.size),if k.how=="block"{"（図形）"}else{""}),format!("□{}{}",js_number(k.size),if k.how=="block"{"(블록)"}else{""}))];
+        if office{evidence.push(ev("柱レイヤ 1:2","기둥 레이어 1:2"));}
+        if k.hatched{evidence.push(ev("×印/塗り","×표시/채움"));}
         out.push(object(format!("column:C{}",i+1),"column",format!("柱 C{}",i+1),bv(grow([k.c[0],k.c[1],k.c[0],k.c[1]],k.size/2.0)),conf,
             Obj::new().with("at",pt(k.c)).with("size",k.size).with("lineIds",strs(line_ids)).with("blockId",k.block_id).with("blockLayer",k.block_layer).with("blockPen",k.block_pen).with("hatched",k.hatched).with("evidence",evidence)));
     }

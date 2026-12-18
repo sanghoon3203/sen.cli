@@ -84,7 +84,7 @@ pub fn js_number(v: f64) -> String {
     } else {
         out.push_str(&digits[..1]);
         if k > 1 { out.push('.'); out.push_str(&digits[1..]); }
-        let _ = write!(out, "e{}{}", if n - 1 >= 0 { "+" } else { "-" }, (n - 1).abs());
+        let _ = write!(out, "e{}{}", if n > 0 { "+" } else { "-" }, (n - 1).abs());
     }
     out
 }

@@ -926,9 +926,9 @@ impl JwcFile {
             };
         }
 
-        for i in 0..10 {
+        for (i, preset) in spec.moji_presets.iter_mut().enumerate().take(10) {
             if let Some(st) = self.text_styles.get(i + 1) {
-                spec.moji_presets[i] = JwwMojiPreset {
+                *preset = JwwMojiPreset {
                     size_x: if st.width > 0 { f64::from(st.width) / 10.0 } else { 2.0 },
                     size_y: if st.height > 0 { f64::from(st.height) / 10.0 } else { 2.0 },
                     spacing: f64::from(st.spacing) / 10.0,
@@ -1118,9 +1118,8 @@ impl JwcFile {
             (edit, vis)
         };
 
-        for g in 0..16 {
+        for (g, target) in file.groups.iter_mut().enumerate().take(16) {
             let scale = doc.header.scale(g);
-            let target = &mut file.groups[g];
             target.scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
             let (ge, gv) = flags_from_state(doc.header.group_state(g), doc.header.u32("m_anGLayProtect", g));
             target.edit = ge;
@@ -1130,13 +1129,13 @@ impl JwcFile {
             if !gname.trim().is_empty() && gname != format!("グループ {g:X}") {
                 target.name = JwcString::new(gname);
             }
-            for l in 0..16 {
+            for (l, dst_layer) in target.layers.iter_mut().enumerate().take(16) {
                 let (le, lv) = flags_from_state(doc.header.layer_state(g, l), doc.header.layer_protect(g, l));
-                target.layers[l].edit = le;
-                target.layers[l].visible = lv;
+                dst_layer.edit = le;
+                dst_layer.visible = lv;
                 let lname = doc.header.layer_name(g, l);
                 if !lname.trim().is_empty() && !lname.eq_ignore_ascii_case(&format!("{g:X}-{l:X}")) {
-                    target.layers[l].name = JwcString::new(lname);
+                    dst_layer.name = JwcString::new(lname);
                 }
             }
         }

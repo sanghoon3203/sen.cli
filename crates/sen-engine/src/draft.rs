@@ -81,7 +81,7 @@ pub fn command_ops(cmd: &str, doc: &Document, params: &Obj, input_name: &str) ->
                 .entities()
                 .filter(|e| {
                     e.rec.base().pen_color as f64 == from
-                        && layers.map_or(true, |l| l.contains(&Value::from(e.layer())))
+                        && layers.is_none_or(|l| l.contains(&Value::from(e.layer())))
                 })
                 .map(|e| Value::from(e.id.as_str()))
                 .collect();

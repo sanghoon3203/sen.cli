@@ -28,7 +28,8 @@ fn args_error(s:&str)->Fail {Fail::with("E_TOOL_ARGS",s)}
 fn js_string(v:Option<&Value>)->String {match v {None=>"undefined".into(),Some(Value::Str(s))=>s.clone(),Some(Value::Obj(_))=>"[object Object]".into(),Some(Value::Arr(a))=>a.iter().map(|v| if v.is_null(){String::new()}else{js_string(Some(v))}).collect::<Vec<_>>().join(","),Some(v)=>v.stringify()}}
 fn slice40(s:&str)->String {String::from_utf16_lossy(&s.encode_utf16().take(40).collect::<Vec<_>>())}
 fn max_arg(a:&Obj,def:usize,max:usize)->R<usize> {match a.get("limit") {None|Some(Value::Null)=>Ok(def),Some(Value::Num(n)) if n.is_finite() && *n>0.0 && n.fract()==0.0=>Ok((*n).min(max as f64) as usize),_=>Err(args_error("limit must be a positive integer"))}}
-fn filters<'a>(a:&'a Obj,layers:bool)->R<(Option<&'a [Value]>,Option<&'a [Value]>)> {
+type FilterPair<'a> = (Option<&'a [Value]>, Option<&'a [Value]>);
+fn filters(a: &Obj, layers: bool) -> R<FilterPair<'_>> {
     fn list<'a>(a:&'a Obj,k:&str,kind:bool)->R<Option<&'a [Value]>> {match a.get(k) {None|Some(Value::Null)=>Ok(None),Some(Value::Arr(v)) if v.iter().all(|v| v.as_str().is_some_and(|s| !kind||KINDS.contains(&s)))=>Ok(if v.is_empty(){None}else{Some(v)}),_=>Err(args_error(k))}}
     Ok((list(a,"kinds",true)?,if layers{list(a,"layers",false)?}else{None}))
 }
@@ -114,7 +115,15 @@ pub fn run(i:&Index,command:&str,a:&Obj)->R<Value> {
         "entity_details"=>{
             let ids=a.get("ids").and_then(Value::as_arr).filter(|v|!v.is_empty()&&v.len()<=50&&v.iter().all(|v|v.as_str().is_some())).ok_or_else(||args_error("ids: 1-50 strings"))?;
             let mut seen=HashSet::new();let mut found=vec![];let mut missing=vec![];
-            for id in ids{let id=id.as_str().unwrap();if !seen.insert(id){continue;}if let Some(&n)=i.by_id.get(id){found.push(row(i,&i.entities[n],true));}else if missing.len()<20{missing.push(Value::from(sanitize(id,40)));}}
+            for id in ids {
+                let id = id.as_str().unwrap();
+                if !seen.insert(id) { continue; }
+                if let Some(&n) = i.by_id.get(id) {
+                    found.push(row(i, &i.entities[n], true));
+                } else if missing.len() < 20 {
+                    missing.push(Value::from(sanitize(id, 40)));
+                }
+            }
             bounded(Obj::new().with("tool",command).with("returned",found.len()).with("missing",missing).with("items",found),"items")
         },
         "layer_summary"=>{

@@ -31,6 +31,7 @@ impl Drop for Phase {
 pub fn measure<T>(name: &'static str, f: impl FnOnce() -> T) -> T { let _phase = phase(name); f() }
 
 pub struct Edit { last: Option<Instant>, phases: Obj }
+impl Default for Edit { fn default() -> Self { Self::new() } }
 impl Edit {
     pub fn new() -> Self { Edit { last: TIMINGS.with(|t| t.borrow().as_ref().map(|_| Instant::now())), phases: Obj::new() } }
     pub fn lap(&mut self, name: &'static str) {

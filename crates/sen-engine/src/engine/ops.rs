@@ -107,7 +107,10 @@ pub fn modify(h: &Header, rec: &mut Rec, source: &Rec, id: &str, set: &ModSet) -
     for k in &set.keys { if !allowed.contains(k) { return fail_with("E_CODEC_MODIFY_FIELD", format!("{id}.{k}")); } }
     let file = |v: Pt| [v[0] / s, v[1] / s];
     match rec {
-        Rec::Sen(l) => { if let Some(p) = set.start { l.start = file(p); } if let Some(p) = set.end { l.end = file(p); } }
+        Rec::Sen(l) => {
+            if let Some(p) = set.start { l.start = file(p); }
+            if let Some(p) = set.end { l.end = file(p); }
+        }
         Rec::Ten(t) => { if let Some(p) = set.at { t.at = file(p); } }
         Rec::Enko(e) => {
             if let Some(p) = set.center { e.center = file(p); }

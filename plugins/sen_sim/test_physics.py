@@ -200,5 +200,87 @@ class TestSenSimPhysics(unittest.TestCase):
             self.assertEqual(cool_blocked["totalLoadW"], 0.0)
 
 
+
+    def test_subzone_exact_energy_conservation_invariant(self) -> None:
+        ir = _sample_building_ir()
+        uval = compute_envelope(ir, {"city": "札幌"})
+        model = extract_building_model(ir, uval)
+        ldk = model.rooms[0]
+        for mode, t_mac, t_out in (("heating", 22.0, -8.6), ("cooling", 26.2, 34.8)):
+            for pt in (ldk.window_pt_mm, ldk.centroid_mm, ldk.exit_pt_mm):
+                sub = solve_room_subzones(ldk, t_mac, t_out, pt, 35.0, 29.0, mode, model)
+                self.assertAlmostEqual(
+                    sub["conservationResidualW"],
+                    0.0,
+                    places=5,
+                    msg=f"Energy conservation broken in {mode} at {pt}: {sub}",
+                )
+
+    def test_envelope_to_model_heat_loss_reconciliation(self) -> None:
+        ir = _sample_building_ir()
+        uval = compute_envelope(ir, {"city": "東京"})
+        model = extract_building_model(ir, uval)
+        model_ua = sum(r.ua_out_wk for r in model.rooms) + model.underfloor_gnd_ua_wk
+        self.assertAlmostEqual(model_ua, uval["totalHeatLossWK"], delta=0.25)
+
+    def test_review_gate_pass_and_capacity_clamp_fail(self) -> None:
+        ir = _sample_building_ir()
+        ok_resp = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "building": ir,
+            "params": {"city": "札幌", "mode": "both"},
+        })
+        w = ok_resp["results"]["heating"]
+        c = ok_resp["results"]["cooling"]
+        self.assertGreaterEqual(w["habitableMinCoreC"], 20.0)
+        self.assertLessEqual(w["habitableMaxCoreC"], 25.0)
+        self.assertLessEqual(w["habitableSpreadC"], 3.5)
+        self.assertLessEqual(c["habitableMaxCoreC"], 27.0)
+        self.assertTrue(ok_resp["results"]["reviewGate"]["passed"])
+
+        # Undersized heater (400W in -8.6C Sapporo) must clamp at 400W and trigger REVIEW gate
+        fail_resp = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "building": ir,
+            "params": {"city": "札幌", "mode": "heating", "heatingCapacityW": 400.0},
+        })
+        self.assertEqual(fail_resp["results"]["heating"]["totalLoadW"], 400.0)
+        self.assertFalse(fail_resp["results"]["reviewGate"]["passed"])
+        self.assertTrue(any(d.get("code") == "DESIGN_REVIEW_GATE" for d in fail_resp["diagnostics"]))
+
+    def test_strict_window_u_gate_and_missing_sash_diagnostic(self) -> None:
+        ir = _sample_building_ir()
+        ir["texts"].append({"id": "t_unk", "text": "QZZ-16511"})
+        uval = compute_envelope(ir, {"city": "東京", "strictWindowU": True})
+        self.assertTrue(any(d.get("code") == "MISSING_WINDOW_U" for d in uval["diagnostics"]))
+
+    def test_stage2_convergence_and_companion_sheets(self) -> None:
+        ir = _sample_building_ir()
+        r_pass1 = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "building": ir,
+            "params": {"city": "札幌", "mode": "both", "applyOption": "A"},
+        })
+        self.assertFalse(r_pass1["converged"])
+        self.assertTrue(r_pass1["draftOps"])
+        self.assertFalse(r_pass1["companionSheets"])
+
+        # Simulate committed [床ガラリ-A] texts on pass 2
+        ir2 = _sample_building_ir()
+        ir2["texts"].append({"id": "g1", "text": "[床ガラリ-A] 200cm2"})
+        r_pass2 = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 2,
+            "building": ir2,
+            "params": {"city": "札幌", "mode": "both", "applyOption": "A"},
+        })
+        self.assertTrue(r_pass2["converged"])
+        names = {s["name"] for s in r_pass2["companionSheets"]}
+        self.assertEqual(names, {"sim_heating.jww", "sim_cooling.jww"})
+
+
 if __name__ == "__main__":
     unittest.main()

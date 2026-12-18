@@ -163,7 +163,7 @@ pub fn outline(bytes: &[u8], file_name: Option<&str>, args: &Obj) -> R<Value> {
         return Ok(Obj::new().with("schema", "sen-render/1").with("view", view).with("format", "svg").with("svg", svg).into());
     }
     // block (ブロック図形) names by number: a view built from blocks says which parts it places and how often
-    let block_names: HashMap<i32, String> = doc.blocks.iter().filter_map(|b| match &b.rec { Rec::List(l) => Some((l.number as i32, prim::fold(l.name.text.split("@@").next().unwrap_or("")))), _ => None }).collect();
+    let block_names: HashMap<i32, String> = doc.blocks.iter().filter_map(|b| match &b.rec { Rec::List(l) => Some((l.number, prim::fold(l.name.text.split("@@").next().unwrap_or("")))), _ => None }).collect();
     let mut views = Vec::new();
     for (i, v) in m.views.iter().enumerate() {
         let mut placed: HashMap<i32, (std::collections::HashSet<usize>, usize, prim::B)> = HashMap::new();

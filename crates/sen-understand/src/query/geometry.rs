@@ -97,7 +97,10 @@ fn compose(a: Matrix,b: Matrix) -> Matrix { [a[0]*b[0]+a[2]*b[1],a[1]*b[0]+a[3]*
 fn transform(m: Matrix,p: Pt) -> Pt { [m[0]*p[0]+m[2]*p[1]+m[4],m[1]*p[0]+m[3]*p[1]+m[5]] }
 impl<'a> Expansion<'a> {
     fn new(doc: &'a Doc) -> Self { let mut defs = HashMap::new(); for b in &doc.blocks { if let Rec::List(l) = &b.rec {
-        if defs.contains_key(&l.number) { defs.insert(l.number,None); } else { defs.insert(l.number,Some(b)); }
+        match defs.entry(l.number) {
+            std::collections::hash_map::Entry::Occupied(mut e) => { e.insert(None); }
+            std::collections::hash_map::Entry::Vacant(e) => { e.insert(Some(b)); }
+        }
     } } Self { defs, expanded: 0, instances: 0, truncated: false } }
     fn visit(&mut self, rec: &Rec, m: Matrix, ancestors: &mut Vec<i32>, out: &mut Children) {
         if self.truncated { return; }

@@ -121,7 +121,7 @@ fn extract_explicit_grid(
         let Some(label) = labels
             .iter()
             .filter(|(p, _)| dist(*p, *c) < r * 1.15)
-            .min_by(|a, b| dist(a.0, *c).partial_cmp(&dist(b.0, *c)).unwrap())
+            .min_by(|a, b| dist(a.0, *c).total_cmp(&dist(b.0, *c)))
             .map(|x| x.1.to_owned())
         else {
             continue;
@@ -228,10 +228,7 @@ fn extract_explicit_grid(
             .iter()
             .filter(|(lp, t)| is_grid_label(t) && (dist(*lp, *a).min(dist(*lp, *b)) <= 14.0 * scale))
             .min_by(|u, vv| {
-                dist(u.0, *a)
-                    .min(dist(u.0, *b))
-                    .partial_cmp(&dist(vv.0, *a).min(dist(vv.0, *b)))
-                    .unwrap()
+dist(u.0, *a).min(dist(u.0, *b)).total_cmp(&dist(vv.0, *a).min(dist(vv.0, *b)))
             })
             .map(|x| x.1.to_owned());
 
@@ -262,7 +259,7 @@ fn extract_explicit_grid(
         }
     }
 
-    grid.sort_by(|a, b| a.axis.cmp(&b.axis).then(a.pos.partial_cmp(&b.pos).unwrap()));
+    grid.sort_by(|a, b| a.axis.cmp(&b.axis).then(a.pos.total_cmp(&b.pos)));
     grid
 }
 
@@ -376,7 +373,7 @@ pub fn analyze_plan_grid(
     for &i in &v.prims {
         if let Shape::Dim { a, b, text, .. } = &flat.prims[i].shape {
             let d = dist(*a, *b);
-            if d >= 450.0 && d <= 20000.0 && !text.chars().any(|c| c.is_alphabetic()) {
+            if (450.0..=20000.0).contains(&d) && !text.chars().any(|c| c.is_alphabetic()) {
                 dim_vals.push(d);
             }
         }
@@ -473,7 +470,7 @@ pub fn analyze_plan_grid(
     // Anchor origin: explicit X0/X1 or leftmost explicit X grid line; else wall bound snapped to phase
     let find_origin = |axis: char, wb_min: f64, phase: f64| -> f64 {
         let mut ex: Vec<&GridLine> = explicit.iter().filter(|g| g.axis == axis).collect();
-        ex.sort_by(|a, b| a.pos.partial_cmp(&b.pos).unwrap());
+        ex.sort_by(|a, b| a.pos.total_cmp(&b.pos));
         for g in &ex {
             if let Some(lbl) = &g.label {
                 let u = lbl.trim().to_ascii_uppercase();
@@ -549,7 +546,7 @@ pub fn analyze_plan_grid(
                     }
                 })
                 .collect();
-            positions.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            positions.sort_by(|a, b| a.total_cmp(b));
             let mut uniq: Vec<f64> = Vec::new();
             for p in positions {
                 if uniq.last().is_none_or(|&prev| (p - prev).abs() > 30.0)
@@ -574,7 +571,7 @@ pub fn analyze_plan_grid(
                     prim: None,
                 });
             }
-            axes.sort_by(|a, b| a.pos.partial_cmp(&b.pos).unwrap());
+            axes.sort_by(|a, b| a.pos.total_cmp(&b.pos));
             // Re-number inferred-only sequences cleanly X1..Xn
             if axes.iter().all(|g| g.source == "inferred") {
                 for (k, g) in axes.iter_mut().enumerate() {
@@ -582,7 +579,7 @@ pub fn analyze_plan_grid(
                 }
             }
         }
-        axes.sort_by(|a, b| a.pos.partial_cmp(&b.pos).unwrap());
+        axes.sort_by(|a, b| a.pos.total_cmp(&b.pos));
         let pitches: Vec<f64> = axes
             .windows(2)
             .map(|w| ((w[1].pos - w[0].pos).abs() * 10.0).round() / 10.0)

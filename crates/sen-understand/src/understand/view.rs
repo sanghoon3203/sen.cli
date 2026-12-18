@@ -76,13 +76,13 @@ fn split_group(flat: &Flat, idx: &[usize], scale: f64) -> Vec<Vec<usize>> {
         match prim_cell[n].and_then(|c| owner.get(&c).copied()) { Some(o) => groups.entry(root(&mut parent, o)).or_default().push(i), None => loose.push(i) }
     }
     let mut comps: Vec<(Vec<usize>, B)> = groups.into_values().filter_map(|v| bbox(v.iter().flat_map(|&i| flat.prims[i].points())).map(|b| (v, b))).collect();
-    comps.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    comps.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     // Small pieces (a title under its drawing, a loose note) join the nearest drawing.
     let min = (idx.len() / 50).max(4);
     let big = comps.iter().filter(|c| c.0.len() >= min).count().max(1);
     let (mut keep, small) = { let small = comps.split_off(big.min(comps.len())); (comps, small) };
     for (v, b) in small {
-        let k = (0..keep.len()).min_by(|&x, &y| box_gap(keep[x].1, b).partial_cmp(&box_gap(keep[y].1, b)).unwrap()).unwrap_or(0);
+        let k = (0..keep.len()).min_by(|&x, &y| box_gap(keep[x].1, b).total_cmp(&box_gap(keep[y].1, b))).unwrap_or(0);
         if keep.is_empty() { keep.push((v, b)); } else { keep[k].0.extend(v); }
     }
     for i in loose {
@@ -90,19 +90,19 @@ fn split_group(flat: &Flat, idx: &[usize], scale: f64) -> Vec<Vec<usize>> {
         let m = p.mid();
         if let Some(lb) = bbox(p.points()) {
             let mut matched = false;
-            for k in 0..keep.len() {
-                if box_gap(keep[k].1, lb) <= 1500.0 {
-                    keep[k].0.push(i);
+            for item in &mut keep {
+                if box_gap(item.1, lb) <= 1500.0 {
+                    item.0.push(i);
                     matched = true;
                 }
             }
             if matched { continue; }
         }
-        let k = (0..keep.len()).min_by(|&x, &y| box_gap(keep[x].1, [m[0], m[1], m[0], m[1]]).partial_cmp(&box_gap(keep[y].1, [m[0], m[1], m[0], m[1]])).unwrap());
+        let k = (0..keep.len()).min_by(|&x, &y| box_gap(keep[x].1, [m[0], m[1], m[0], m[1]]).total_cmp(&box_gap(keep[y].1, [m[0], m[1], m[0], m[1]])));
         match k { Some(k) => keep[k].0.push(i), None => keep.push((vec![i], [m[0], m[1], m[0], m[1]])) }
     }
     // paper order: top row first, left to right
-    keep.sort_by(|a, b| (b.1[3] / (cell * 8.0)).round().partial_cmp(&(a.1[3] / (cell * 8.0)).round()).unwrap().then(a.1[0].partial_cmp(&b.1[0]).unwrap()));
+    keep.sort_by(|a, b| (b.1[3] / (cell * 8.0)).round().total_cmp(&(a.1[3] / (cell * 8.0)).round()).then(a.1[0].total_cmp(&b.1[0])));
     keep.into_iter().map(|mut c| { c.0.sort_unstable(); c.0 }).collect()
 }
 
@@ -139,7 +139,7 @@ pub fn is_room_name(t: &str) -> bool {
     let n = t.chars().count();
     // "UB1616" is the size code of a unit bath, written inside the 浴室
     if t.starts_with("UB") && t[2..].starts_with(|c: char| c.is_ascii_digit()) { return false; }
-    n >= 2 && n <= 12 && (t.ends_with('室') || ROOM_WORDS.iter().any(|w| t.contains(w))) && !["台", "機", "器", "庫", "ボックス", "図", "参照", "詳細"].iter().any(|w| t.contains(w))
+    (2..=12).contains(&n) && (t.ends_with('室') || ROOM_WORDS.iter().any(|w| t.contains(w))) && !["台", "機", "器", "庫", "ボックス", "図", "参照", "詳細"].iter().any(|w| t.contains(w))
 }
 /// "GL+545", "1FL", "設計GL", "軒高", "最高の高さ", "CH=2,430": a height reference, which only sections and elevations carry.
 pub fn is_level_text(t: &str) -> bool {
@@ -191,7 +191,7 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
                             let w = hit.2 * if paper_h >= 3.5 { 1.5 } else { 1.0 } * if n <= 12 { 1.0 } else { 0.6 };
                             add(hit.1, w, format!("title text \"{}\"", hit.0), &mut evidence);
                         }
-                        if title.as_ref().map_or(true, |x| paper_h > x.0) { title = Some((paper_h, t.to_owned())); }
+                        if title.as_ref().is_none_or(|x| paper_h > x.0) { title = Some((paper_h, t.to_owned())); }
                     }
                 }
                 if is_room_name(t) { rooms += 1; }
@@ -233,7 +233,7 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
     if total >= 40 && texts * 100 >= total * 35 && lines > 0 && axis * 100 >= lines * 90 { add("schedule", 3.0, format!("table: {texts} texts in an axis-aligned grid"), &mut evidence); }
     if let Some(h) = hint { add(h, 1.5, "file name".into(), &mut evidence); }
     let mut scores: Vec<(&'static str, f64)> = score.into_iter().collect();
-    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(b.0)));
+    scores.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
     let (mut kind, mut confidence) = ("unknown", 0.0);
     if let Some(&(k, top)) = scores.first() {
         let second = scores.get(1).map_or(0.0, |x| x.1);
@@ -251,8 +251,8 @@ fn robust_box(pts: &mut [P], grow: f64) -> Option<B> {
     let (lo, hi) = (n / 100, n - 1 - n / 100);
     let mut xs: Vec<f64> = pts.iter().map(|p| p[0]).collect();
     let mut ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    xs.sort_by(|a, b| a.total_cmp(b));
+    ys.sort_by(|a, b| a.total_cmp(b));
     let (w, h) = ((xs[hi] - xs[lo]).max(1.0), (ys[hi] - ys[lo]).max(1.0));
     Some([xs[lo] - w * grow, ys[lo] - h * grow, xs[hi] + w * grow, ys[hi] + h * grow])
 }
@@ -289,7 +289,7 @@ pub fn views(flat: &Flat, file_name: Option<&str>) -> Views {
         let scale = flat.scales[g as usize];
         let mut pts: Vec<P> = by_group[&g].iter().map(|&i| paper_mid(i)).collect();
         let limit = robust_box(&mut pts.clone(), 0.5);
-        let (inside, outside): (Vec<usize>, Vec<usize>) = by_group[&g].iter().partition(|&&i| limit.map_or(true, |b| super::prim::inside(b, paper_mid(i))));
+        let (inside, outside): (Vec<usize>, Vec<usize>) = by_group[&g].iter().partition(|&&i| limit.is_none_or(|b| super::prim::inside(b, paper_mid(i))));
         stats.push(GroupStat { group: g, scale, count: pts.len(), inside: inside.len(), paper: robust_box(&mut pts, 0.0).unwrap_or([0.0; 4]) });
         off_sheet.extend(outside);
         if !inside.is_empty() { kept.insert(g, inside); }
@@ -335,7 +335,7 @@ pub fn views(flat: &Flat, file_name: Option<&str>) -> Views {
         match merged.iter_mut().find(|m| m.0 == r) { Some(m) => m.1.push(piece), None => merged.push((r, vec![piece])) }
     }
     for (_, mut ps) in merged {
-        ps.sort_by(|a, b| b.prims.len().cmp(&a.prims.len()));
+        ps.sort_by_key(|a| std::cmp::Reverse(a.prims.len()));
         let (group, scale) = (ps[0].group, ps[0].scale);
         let mut prims: Vec<usize> = ps.iter().flat_map(|p| p.prims.iter().copied()).collect();
         prims.sort_unstable();
@@ -343,7 +343,7 @@ pub fn views(flat: &Flat, file_name: Option<&str>) -> Views {
         if Some(group) == sheet_group && v.kind == "unknown" && prims.len() < 400 { v.kind = "sheet"; v.confidence = 0.5; v.evidence.push("sheet: 1/1 group, a second page frame or notes beside the paper".into()); }
         let parts = ps.into_iter().map(|p| { let c = classify(flat, &p.prims, scale, None); Part { group: p.group, prims: p.prims, kind: c.kind, confidence: c.confidence } }).collect();
         let bb = boxed(&prims);
-        let on_paper = frame.map_or(true, |f| super::prim::inside(f, [(bb[0] + bb[2]) / 2.0 / scale, (bb[1] + bb[3]) / 2.0 / scale]));
+        let on_paper = frame.is_none_or(|f| super::prim::inside(f, [(bb[0] + bb[2]) / 2.0 / scale, (bb[1] + bb[3]) / 2.0 / scale]));
         out.push(View { on_paper, group, scale, bbox: bb, prims, parts, kind: v.kind, confidence: v.confidence, evidence: v.evidence, title: v.title, scores: v.scores });
     }
     Views { views: out, off_sheet, groups: stats }

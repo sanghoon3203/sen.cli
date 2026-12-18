@@ -150,7 +150,7 @@ fn offset_line(l: &Sel, d: f64) -> R<Value> {
 fn offset_arc(a: &Sel, d: f64) -> R<Value> {
     if (a.flatness - 1.0).abs() > EPS { return jfail("E_JW_VALUE", "ellipse"); }
     let r = a.radius + d;
-    if !(r > EPS) { return jfail("E_JW_VALUE", "radius"); }
+    if !r.is_finite() || r <= EPS { return jfail("E_JW_VALUE", "radius"); }
     Ok(add(Obj::new().with("kind", "arc").with("layer", a.layer.as_str()).with("center", pv(a.center)).with("radius", r).with("startAngle", a.start_angle)
         .with("sweepAngle", a.sweep_angle).with("flatness", 1.0).with("tilt", a.tilt).with("pen", a.pen.clone())))
 }
@@ -177,7 +177,7 @@ fn stretch_line(l: &Sel, point: Option<P>, base: Option<&Sel>, pick: Option<P>) 
 }
 fn unit(v: P) -> P { let n = m::hypot(v[0], v[1]); [v[0] / n, v[1] / n] }
 fn chamfer(a: &Sel, b: &Sel, d: f64, round: bool) -> R<Vec<Value>> {
-    if !(d > 0.0) { return jfail("E_JW_VALUE", "distance"); }
+    if !d.is_finite() || d <= 0.0 { return jfail("E_JW_VALUE", "distance"); }
     let ta = meet(a, b)?;
     let i = at(a, ta);
     let far = |l: &Sel| -> R<P> {
@@ -234,7 +234,9 @@ pub fn format_dimension(v: f64) -> String {
     match f { Some(f) => format!("{grouped}.{f}"), None => grouped }
 }
 
-fn dimension_ops(angle: f64, leader: P, line: P, points: &[P], layer: &str, scale: f64, size_x: f64, kankaku: f64) -> R<Vec<Value>> {
+struct DimTextSpec<'a> { layer: &'a str, scale: f64, size_x: f64, kankaku: f64 }
+
+fn dimension_ops(angle: f64, leader: P, line: P, points: &[P], spec: &DimTextSpec<'_>) -> R<Vec<Value>> {
     if points.len() < 2 { return jfail("E_JW_VALUE", "leader, line and 2+ points"); }
     let a = angle * std::f64::consts::PI / 180.0;
     let u = [m::cos(a), m::sin(a)];
@@ -243,7 +245,7 @@ fn dimension_ops(angle: f64, leader: P, line: P, points: &[P], layer: &str, scal
     let (sl, sd) = (dot(leader, n), dot(line, n));
     let pt = |t: f64, s: f64| [u[0] * t + n[0] * s, u[1] * t + n[1] * s];
     let pen: Value = Obj::new().with("color", 1.0).with("style", 1.0).with("width", 0.0).into();
-    let ent = |kind: &str| Obj::new().with("layer", layer).with("pen", pen.clone()).with("kind", kind);
+    let ent = |kind: &str| Obj::new().with("layer", spec.layer).with("pen", pen.clone()).with("kind", kind);
     let ts: Vec<f64> = points.iter().map(|p| dot(*p, u)).collect();
     let mut ops = Vec::new();
     for (i, t) in ts.iter().enumerate() {
@@ -255,9 +257,9 @@ fn dimension_ops(angle: f64, leader: P, line: P, points: &[P], layer: &str, scal
         if t1 - t0 < EPS { return jfail("E_JW_ZERO_LENGTH", format!("points {}-{}", i - 1, i)); }
         ops.push(add(ent("line").with("start", pv(pt(t0, sd))).with("end", pv(pt(t1, sd)))));
         let value = format_dimension(t1 - t0);
-        let w = text_width(&value, size_x, kankaku, false) * scale;
+        let w = text_width(&value, spec.size_x, spec.kankaku, false) * spec.scale;
         // { layer, (pen removed), kind, at, text, height, width, spacing, angle, style, color }
-        let t = Obj::new().with("layer", layer).with("kind", "text").with("at", pv(pt((t0 + t1) / 2.0 - w / 2.0, sd + 0.5 * scale))).with("text", value)
+        let t = Obj::new().with("layer", spec.layer).with("kind", "text").with("at", pv(pt((t0 + t1) / 2.0 - w / 2.0, sd + 0.5 * spec.scale))).with("text", value)
             .with("height", Value::Null).with("width", Value::Null).with("spacing", Value::Null).with("angle", angle).with("style", 2.0).with("color", 1.0);
         ops.push(add(t));
     }
@@ -276,7 +278,7 @@ pub fn command_ops(doc: &Document, command: &str, ids: &[String]) -> R<Vec<Value
     };
     if let Cmd::Dimension { angle, leader, line, points } = &cmd {
         let layer = write_layer(h);
-        return dimension_ops(*angle, *leader, *line, points, &layer, scale(&layer), h.f64("m_adMojiX", 1), h.f64("m_adMojiD", 1));
+        return dimension_ops(*angle, *leader, *line, points, &DimTextSpec { layer: &layer, scale: scale(&layer), size_x: h.f64("m_adMojiX", 1), kankaku: h.f64("m_adMojiD", 1) });
     }
     let mut lines = Vec::with_capacity(ids.len());
     for id in ids {

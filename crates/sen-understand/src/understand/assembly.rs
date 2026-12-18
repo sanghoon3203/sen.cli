@@ -211,15 +211,7 @@ fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>) -> (&'static s
             return (id, kind, ord, true);
         }
     }
-    // Weak fallback hint if room names include 玄関/ポーチ
-    let has_entry = v.prims.iter().any(|&i| {
-        matches!(&flat.prims[i].shape, Shape::Text { text, .. } if text.contains("玄関") || text.contains("ポーチ"))
-    });
-    if has_entry {
-        ("1F", "floor", 1, false)
-    } else {
-        ("1F", "floor", 1, false)
-    }
+    ("1F", "floor", 1, false)
 }
 
 struct PlanSnapshot<'a> {
@@ -303,7 +295,7 @@ fn covered_len_on_wall(w: &RegisteredWall, refs: &[&RegisteredWall], tol_perp: f
     if intervals.is_empty() {
         return 0.0;
     }
-    intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut merged = Vec::new();
     let mut cur = intervals[0];
     for &(s, e) in &intervals[1..] {
@@ -380,18 +372,30 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
         return None;
     }
 
-    // Disambiguate untitled floor views if needed
+    // Disambiguate untitled floor views if needed without colliding with explicit story labels
     let floor_count = snaps.iter().filter(|s| s.story_kind == "floor").count();
-    if floor_count > 1 && snaps.iter().filter(|s| s.story_kind == "floor" && !s.explicit_story).count() > 0 {
-        let mut next_ord = 1i32;
-        if let Some(entry_pos) = snaps.iter().position(|s| s.story_kind == "floor" && s.has_entry) {
-            snaps[entry_pos].story_id = "1F".to_owned();
-            snaps[entry_pos].story_order = 1;
-            next_ord = 2;
+    if floor_count > 1 && snaps.iter().any(|s| s.story_kind == "floor" && !s.explicit_story) {
+        let mut used_orders: std::collections::HashSet<i32> = snaps
+            .iter()
+            .filter(|s| s.story_kind == "floor" && s.explicit_story)
+            .map(|s| s.story_order)
+            .collect();
+        if !used_orders.contains(&1) {
+            if let Some(entry_pos) = snaps.iter().position(|s| s.story_kind == "floor" && !s.explicit_story && s.has_entry) {
+                snaps[entry_pos].story_id = "1F".to_owned();
+                snaps[entry_pos].story_order = 1;
+                snaps[entry_pos].explicit_story = true;
+                used_orders.insert(1);
+            }
         }
+        let mut next_ord = 1i32;
         for s in &mut snaps {
-            if s.story_kind == "floor" && !s.explicit_story && !(s.has_entry && s.story_order == 1) {
+            if s.story_kind == "floor" && !s.explicit_story {
+                while used_orders.contains(&next_ord) && next_ord < 3 {
+                    next_ord += 1;
+                }
                 let ord = next_ord.min(3);
+                used_orders.insert(ord);
                 s.story_order = ord;
                 s.story_id = format!("{ord}F");
                 next_ord += 1;

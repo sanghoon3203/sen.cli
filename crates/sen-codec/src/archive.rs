@@ -169,7 +169,7 @@ impl<'a> Reader<'a> {
         let start = self.o;
         let (body, unicode) = self.cstring_body()?;
         let text = if unicode {
-            let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
             String::from_utf16_lossy(&units)
         } else { decode_cp932(body) };
         Ok(JStr { text, raw: Some(self.b[start..self.o].into()), unicode })

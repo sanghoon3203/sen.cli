@@ -11,7 +11,7 @@ use sen_understand::{ir, query, understand};
 use std::collections::HashMap;
 use std::path::Path;
 
-const FLAGS: &[&str] = &["--help", "--extract-base", "--json"];
+const FLAGS: &[&str] = &["--help", "--version", "--extract-base", "--json"];
 const VALUES: &[&str] = &[
     "--out",
     "--svg",
@@ -78,7 +78,7 @@ fn parse_args(argv: &[String]) -> R<ParsedArgs> {
         command: argv.first().cloned(),
         ..Default::default()
     };
-    let args = if argv.is_empty() { &argv[..] } else { &argv[1..] };
+    let args = if argv.is_empty() { argv } else { &argv[1..] };
     let is_draft = a.command.as_deref() == Some("draft");
     let mut i = 0;
     while i < args.len() {
@@ -223,7 +223,12 @@ pub fn main_argv(argv: &[String]) -> R<Value> {
     match a.command.as_deref() {
         None | Some("help") | Some("--help") => Ok(help_json()),
         Some(_) if a.flag("--help") => Ok(help_json()),
-        Some("version") => Ok(Obj::new()
+        Some(_) if a.flag("--version") => Ok(Obj::new()
+            .with("schema", "sen-version/1")
+            .with("name", "sen")
+            .with("version", env!("CARGO_PKG_VERSION"))
+            .into()),
+        Some("version") | Some("--version") => Ok(Obj::new()
             .with("schema", "sen-version/1")
             .with("name", "sen")
             .with("version", env!("CARGO_PKG_VERSION"))

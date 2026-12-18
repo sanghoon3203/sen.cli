@@ -89,13 +89,13 @@ pub(crate) fn observe_decoded(doc: &Doc) -> R<Value> {
         }
     }
     let face = top(&faces).map(|k| k.split('|').collect::<Vec<_>>());
-    let set: Vec<_> = lines.iter().filter(|l| face.as_ref().map_or(false, |f| l.layer == f[0] && l.color.to_string() == f[1]) && l.len > 300.0).collect();
+    let set: Vec<_> = lines.iter().filter(|l| face.as_ref().is_some_and(|f| l.layer == f[0] && l.color.to_string() == f[1]) && l.len > 300.0).collect();
     let mut gaps = Obj::new();
     for (i, s) in set.iter().enumerate() { for o in &set[i + 1..] {
         if s.ang % 180.0 != o.ang % 180.0 { continue; }
         let u = [(s.b[0] - s.a[0]) / s.len, (s.b[1] - s.a[1]) / s.len];
         let d = (u[0] * (o.a[1] - s.a[1]) - u[1] * (o.a[0] - s.a[0])).abs();
-        if d >= 60.0 && d <= 300.0 { inc(&mut gaps, js_number(m::round(d))); }
+        if (60.0..=300.0).contains(&d) { inc(&mut gaps, js_number(m::round(d))); }
     } }
     let hatch = top(&hatch).map(|k| k.split('|').map(str::to_owned).collect::<Vec<_>>());
     let mut names = Obj::new();

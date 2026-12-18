@@ -26,7 +26,7 @@ pub fn extract_ch_notes(flat: &Flat, prims: &[usize]) -> Vec<CeilingNote> {
         };
         let pos = compact.find("CH").map(|p| p + 2).or_else(|| compact.find("天井高").map(|p| p + "天井高".len()));
         let Some(p) = pos else { continue };
-        let rest = compact[p..].trim_start_matches(|c| c == '=' || c == ':' || c == '：');
+        let rest = compact[p..].trim_start_matches(['=', ':', '：']);
         let digits: String = rest
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.')
@@ -100,7 +100,7 @@ pub fn section(flat: &Flat, v: &View) -> Section {
         // the labelled line: the nearest horizontal line just under the text (or through it), reaching under its start
         let (x0, x1) = (at[0].min(end[0]), at[0].max(end[0]));
         let line = horiz.iter().filter(|(_, y, la, lb)| *y <= at[1] + h * 0.6 && *y >= at[1] - h * 2.5 && *la <= x1 + h * 6.0 && *lb >= x0 - h * 6.0)
-            .min_by(|a, b| (at[1] - a.1).abs().partial_cmp(&(at[1] - b.1).abs()).unwrap());
+            .min_by(|a, b| (at[1] - a.1).abs().total_cmp(&(at[1] - b.1).abs()));
         let y = line.map_or(at[1], |l| l.1);
         let (lx0, lx1) = line.map_or((x0, x1), |l| (l.2, l.3));
         levels.push(Level { name, stated: gl_value(text), measured: None, y, text: i, line: line.map(|l| l.0), x0: lx0, x1: lx1 });
@@ -113,14 +113,14 @@ pub fn section(flat: &Flat, v: &View) -> Section {
     let gap = |a0: f64, a1: f64, b0: f64, b1: f64| (a0 - b1).max(b0 - a1).max(0.0);
     for l in levels.iter_mut() {
         if l.line.is_none() { continue; }
-        if let Some(g) = gls.iter().min_by(|a, b| gap(l.x0, l.x1, a.1, a.2).partial_cmp(&gap(l.x0, l.x1, b.1, b.2)).unwrap().then((l.y - a.0).abs().partial_cmp(&(l.y - b.0).abs()).unwrap())) {
+        if let Some(g) = gls.iter().min_by(|a, b| gap(l.x0, l.x1, a.1, a.2).total_cmp(&gap(l.x0, l.x1, b.1, b.2)).then((l.y - a.0).abs().total_cmp(&(l.y - b.0).abs()))) {
             l.measured = Some(l.y - g.0);
         }
     }
     let gl = gls.first().map(|g| g.0);
     // drawn to a quarter of a paper millimetre: closer than that is the same height
     let tol = (v.scale * 0.25).max(10.0);
-    levels.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+    levels.sort_by(|a, b| a.y.total_cmp(&b.y));
     // the same level labelled twice (left and right of the section) is one
     let mut out: Vec<Level> = Vec::new();
     for l in levels { if !out.iter().any(|o| o.name == l.name && (o.y - l.y).abs() < 5.0) { out.push(l); } }

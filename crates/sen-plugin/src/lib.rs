@@ -1,7 +1,6 @@
 //! External application plugin protocol (`sen-plugin-request/1` -> `sen-plugin-response/1`)
 //! driving simulation-based auto-drafting loops, companion sheet generation, and analytical results.
 
-use sen_codec;
 use sen_core::error::{fail_with, R};
 use sen_core::fsx::{self, sha256_hex};
 use sen_core::json::{self, Obj, Value};

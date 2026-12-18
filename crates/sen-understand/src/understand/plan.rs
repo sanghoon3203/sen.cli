@@ -63,7 +63,7 @@ fn directions(flat: &Flat, lines: &[usize]) -> Vec<f64> {
     for &i in lines { if let Shape::Line { a, b } = &flat.prims[i].shape { bins[(angle_of(*a, *b).round() as usize) % 180] += dist(*a, *b); } }
     let total: f64 = bins.iter().sum();
     let mut top: Vec<(usize, f64)> = bins.iter().copied().enumerate().filter(|x| x.1 >= total * 0.08 && x.1 > 0.0).collect();
-    top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    top.sort_by(|a, b| b.1.total_cmp(&a.1));
     top.into_iter().take(4).map(|x| x.0 as f64).collect()
 }
 
@@ -76,7 +76,7 @@ fn segs(flat: &Flat, lines: &[usize], deg: f64, f: Frame, min: f64) -> Vec<Seg> 
         let ((ta, oa), (tb, ob)) = (f.to(*a), f.to(*b));
         out.push(Seg { o: (oa + ob) / 2.0, t0: ta.min(tb), t1: ta.max(tb), prim: i });
     }
-    out.sort_by(|a, b| a.o.partial_cmp(&b.o).unwrap().then(a.t0.partial_cmp(&b.t0).unwrap()));
+    out.sort_by(|a, b| a.o.total_cmp(&b.o).then(a.t0.total_cmp(&b.t0)));
     out
 }
 
@@ -87,7 +87,7 @@ fn levels(segs: &[Seg]) -> Vec<Level> {
         match out.last_mut() { Some(l) if s.o - l.0 < 1.0 => l.1.push((s.t0, s.t1, s.prim)), _ => out.push((s.o, vec![(s.t0, s.t1, s.prim)])) }
     }
     for l in &mut out {
-        l.1.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        l.1.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut m: Vec<(f64, f64, usize)> = Vec::new();
         for x in l.1.drain(..) { match m.last_mut() { Some(p) if x.0 - p.1 < 5.0 => p.1 = p.1.max(x.1), _ => m.push(x) } }
         l.1 = m;
@@ -141,7 +141,7 @@ fn bands(lv: &[Level], skip: &HashMap<usize, ()>) -> Vec<Band> {
         }
     }
     // the outermost pair is the wall; pairs inside it are its layers
-    cands.sort_by(|a, b| (b.o1 - b.o0).partial_cmp(&(a.o1 - a.o0)).unwrap().then((b.t1 - b.t0).partial_cmp(&(a.t1 - a.t0)).unwrap()));
+    cands.sort_by(|a, b| (b.o1 - b.o0).total_cmp(&(a.o1 - a.o0)).then((b.t1 - b.t0).total_cmp(&(a.t1 - a.t0))));
     let mut kept: Vec<Band> = Vec::new();
     for c in cands {
         let mut parts = vec![(c.t0, c.t1)];
@@ -149,7 +149,12 @@ fn bands(lv: &[Level], skip: &HashMap<usize, ()>) -> Vec<Band> {
             if c.o0 < k.o1 - 1.0 && c.o1 > k.o0 + 1.0 {
                 parts = parts.into_iter().flat_map(|(a, b)| {
                     let mut v = Vec::new();
-                    if k.t1 <= a || k.t0 >= b { v.push((a, b)); } else { if k.t0 > a { v.push((a, k.t0)); } if k.t1 < b { v.push((k.t1, b)); } }
+                    if k.t1 <= a || k.t0 >= b {
+                        v.push((a, b));
+                    } else {
+                        if k.t0 > a { v.push((a, k.t0)); }
+                        if k.t1 < b { v.push((k.t1, b)); }
+                    }
                     v
                 }).collect();
                 if parts.is_empty() { break; }
@@ -196,7 +201,10 @@ impl Raster {
             while let Some(i) = stack.pop() {
                 let (x, y) = (i % w, i / w);
                 let mut go = |j: usize| if v[j] == FREE { v[j] = id; stack.push(j); n += 1; };
-                if x > 0 { go(i - 1); } if x + 1 < w { go(i + 1); } if y > 0 { go(i - w); } if y + 1 < h { go(i + w); }
+                if x > 0 { go(i - 1); }
+                if x + 1 < w { go(i + 1); }
+                if y > 0 { go(i - w); }
+                if y + 1 < h { go(i + w); }
             }
             n
         };
@@ -223,8 +231,7 @@ impl Raster {
         for s in starts {
             let mut loopv = vec![s];
             let mut cur = s;
-            loop {
-                let Some(n) = next.get_mut(&cur).and_then(|v| v.pop()) else { break };
+            while let Some(n) = next.get_mut(&cur).and_then(|v| v.pop()) {
                 if n == s { break; }
                 loopv.push(n);
                 cur = n;
@@ -295,7 +302,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         let mut by_colour: HashMap<u16, Vec<usize>> = HashMap::new();
         for &i in &lines { by_colour.entry(flat.prims[i].color).or_default().push(i); }
         let mut scored: Vec<(u16, f64)> = by_colour.iter().filter(|(_, v)| v.len() >= 20).map(|(c, v)| (*c, length(&find(v).1))).collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let best = scored.first().map_or(0.0, |x| x.1);
         let pens: Vec<u16> = scored.iter().filter(|x| x.1 >= best * 0.4 && x.1 > 0.0).take(2).map(|x| x.0).collect();
         let picked: Vec<usize> = lines.iter().copied().filter(|&i| pens.contains(&flat.prims[i].color)).collect();
@@ -312,7 +319,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
     let mut gaps: Vec<(usize, f64, f64, f64, f64, usize, usize)> = Vec::new();   // dir, o0, o1, t0, t1, wall before, wall after
     for (d, bs) in per.iter().enumerate() {
         let mut order: Vec<&Band> = bs.iter().collect();
-        order.sort_by(|a, b| ((a.o0 + a.o1) / 2.0).partial_cmp(&((b.o0 + b.o1) / 2.0)).unwrap().then(a.t0.partial_cmp(&b.t0).unwrap()));
+        order.sort_by(|a, b| ((a.o0 + a.o1) / 2.0).total_cmp(&((b.o0 + b.o1) / 2.0)).then(a.t0.total_cmp(&b.t0)));
         let mut runs: Vec<Vec<&Band>> = Vec::new();
         for b in order {
             match runs.iter_mut().rev().take(6).find(|r| { let h = r[0]; ((h.o0 + h.o1) - (b.o0 + b.o1)).abs() / 2.0 <= 40.0 && ((h.o1 - h.o0) - (b.o1 - b.o0)).abs() <= 60.0 }) {
@@ -320,7 +327,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
             }
         }
         for mut r in runs {
-            r.sort_by(|a, b| a.t0.partial_cmp(&b.t0).unwrap());
+            r.sort_by(|a, b| a.t0.total_cmp(&b.t0));
             let mut prev: Option<usize> = None;
             for b in r {
                 if let Some(pi) = prev {
@@ -358,7 +365,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
             let (ta, tb, oa, ob) = rect_in(x, f);
             (ta < t1 && tb > t0 && oa <= o1 + x.thickness + 20.0 && ob >= o0 - x.thickness - 20.0).then_some((ta, tb, j))
         }).collect();
-        cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut out = Vec::new();
         let (mut start, mut left) = (t0, wa);
         for (ta, tb, j) in cuts { if ta - start >= MIN_GAP { out.push((d, o0, o1, start, ta, left, j)); } start = start.max(tb); left = j; }
@@ -380,13 +387,13 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
                 for (j, x) in walls.iter().enumerate() {
                     if j == i || j == from { continue; }
                     if x.dir == w.dir {
-                        if x.o0 < w.o1 && x.o1 > w.o0 { let g = if forward { x.t0 - end } else { end - x.t1 }; if g > -50.0 && g <= MAX_GAP && best.map_or(true, |b| g < b.0) { best = Some((g, usize::MAX, 0.0)); } }
+                        if x.o0 < w.o1 && x.o1 > w.o0 { let g = if forward { x.t0 - end } else { end - x.t1 }; if g > -50.0 && g <= MAX_GAP && best.is_none_or(|b| g < b.0) { best = Some((g, usize::MAX, 0.0)); } }
                         continue;
                     }
                     let (ta, tb, oa, ob) = rect_in(x, f);
                     if oa > w.o1 + w.thickness + 20.0 || ob < w.o0 - w.thickness - 20.0 { continue; }
                     let g = if forward { ta - end } else { end - tb };
-                    if g > -(x.thickness + 50.0) && g <= MAX_GAP && best.map_or(true, |b| g < b.0) { best = Some((g, j, if forward { tb } else { ta })); }
+                    if g > -(x.thickness + 50.0) && g <= MAX_GAP && best.is_none_or(|b| g < b.0) { best = Some((g, j, if forward { tb } else { ta })); }
                 }
                 let Some((g, j, far)) = best else { break };
                 if j == usize::MAX { break; }
@@ -506,11 +513,16 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
     for (k, o) in openings.iter_mut().enumerate() {
         let (f, t) = (frames[o.dir], (o.t0 + o.t1) / 2.0);
         let regs = [side(f, t, o.o0 - 3.0 * cell), side(f, t, o.o1 + 3.0 * cell)];
-        o.exterior = regs.iter().any(|r| *r == Some(0));
+        o.exterior = regs.contains(&Some(0));
         for (s, r) in regs.iter().enumerate() { o.sides[s] = r.and_then(|r| room_of.get(&r).copied()); }
         if o.kind == "window" && !o.exterior && o.sides[0].is_some() && o.sides[1].is_some() { o.kind = "sliding-door"; }
         for s in o.sides.into_iter().flatten() { if !rooms[s].openings.contains(&k) { rooms[s].openings.push(k); } }
-        if let [Some(a), Some(b)] = o.sides { if a != b { if !rooms[a].neighbours.contains(&b) { rooms[a].neighbours.push(b); } if !rooms[b].neighbours.contains(&a) { rooms[b].neighbours.push(a); } } }
+        if let [Some(a), Some(b)] = o.sides {
+            if a != b {
+                if !rooms[a].neighbours.contains(&b) { rooms[a].neighbours.push(b); }
+                if !rooms[b].neighbours.contains(&a) { rooms[b].neighbours.push(a); }
+            }
+        }
     }
     for w in &mut walls {
         let f = frames[w.dir];

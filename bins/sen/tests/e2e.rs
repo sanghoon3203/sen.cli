@@ -68,30 +68,35 @@ fn text_op(layer: &str, at: [f64; 2], text: &str) -> Value {
 /// Construct a realistic double-line 2-room Japanese wood-frame plan (LDK + 洋室, 120mm walls, 1:100).
 fn make_two_room_plan_jww() -> Vec<u8> {
     let blank = blank_jww(700, 100.0);
-    let mut ops = Vec::new();
-    // Outer rectangle outer face: (0,0) - (7280, 3640)
-    ops.push(line_op("0:1", [0.0, 0.0], [7280.0, 0.0]));
-    ops.push(line_op("0:1", [7280.0, 0.0], [7280.0, 3640.0]));
-    ops.push(line_op("0:1", [7280.0, 3640.0], [0.0, 3640.0]));
-    ops.push(line_op("0:1", [0.0, 3640.0], [0.0, 0.0]));
-    // Outer rectangle inner face: 120mm inside
-    ops.push(line_op("0:1", [120.0, 120.0], [3580.0, 120.0]));
-    ops.push(line_op("0:1", [3700.0, 120.0], [7160.0, 120.0]));
-    ops.push(line_op("0:1", [7160.0, 120.0], [7160.0, 3520.0]));
-    ops.push(line_op("0:1", [7160.0, 3520.0], [3700.0, 3520.0]));
-    ops.push(line_op("0:1", [3580.0, 3520.0], [120.0, 3520.0]));
-    ops.push(line_op("0:1", [120.0, 3520.0], [120.0, 120.0]));
-    // Partition wall between x=3580 and x=3700
-    ops.push(line_op("0:1", [3580.0, 120.0], [3580.0, 3520.0]));
-    ops.push(line_op("0:1", [3700.0, 120.0], [3700.0, 3520.0]));
-    // Room labels & sheet title
-    ops.push(text_op("0:D", [1500.0, 1800.0], "LDK"));
-    ops.push(text_op("0:D", [5200.0, 1800.0], "洋室"));
-    ops.push(text_op("0:D", [100.0, 4200.0], "1階平面図"));
+    let ops = vec![
+        // Outer rectangle outer face: (0,0) - (7280, 3640)
+        line_op("0:1", [0.0, 0.0], [7280.0, 0.0]),
+        line_op("0:1", [7280.0, 0.0], [7280.0, 3640.0]),
+        line_op("0:1", [7280.0, 3640.0], [0.0, 3640.0]),
+        line_op("0:1", [0.0, 3640.0], [0.0, 0.0]),
+        // Outer rectangle inner face: 120mm inside
+        line_op("0:1", [120.0, 120.0], [3580.0, 120.0]),
+        line_op("0:1", [3700.0, 120.0], [7160.0, 120.0]),
+        line_op("0:1", [7160.0, 120.0], [7160.0, 3520.0]),
+        line_op("0:1", [7160.0, 3520.0], [3700.0, 3520.0]),
+        line_op("0:1", [3580.0, 3520.0], [120.0, 3520.0]),
+        line_op("0:1", [120.0, 3520.0], [120.0, 120.0]),
+        // Partition wall between x=3580 and x=3700
+        line_op("0:1", [3580.0, 120.0], [3580.0, 3520.0]),
+        line_op("0:1", [3700.0, 120.0], [3700.0, 3520.0]),
+        // Room labels & sheet title
+        text_op("0:D", [1500.0, 1800.0], "LDK"),
+        text_op("0:D", [5200.0, 1800.0], "洋室"),
+        text_op("0:D", [100.0, 4200.0], "1階平面図"),
+    ];
 
     let (bytes, count) = apply_ops_bytes(&blank, &ops, "build synthetic 2-room plan").unwrap();
     assert_eq!(count, ops.len());
     bytes
+}
+
+fn python_exe() -> &'static str {
+    if cfg!(windows) { "python" } else { "python3" }
 }
 
 fn repo_root() -> PathBuf {
@@ -331,7 +336,7 @@ fn plugin_loop_uvalue_and_sim_two_pass() {
     let u_plugin = repo_root().join("plugins/examples/uvalue_plugin.py");
     let u_out = dir.join("house_u.jww");
     let u_rep = dir.join("u_report.json");
-    let u_cmd = format!(r#"python3 "{}""#, u_plugin.display());
+    let u_cmd = format!(r#"{} "{}""#, python_exe(), u_plugin.display());
     let u_res = run_loop(&LoopConfig {
         input_file: src.to_str().unwrap(),
         extra_files: &[],
@@ -358,7 +363,7 @@ fn plugin_loop_uvalue_and_sim_two_pass() {
     let sim_out = dir.join("house_sim.jww");
     let cdir = dir.join("companions");
     let sim_rep = dir.join("sim_report.json");
-    let sim_cmd = format!(r#"python3 "{}""#, sim_plugin.display());
+    let sim_cmd = format!(r#"{} "{}""#, python_exe(), sim_plugin.display());
     let sim_res = run_loop(&LoopConfig {
         input_file: src.to_str().unwrap(),
         extra_files: &[],
@@ -445,7 +450,7 @@ fn jwc_end_to_end_understand_query_companion_and_loop() {
 
     // 4. Multi-pass plugin auto-drafting loop starting from .jwc
     let sim_plugin = repo_root().join("plugins/examples/sim_loop_plugin.py");
-    let sim_cmd = format!(r#"python3 "{}""#, sim_plugin.display());
+    let sim_cmd = format!(r#"{} "{}""#, python_exe(), sim_plugin.display());
 
     let sim_out_jww = dir.join("house_sim.jww");
     let sim_res_jww = run_loop(&LoopConfig {
@@ -539,28 +544,27 @@ fn push_double_wall(ops: &mut Vec<Value>, layer: &str, a: [f64; 2], b: [f64; 2],
 /// Add a 1F + 2F 910mm-module plan pair (1F=7280x3640, 2F=5460x3640 with 下屋 + 吹抜 + 階段 + non-aligned 2F wall)
 /// and optional section view at `sec_y`.
 fn build_multistory_ops(shift_2f: Option<[f64; 2]>, sec_y: Option<f64>) -> (Vec<Value>, Vec<Value>) {
-    let mut ops_1f = Vec::new();
-    // 1F (x: 0..7280, y: 0..3640) centered on 910mm 壁芯 (thickness 120mm => half_t = 60mm)
-    // Outer boundary closed loops at +-60
-    ops_1f.push(line_op("0:1", [-60.0, -60.0], [7340.0, -60.0]));
-    ops_1f.push(line_op("0:1", [7340.0, -60.0], [7340.0, 3700.0]));
-    ops_1f.push(line_op("0:1", [7340.0, 3700.0], [-60.0, 3700.0]));
-    ops_1f.push(line_op("0:1", [-60.0, 3700.0], [-60.0, -60.0]));
-    // Inner faces at 60..3580 (LDK) and 3700..7220 (玄関 + 階段)
-    ops_1f.push(line_op("0:1", [60.0, 60.0], [3580.0, 60.0]));
-    ops_1f.push(line_op("0:1", [3580.0, 60.0], [3580.0, 3580.0]));
-    ops_1f.push(line_op("0:1", [3580.0, 3580.0], [60.0, 3580.0]));
-    ops_1f.push(line_op("0:1", [60.0, 3580.0], [60.0, 60.0]));
-
-    ops_1f.push(line_op("0:1", [3700.0, 60.0], [7220.0, 60.0]));
-    ops_1f.push(line_op("0:1", [7220.0, 60.0], [7220.0, 1760.0]));
-    ops_1f.push(line_op("0:1", [7220.0, 1760.0], [3700.0, 1760.0]));
-    ops_1f.push(line_op("0:1", [3700.0, 1760.0], [3700.0, 60.0]));
-
-    ops_1f.push(line_op("0:1", [3700.0, 1880.0], [7220.0, 1880.0]));
-    ops_1f.push(line_op("0:1", [7220.0, 1880.0], [7220.0, 3580.0]));
-    ops_1f.push(line_op("0:1", [7220.0, 3580.0], [3700.0, 3580.0]));
-    ops_1f.push(line_op("0:1", [3700.0, 3580.0], [3700.0, 1880.0]));
+    let mut ops_1f = vec![
+        // 1F (x: 0..7280, y: 0..3640) centered on 910mm 壁芯 (thickness 120mm => half_t = 60mm)
+        // Outer boundary closed loops at +-60
+        line_op("0:1", [-60.0, -60.0], [7340.0, -60.0]),
+        line_op("0:1", [7340.0, -60.0], [7340.0, 3700.0]),
+        line_op("0:1", [7340.0, 3700.0], [-60.0, 3700.0]),
+        line_op("0:1", [-60.0, 3700.0], [-60.0, -60.0]),
+        // Inner faces at 60..3580 (LDK) and 3700..7220 (玄関 + 階段)
+        line_op("0:1", [60.0, 60.0], [3580.0, 60.0]),
+        line_op("0:1", [3580.0, 60.0], [3580.0, 3580.0]),
+        line_op("0:1", [3580.0, 3580.0], [60.0, 3580.0]),
+        line_op("0:1", [60.0, 3580.0], [60.0, 60.0]),
+        line_op("0:1", [3700.0, 60.0], [7220.0, 60.0]),
+        line_op("0:1", [7220.0, 60.0], [7220.0, 1760.0]),
+        line_op("0:1", [7220.0, 1760.0], [3700.0, 1760.0]),
+        line_op("0:1", [3700.0, 1760.0], [3700.0, 60.0]),
+        line_op("0:1", [3700.0, 1880.0], [7220.0, 1880.0]),
+        line_op("0:1", [7220.0, 1880.0], [7220.0, 3580.0]),
+        line_op("0:1", [7220.0, 3580.0], [3700.0, 3580.0]),
+        line_op("0:1", [3700.0, 3580.0], [3700.0, 1880.0]),
+    ];
 
     // 1F Stair treads inside 3700..5460, 1880..3580 (7 treads at pitch 220mm)
     for k in 0..7 {
@@ -757,7 +761,7 @@ fn multifile_1f_jww_and_2f_jwc_assembly_and_uvalue_loop() {
 
     let u_plugin = repo_root().join("plugins/examples/uvalue_plugin.py");
     let out_jww = dir.join("1f_uvalue.jww");
-    let u_cmd = format!(r#"python3 "{}""#, u_plugin.display());
+    let u_cmd = format!(r#"{} "{}""#, python_exe(), u_plugin.display());
     let extra_vec = vec![p_2f.to_string_lossy().into_owned()];
 
     let res = run_loop(&LoopConfig {
@@ -795,7 +799,7 @@ fn sen_sim_stage1_recommend_and_stage2_apply_with_pdf() {
     let src = dir.join("house_l3.jww");
     std::fs::write(&src, &sheet_bytes).unwrap();
     let plugin_path = repo_root().join("plugins/sen_sim/cli_plugin.py");
-    let cmd = format!(r#"python3 "{}""#, plugin_path.display());
+    let cmd = format!(r#"{} "{}""#, python_exe(), plugin_path.display());
 
     // Stage 1: Non-destructive A/B/C grille recommendations + PDF report + companion sheet
     let pdf1 = dir.join("stage1_report.pdf");
@@ -873,6 +877,264 @@ fn sen_sim_stage1_recommend_and_stage2_apply_with_pdf() {
     assert!(cdir2.join("sim_cooling.jww").exists());
     let pdf2_bytes = std::fs::read(&pdf2).unwrap();
     assert!(pdf2_bytes.starts_with(b"%PDF-"), "stage2.pdf must be a valid PDF");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn e2e_adversarial_corrupted_inputs_zero_panic() {
+    let mut nan_jwc = JwcFile::new_with_scale(100.0, true);
+    nan_jwc.texts.push(JwcText {
+        start: [f32::NAN, 100.0],
+        end: [200.0, f32::INFINITY],
+        style: 3,
+        layer: 0x0D,
+        flags: 0,
+        content: JwcString::new("NaNText"),
+    });
+    nan_jwc.lines.push(JwcLine {
+        start: [f32::NAN, 0.0],
+        end: [1000.0, 0.0],
+        attributes: JwcAttributes {
+            style: 1,
+            color: 2,
+            layer: 0x01,
+            spare: 0,
+            flags: 0,
+        },
+    });
+    let nan_jwc_bytes = nan_jwc.write().unwrap();
+
+    let bad_inputs: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", vec![]),
+        ("garbage", b"NOT_A_CAD_FILE_12345".to_vec()),
+        ("truncated_jww", b"JwwData.\x01\x00\x00\x00truncated".to_vec()),
+        ("truncated_jwc", b"jw_cad(c)data_short_header".to_vec()),
+        ("nan_jwc", nan_jwc_bytes),
+    ];
+
+    for (tag, bytes) in bad_inputs {
+        let _ = detect_format(&bytes);
+        let _ = decode(&bytes, None);
+        let _ = JwcFile::read(&bytes);
+        let _ = inspect_any(&bytes);
+        let _ = ir::build_building_ir(&bytes, Some(tag));
+    }
+}
+
+#[test]
+fn e2e_meter_module_1000_and_untitled_story_disambiguation() {
+    let blank = blank_jww(700, 100.0);
+    // Single 1000mm-module plan (0..8000 x 0..4000, walls at x=0, 4000, 8000 and y=0, 4000)
+    let mut ops_m = vec![
+        line_op("0:1", [-60.0, -60.0], [8060.0, -60.0]),
+        line_op("0:1", [8060.0, -60.0], [8060.0, 4060.0]),
+        line_op("0:1", [8060.0, 4060.0], [-60.0, 4060.0]),
+        line_op("0:1", [-60.0, 4060.0], [-60.0, -60.0]),
+        line_op("0:1", [60.0, 60.0], [3940.0, 60.0]),
+        line_op("0:1", [3940.0, 60.0], [3940.0, 3940.0]),
+        line_op("0:1", [3940.0, 3940.0], [60.0, 3940.0]),
+        line_op("0:1", [60.0, 3940.0], [60.0, 60.0]),
+        line_op("0:1", [4060.0, 60.0], [7940.0, 60.0]),
+        line_op("0:1", [7940.0, 60.0], [7940.0, 3940.0]),
+        line_op("0:1", [7940.0, 3940.0], [4060.0, 3940.0]),
+        line_op("0:1", [4060.0, 3940.0], [4060.0, 60.0]),
+        text_op("0:D", [1600.0, 2000.0], "LDK"),
+        text_op("0:D", [5600.0, 2000.0], "玄関"),
+        text_op("0:D", [200.0, 4500.0], "1階平面図"),
+    ];
+    let (m_bytes, _) = apply_ops_bytes(&blank, &ops_m, "meter module plan").unwrap();
+    let m_ir = ir::build_building_ir(&m_bytes, Some("meter.jww")).unwrap();
+    let mg = m_ir
+        .get("assembly")
+        .and_then(|a| a.get("module"))
+        .unwrap();
+    assert_eq!(mg.get("kind").and_then(Value::as_str), Some("meter-1000"));
+    assert_eq!(mg.get("halfModuleMm").and_then(Value::as_f64), Some(500.0));
+
+    // Add a second untitled plan offset +18000mm (3 rooms, no sheet title) -> must disambiguate to ["1F", "2F"]
+    let ox = 18000.0;
+    ops_m.extend(vec![
+        line_op("0:1", [ox - 60.0, -60.0], [ox + 8060.0, -60.0]),
+        line_op("0:1", [ox + 8060.0, -60.0], [ox + 8060.0, 4060.0]),
+        line_op("0:1", [ox + 8060.0, 4060.0], [ox - 60.0, 4060.0]),
+        line_op("0:1", [ox - 60.0, 4060.0], [ox - 60.0, -60.0]),
+        line_op("0:1", [ox + 60.0, 60.0], [ox + 3940.0, 60.0]),
+        line_op("0:1", [ox + 3940.0, 60.0], [ox + 3940.0, 3940.0]),
+        line_op("0:1", [ox + 3940.0, 3940.0], [ox + 60.0, 3940.0]),
+        line_op("0:1", [ox + 60.0, 3940.0], [ox + 60.0, 60.0]),
+        line_op("0:1", [ox + 4060.0, 60.0], [ox + 7940.0, 60.0]),
+        line_op("0:1", [ox + 7940.0, 60.0], [ox + 7940.0, 1940.0]),
+        line_op("0:1", [ox + 7940.0, 1940.0], [ox + 4060.0, 1940.0]),
+        line_op("0:1", [ox + 4060.0, 1940.0], [ox + 4060.0, 60.0]),
+        line_op("0:1", [ox + 4060.0, 2060.0], [ox + 7940.0, 2060.0]),
+        line_op("0:1", [ox + 7940.0, 2060.0], [ox + 7940.0, 3940.0]),
+        line_op("0:1", [ox + 7940.0, 3940.0], [ox + 4060.0, 3940.0]),
+        line_op("0:1", [ox + 4060.0, 3940.0], [ox + 4060.0, 2060.0]),
+        text_op("0:D", [ox + 1600.0, 2000.0], "主寝室"),
+        text_op("0:D", [ox + 5600.0, 1000.0], "洋室"),
+        text_op("0:D", [ox + 5600.0, 3000.0], "階段"),
+    ]);
+    let (two_bytes, _) = apply_ops_bytes(&blank, &ops_m, "two-view untitled 2F").unwrap();
+    let two_ir = ir::build_building_ir(&two_bytes, Some("untitled_pair.jww")).unwrap();
+    let stories = two_ir
+        .get("assembly")
+        .and_then(|a| a.get("stories"))
+        .and_then(Value::as_arr)
+        .unwrap();
+    let ids: Vec<&str> = stories
+        .iter()
+        .filter_map(|s| s.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(ids, vec!["1F", "2F"]);
+}
+
+#[test]
+fn e2e_non_destructive_overwrite_refusal() {
+    let dir = temp_dir("no_overwrite");
+    let src = dir.join("orig.jww");
+    let orig_bytes = make_two_room_plan_jww();
+    std::fs::write(&src, &orig_bytes).unwrap();
+    let orig_hash = sha256_hex(&orig_bytes);
+
+    let comp_same = create_companion_file(
+        src.to_str().unwrap(),
+        src.to_str().unwrap(),
+        CompanionMode::Clone,
+        false,
+        None,
+        &[],
+    );
+    assert!(comp_same.is_err(), "companion must refuse overwriting input");
+
+    let existing = dir.join("existing.jww");
+    std::fs::write(&existing, b"keep-me").unwrap();
+    let step = sen_engine::draft::DraftStep {
+        cmd: "patch".to_owned(),
+        params: Some(Obj::new().with("ops", Value::Arr(vec![])).into()),
+    };
+    let draft_exists = sen_engine::draft::draft_file(
+        src.to_str().unwrap(),
+        &[step],
+        Some(existing.to_str().unwrap()),
+    );
+    assert!(draft_exists.is_err(), "draft must refuse overwriting existing file");
+    assert_eq!(sha256_hex(&std::fs::read(&src).unwrap()), orig_hash);
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_cli_and_dual_framing_mcp_subprocess() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_sen");
+    let dir = temp_dir("cli_mcp");
+    let sample = dir.join("sample.jww");
+    std::fs::write(&sample, make_two_room_plan_jww()).unwrap();
+
+    // 1. CLI --version & inspect
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("sen"));
+
+    let insp = Command::new(bin)
+        .args(["inspect", sample.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_json = sen_core::json::parse(&String::from_utf8_lossy(&insp.stdout)).unwrap();
+    assert_eq!(insp_json.get("format").and_then(Value::as_str), Some("jww"));
+
+    // 2. MCP JSONL framing: initialize, ping, resources/list, prompts/list, tools/call(sen_inspect)
+    let mut child = Command::new(bin)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let reqs: [Value; 6] = [
+            Obj::new().with("jsonrpc", "2.0").with("id", 1).with("method", "initialize").into(),
+            Obj::new().with("jsonrpc", "2.0").with("method", "notifications/initialized").into(),
+            Obj::new().with("jsonrpc", "2.0").with("id", 2).with("method", "ping").into(),
+            Obj::new().with("jsonrpc", "2.0").with("id", 3).with("method", "resources/list").into(),
+            Obj::new().with("jsonrpc", "2.0").with("id", 4).with("method", "prompts/list").into(),
+            Obj::new()
+                .with("jsonrpc", "2.0")
+                .with("id", 5)
+                .with("method", "tools/call")
+                .with(
+                    "params",
+                    Obj::new()
+                        .with("name", "sen_inspect")
+                        .with("arguments", Obj::new().with("file", sample.to_str().unwrap())),
+                )
+                .into(),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{}", r.stringify()).unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| sen_core::json::parse(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0].get("id").and_then(Value::as_f64), Some(1.0));
+    assert_eq!(lines[1].get("id").and_then(Value::as_f64), Some(2.0));
+    assert!(lines[2].get("result").and_then(|r| r.get("resources")).is_some());
+    assert!(lines[3].get("result").and_then(|r| r.get("prompts")).is_some());
+    let tool_txt = lines[4]
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(Value::as_arr)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(tool_txt.contains(r#""format":"jww""#));
+
+    // 3. MCP Content-Length LSP framing
+    let mut framed_child = Command::new(bin)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = framed_child.stdin.take().unwrap();
+        let req_str = Value::from(
+            Obj::new()
+                .with("jsonrpc", "2.0")
+                .with("id", 99)
+                .with("method", "ping"),
+        )
+        .stringify();
+        write!(stdin, "Content-Length: {}
+Content-Type: application/json
+
+{}", req_str.len(), req_str).unwrap();
+    }
+    let mut stdout = BufReader::new(framed_child.stdout.take().unwrap());
+    let mut hdr = String::new();
+    stdout.read_line(&mut hdr).unwrap();
+    assert!(hdr.to_ascii_lowercase().starts_with("content-length:"));
+    let n: usize = hdr.split_once(':').unwrap().1.trim().parse().unwrap();
+    let mut blank = String::new();
+    stdout.read_line(&mut blank).unwrap();
+    let mut body = vec![0u8; n];
+    stdout.read_exact(&mut body).unwrap();
+    let framed_json = sen_core::json::parse(&String::from_utf8(body).unwrap()).unwrap();
+    assert_eq!(framed_json.get("id").and_then(Value::as_f64), Some(99.0));
+    let _ = framed_child.wait();
 
     let _ = std::fs::remove_dir_all(&dir);
 }

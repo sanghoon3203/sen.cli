@@ -3,11 +3,12 @@
 Couples:
 1. Macro multi-zone pressure-buoyancy airflow network (Newton-Raphson, power-law orifice +
    stack effect across 1F<->2F void/stair shafts + 0.5 ACH continuous ventilation).
-2. Macro zone energy balance (heating with underfloor plenum & cooling with summer solar gain,
-   SHF sensible capacity clamp, and BAQOOL underfloor cooling condensation guard).
-3. Per-room 2.5D Sub-Zone decomposition (`Perimeter`, `Core-Lower`, `Core-Upper`) driven by
-   actual `床ガラリ` (x, y) coordinates: exit short-circuit alpha_sc(d_exit) and window
-   cold-downdraft thermal curtain beta_curtain(d_win).
+2. Macro zone energy balance with exact envelope-to-room UA reconciliation, underfloor
+   thermostat control targeting 1F habitable comfort, summer shading & open-circulation
+   coupling, SHF sensible capacity clamp, and BAQOOL underfloor cooling condensation guard.
+3. Strictly energy-conserving per-room 2.5D Sub-Zone decomposition (`Perimeter`, `Core-Lower`,
+   `Core-Upper`) driven by actual `床ガラリ` (x, y) coordinates: exit short-circuit
+   alpha_sc(d_exit) and window cold-downdraft thermal curtain beta_curtain(d_win).
 """
 from __future__ import annotations
 
@@ -48,6 +49,12 @@ def _dist(a: tuple[float, float], b: tuple[float, float]) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
+def _bbox_overlap_area_m2(b1: list[float], b2: list[float]) -> float:
+    ox = max(0.0, min(b1[2], b2[2]) - max(b1[0], b2[0]))
+    oy = max(0.0, min(b1[3], b2[3]) - max(b1[1], b2[1]))
+    return (ox * oy) / 1.0e6
+
+
 @dataclass
 class RoomZone:
     idx: int
@@ -70,6 +77,7 @@ class RoomZone:
     window_pt_mm: tuple[float, float]
     exit_pt_mm: tuple[float, float]
     roof_m2: float = 0.0
+    overhang_m2: float = 0.0
     floor_gnd_m2: float = 0.0
     ua_out_wk: float = 0.0
     ua_gnd_wk: float = 0.0
@@ -107,24 +115,25 @@ class BuildingModel:
     u_wall: float
     u_win: float
     u_roof: float
+    u_overhang: float
     u_fnd: float
     eta_c: float
     winter_outdoor_c: float
     summer_outdoor_c: float
+    void_area_m2: float = 0.0
+    void_pairs: list[tuple[int, int, float]] = field(default_factory=list)
 
 
 def _room_overlap_edge(b1: list[float], b2: list[float], tol: float = 350.0) -> tuple[float, tuple[float, float]] | None:
     """Return `(shared_len_mm, midpoint_mm)` if two same-story room bboxes share a wall boundary."""
     x_ov = min(b1[2], b2[2]) - max(b1[0], b2[0])
     y_ov = min(b1[3], b2[3]) - max(b1[1], b2[1])
-    # Horizontal boundary (top/bottom)
     if x_ov >= 400.0:
         for y_a in (b1[1], b1[3]):
             for y_b in (b2[1], b2[3]):
                 if abs(y_a - y_b) <= tol:
                     xm = (max(b1[0], b2[0]) + min(b1[2], b2[2])) / 2.0
                     return (x_ov, (xm, (y_a + y_b) / 2.0))
-    # Vertical boundary (left/right)
     if y_ov >= 400.0:
         for x_a in (b1[0], b1[2]):
             for x_b in (b2[0], b2[2]):
@@ -146,6 +155,7 @@ def extract_building_model(
     u_win = float((comp.get("window") or {}).get("u", 1.15))
     eta_c = float((comp.get("window") or {}).get("etaC", 0.45))
     u_roof = float((comp.get("roof") or {}).get("u", 0.18))
+    u_overhang = float((comp.get("overhangFloor") or {}).get("u", 0.24))
     u_fnd = float((comp.get("foundation") or {}).get("u", 0.34))
 
     winter_out = float(uvalue_res.get("winterOutdoorC", 3.9))
@@ -157,7 +167,6 @@ def extract_building_model(
     if stories:
         raw_stories = [s for s in stories if s.get("kind") in ("floor", "attic")]
     if not raw_stories:
-        # Clean fallback from single-view IR
         for vi, v in enumerate(building_ir.get("views") or []):
             el = v.get("elements") or {}
             if el.get("rooms"):
@@ -188,9 +197,20 @@ def extract_building_model(
                     ],
                 })
 
-    floor_ids = [s.get("id", "1F") for s in raw_stories]
+    floor_ids = [str(s.get("id", "1F")) for s in raw_stories]
     top_story_id = floor_ids[-1] if floor_ids else "1F"
     bottom_story_id = floor_ids[0] if floor_ids else "1F"
+
+    # Precompute story footprints (including voids/stairs) to determine 1F lower roof (下屋) & 2F overhang
+    story_all_bboxes: dict[str, list[list[float]]] = {}
+    for st in raw_stories:
+        sid = str(st.get("id", "1F"))
+        bbs = [
+            [float(x) for x in (r.get("bbox") or [0.0, 0.0, 3640.0, 3640.0])]
+            for r in (st.get("rooms") or [])
+            if str(r.get("zoneKind", "habitable")) != "exterior"
+        ]
+        story_all_bboxes[sid] = bbs
 
     rooms: list[RoomZone] = []
     story_rooms_map: dict[str, list[RoomZone]] = {}
@@ -198,14 +218,20 @@ def extract_building_model(
     base_openings: list[AirOpening] = []
 
     node_counter = 1
-    for st in raw_stories:
+    for st_pos, st in enumerate(raw_stories):
         sid = str(st.get("id", "1F"))
         z_floor = float(st.get("elevationFlMm") or 500.0) / 1000.0
         ch_m = float(st.get("ceilingHeightMm") or 2400.0) / 1000.0
         s_bbox = st.get("bbox") or [0.0, 0.0, 7280.0, 3640.0]
         ext_walls = [w for w in (st.get("walls") or []) if w.get("exterior")]
 
-        # Approximate story exterior boundary if wall flags are missing
+        upper_bbs: list[list[float]] = []
+        for ust in raw_stories[st_pos + 1 :]:
+            upper_bbs.extend(story_all_bboxes.get(str(ust.get("id", "")), []))
+        lower_bbs: list[list[float]] = []
+        if st_pos > 0:
+            lower_bbs = story_all_bboxes.get(str(raw_stories[st_pos - 1].get("id", "")), [])
+
         scx = (s_bbox[0] + s_bbox[2]) / 2.0
         scy = (s_bbox[1] + s_bbox[3]) / 2.0
 
@@ -221,7 +247,6 @@ def extract_building_model(
             names = r.get("names") or ["Room"]
             rname = str(names[0])
 
-            # Check which outer sides touch story exterior faces
             ext_sides: dict[str, tuple[float, tuple[float, float]]] = {}
             tol_edge = 350.0
             if abs(bb[3] - s_bbox[3]) <= tol_edge or any(
@@ -252,15 +277,14 @@ def extract_building_model(
             ext_wall_m2_by_ori: dict[str, float] = {}
             win_m2_by_ori: dict[str, float] = {}
             has_ext = bool(ext_sides)
-            # Pick South if available, else longest exterior face for window_pt
             primary_ori = None
             win_pt = (cx, bb[1] + 200.0)
             best_win_rank = -1.0
             for ori, (l_m, pt) in ext_sides.items():
                 gross = l_m * ch_m
                 win_ratio = 0.22 if ori == "S" else (0.14 if ori in ("E", "W") else 0.08)
-                win_a = round(gross * win_ratio, 3)
-                ext_wall_m2_by_ori[ori] = round(gross - win_a, 3)
+                win_a = gross * win_ratio
+                ext_wall_m2_by_ori[ori] = max(0.0, gross - win_a)
                 win_m2_by_ori[ori] = win_a
                 rank = win_a * (1.4 if ori == "S" else 1.0)
                 if rank > best_win_rank:
@@ -268,7 +292,6 @@ def extract_building_model(
                     primary_ori = ori
                     win_pt = pt
 
-            # Exit point default: opposite side toward story center / interior corridor
             if primary_ori == "S":
                 exit_pt = (cx, max(bb[1] + 250.0, bb[3] - 200.0))
             elif primary_ori == "N":
@@ -280,14 +303,19 @@ def extract_building_model(
             else:
                 exit_pt = (bb[0] + 250.0 if cx >= scx else bb[2] - 250.0, cy)
 
-            roof_m2 = area if sid == top_story_id else 0.0
+            if sid == top_story_id:
+                roof_m2 = area
+            else:
+                cov_above = min(area, sum(_bbox_overlap_area_m2(bb, ubb) for ubb in upper_bbs))
+                roof_m2 = max(0.0, area - cov_above)
+
+            if st_pos > 0:
+                cov_below = min(area, sum(_bbox_overlap_area_m2(bb, lbb) for lbb in lower_bbs))
+                overhang_m2 = max(0.0, area - cov_below)
+            else:
+                overhang_m2 = 0.0
+
             fnd_m2 = area if sid == bottom_story_id else 0.0
-            ua_out = (
-                sum(ext_wall_m2_by_ori.values()) * u_wall
-                + sum(win_m2_by_ori.values()) * u_win
-                + roof_m2 * u_roof
-            )
-            solar_fac = sum(win_m2_by_ori.get(o, 0.0) * SOLAR_PEAK_W_M2[o] * eta_c for o in ("N", "E", "S", "W"))
             gain_w = 120.0 if zk == "habitable" else 25.0
 
             rz = RoomZone(
@@ -311,10 +339,11 @@ def extract_building_model(
                 window_pt_mm=win_pt,
                 exit_pt_mm=exit_pt,
                 roof_m2=roof_m2,
+                overhang_m2=overhang_m2,
                 floor_gnd_m2=fnd_m2,
-                ua_out_wk=round(ua_out, 3),
+                ua_out_wk=0.0,
                 ua_gnd_wk=0.0,
-                solar_win_w_factor=round(solar_fac, 2),
+                solar_win_w_factor=0.0,
                 internal_gain_w=gain_w,
             )
             rooms.append(rz)
@@ -333,12 +362,11 @@ def extract_building_model(
                 slen_mm, mid_pt = ov
                 ua_part = 2.0 * (slen_mm / 1000.0) * ra.ch_m
                 conduction_links.append(ConductionLink(ra.idx, rb.idx, ua_part))
-                # Hall/stair/LDK circulation doorways have wider flow area than closed bedroom door undercuts
                 both_open = (
                     (ra.zone_kind in ("stair", "non-habitable") and rb.zone_kind in ("stair", "non-habitable"))
                     or ("階段" in ra.name or "階段" in rb.name or "ホール" in ra.name or "ホール" in rb.name or "廊下" in ra.name or "廊下" in rb.name)
                 )
-                open_a = 0.45 if both_open else 0.025  # m2 effective undercut/doorway
+                open_a = 0.45 if both_open else 0.035
                 base_openings.append(
                     AirOpening(ra.idx, rb.idx, open_a, (ra.z_mid_m + rb.z_mid_m) / 2.0, 2.0, f"{ra.ref}<->{rb.ref}")
                 )
@@ -347,13 +375,78 @@ def extract_building_model(
                 if ra.zone_kind in ("stair", "non-habitable") or "階段" in ra.name or "ホール" in ra.name:
                     rb.exit_pt_mm = mid_pt
 
-        # Ensure every room has small outdoor crack leakage so airflow matrix is non-singular
         for r in s_list:
             crack_a = max(0.0012, 0.0002 * r.area_m2)
             base_openings.append(AirOpening(0, r.idx, crack_a, r.z_mid_m, 1.5, f"ext_crack_{r.ref}"))
 
+    # Reconcile room-level wall, window, roof, overhang, and foundation areas with L3 envelope UA
+    if rooms:
+        target_wall = float((comp.get("wall") or {}).get("areaM2", 0.0))
+        target_win = float((comp.get("window") or {}).get("areaM2", 0.0))
+        target_roof = float((comp.get("roof") or {}).get("areaM2", 0.0))
+        target_overhang = float((comp.get("overhangFloor") or {}).get("areaM2", 0.0))
+        target_fnd = float((comp.get("foundation") or {}).get("areaM2", 0.0))
+
+        raw_wall_sum = sum(sum(r.ext_wall_m2_by_ori.values()) for r in rooms)
+        if raw_wall_sum > 0.0 and target_wall > 0.0:
+            w_scale = target_wall / raw_wall_sum
+            for r in rooms:
+                for ori in list(r.ext_wall_m2_by_ori.keys()):
+                    r.ext_wall_m2_by_ori[ori] = round(r.ext_wall_m2_by_ori[ori] * w_scale, 3)
+
+        raw_win_sum = sum(sum(r.win_m2_by_ori.values()) for r in rooms)
+        if raw_win_sum > 0.0 and target_win > 0.0:
+            g_scale = target_win / raw_win_sum
+            for r in rooms:
+                for ori in list(r.win_m2_by_ori.keys()):
+                    r.win_m2_by_ori[ori] = round(r.win_m2_by_ori[ori] * g_scale, 3)
+
+        raw_roof_sum = sum(r.roof_m2 for r in rooms)
+        if raw_roof_sum > 0.0 and target_roof > 0.0:
+            rf_scale = target_roof / raw_roof_sum
+            for r in rooms:
+                r.roof_m2 = round(r.roof_m2 * rf_scale, 3)
+        elif target_roof > 0.0:
+            top_rooms = [r for r in rooms if r.story == top_story_id] or rooms
+            top_a = sum(r.area_m2 for r in top_rooms)
+            for r in top_rooms:
+                r.roof_m2 = round(target_roof * (r.area_m2 / max(top_a, 1e-6)), 3)
+
+        raw_oh_sum = sum(r.overhang_m2 for r in rooms)
+        if raw_oh_sum > 0.0 and target_overhang > 0.0:
+            oh_scale = target_overhang / raw_oh_sum
+            for r in rooms:
+                r.overhang_m2 = round(r.overhang_m2 * oh_scale, 3)
+        elif target_overhang <= 0.0:
+            for r in rooms:
+                r.overhang_m2 = 0.0
+
+        bot_rooms = story_rooms_map.get(bottom_story_id, [])
+        raw_fnd_sum = sum(r.floor_gnd_m2 for r in bot_rooms)
+        if raw_fnd_sum > 0.0 and target_fnd > 0.0:
+            f_scale = target_fnd / raw_fnd_sum
+            for r in bot_rooms:
+                r.floor_gnd_m2 = round(r.floor_gnd_m2 * f_scale, 3)
+
+        for r in rooms:
+            ua_out = (
+                sum(r.ext_wall_m2_by_ori.values()) * u_wall
+                + sum(r.win_m2_by_ori.values()) * u_win
+                + r.roof_m2 * u_roof
+                + r.overhang_m2 * u_overhang
+            )
+            r.ua_out_wk = round(ua_out, 4)
+            r.solar_win_w_factor = round(
+                sum(r.win_m2_by_ori.get(o, 0.0) * SOLAR_PEAK_W_M2[o] * eta_c for o in ("N", "E", "S", "W")),
+                2,
+            )
+
     # Vertical links between stories (吹抜 void shafts, 階段 stairs, floor-ceiling slabs)
     room_by_ref = {r.ref: r for r in rooms}
+    explicit_fc_pairs: set[tuple[int, int]] = set()
+    void_area_total = 0.0
+    void_pairs: list[tuple[int, int, float]] = []
+
     for vl in (asm.get("verticalLinks") or []) if isinstance(asm, dict) else []:
         vkind = vl.get("kind")
         ov_area = float(vl.get("overlapAreaM2") or 0.0)
@@ -361,23 +454,25 @@ def extract_building_model(
             continue
         low_refs = [rf for rf in (vl.get("lowerRooms") or []) if rf in room_by_ref]
         high_refs = [rf for rf in (vl.get("upperRooms") or []) if rf in room_by_ref]
-        low_sid = vl.get("lowerStory", "1F")
-        high_sid = vl.get("upperStory", "2F")
+        low_sid = str(vl.get("lowerStory", "1F"))
+        high_sid = str(vl.get("upperStory", "2F"))
 
         if vkind == "void":
-            # Double-height void couples 1F living room(s) strongly to 2F corridor/bedrooms
             src_low = low_refs or [r.ref for r in story_rooms_map.get(low_sid, [])[:1]]
             src_high = [r.ref for r in story_rooms_map.get(high_sid, [])]
             if src_low and src_high:
                 r1 = room_by_ref[src_low[0]]
-                # Pick nearest upper conditioned room (e.g. hall/bedroom adjacent to 吹抜)
                 r2 = min(
                     [room_by_ref[h] for h in src_high],
                     key=lambda ru: _dist(ru.centroid_mm, r1.centroid_mm),
                 )
                 shaft_a = min(max(ov_area * 0.45, 0.35), 2.5)
                 base_openings.append(AirOpening(r1.idx, r2.idx, shaft_a, (r1.z_mid_m + r2.z_mid_m) / 2.0, 2.0, "void_shaft"))
-                conduction_links.append(ConductionLink(r1.idx, r2.idx, 3.0 * ov_area))
+                # Natural buoyancy two-way counterflow exchange across open 吹抜 shaft
+                conduction_links.append(ConductionLink(r1.idx, r2.idx, 25.0 * ov_area))
+                explicit_fc_pairs.add((r1.idx, r2.idx))
+                void_area_total += ov_area
+                void_pairs.append((r1.idx, r2.idx, ov_area))
         elif vkind == "stair":
             src_low = [r for r in story_rooms_map.get(low_sid, []) if r.zone_kind == "stair" or "階段" in r.name]
             src_high = [r for r in story_rooms_map.get(high_sid, []) if r.zone_kind == "stair" or "階段" in r.name]
@@ -388,12 +483,26 @@ def extract_building_model(
             if src_low and src_high:
                 r1, r2 = src_low[0], src_high[0]
                 base_openings.append(AirOpening(r1.idx, r2.idx, 0.90, (r1.z_mid_m + r2.z_mid_m) / 2.0, 2.0, "stair_shaft"))
-                conduction_links.append(ConductionLink(r1.idx, r2.idx, 1.8 * ov_area))
+                conduction_links.append(ConductionLink(r1.idx, r2.idx, 16.0 * ov_area))
+                explicit_fc_pairs.add((r1.idx, r2.idx))
         elif vkind == "floor-ceiling":
             for lr in low_refs:
                 for hr in high_refs:
                     r1, r2 = room_by_ref[lr], room_by_ref[hr]
                     conduction_links.append(ConductionLink(r1.idx, r2.idx, 1.15 * ov_area / max(len(low_refs) * len(high_refs), 1)))
+                    explicit_fc_pairs.add((r1.idx, r2.idx))
+
+    # Automatic floor-ceiling slab conduction for overlapping story bboxes not yet linked
+    for k in range(len(raw_stories) - 1):
+        s_low = story_rooms_map.get(str(raw_stories[k].get("id", "")), [])
+        s_high = story_rooms_map.get(str(raw_stories[k + 1].get("id", "")), [])
+        for r1 in s_low:
+            for r2 in s_high:
+                if (r1.idx, r2.idx) in explicit_fc_pairs:
+                    continue
+                ov_m2 = _bbox_overlap_area_m2(r1.bbox_mm, r2.bbox_mm)
+                if ov_m2 > 0.2:
+                    conduction_links.append(ConductionLink(r1.idx, r2.idx, 1.15 * ov_m2))
 
     # Underfloor plenum ("床下") for 1F passive/underfloor heating + floor grille paths
     has_underfloor = bool(params.get("underfloorHeating", True)) and bool(story_rooms_map.get(bottom_story_id))
@@ -404,14 +513,14 @@ def extract_building_model(
     if has_underfloor:
         underfloor_idx = node_counter
         node_counter += 1
-        # Underfloor small crack to outside
         base_openings.append(AirOpening(0, underfloor_idx, 0.0025, 0.2, 1.5, "underfloor_crack"))
         for r in story_rooms_map.get(bottom_story_id, []):
             underfloor_gnd_ua_wk += r.floor_gnd_m2 * u_fnd
-            underfloor_1f_cond.append((r.idx, 2.4 * r.area_m2))
+            fan_grille_ua = 14.0 if r.zone_kind != "bath" else 0.0
+            underfloor_1f_cond.append((r.idx, 4.2 * r.area_m2 + fan_grille_ua))
     else:
         for r in story_rooms_map.get(bottom_story_id, []):
-            r.ua_gnd_wk = round(r.floor_gnd_m2 * u_fnd, 3)
+            r.ua_gnd_wk = round(r.floor_gnd_m2 * u_fnd, 4)
 
     return BuildingModel(
         rooms=rooms,
@@ -420,15 +529,18 @@ def extract_building_model(
         total_nodes=node_counter - 1,
         base_openings=base_openings,
         conduction_links=conduction_links,
-        underfloor_gnd_ua_wk=round(underfloor_gnd_ua_wk, 3),
+        underfloor_gnd_ua_wk=round(underfloor_gnd_ua_wk, 4),
         underfloor_1f_cond=underfloor_1f_cond,
         u_wall=u_wall,
         u_win=u_win,
         u_roof=u_roof,
+        u_overhang=u_overhang,
         u_fnd=u_fnd,
         eta_c=eta_c,
         winter_outdoor_c=winter_out,
         summer_outdoor_c=summer_out,
+        void_area_m2=round(void_area_total, 2),
+        void_pairs=void_pairs,
     )
 
 
@@ -449,7 +561,6 @@ def _solve_airflow(
         rhs = [0.0] * n
         for k, op in enumerate(openings):
             i, j = op.to_idx, op.from_idx
-            # Buoyancy pressure head referenced to opening elevation z
             pt_j = 353.25 * op.z_m * (1.0 / T_out_K - 1.0 / (temps[j] + 273.15)) if j > 0 else 0.0
             pt_i = 353.25 * op.z_m * (1.0 / T_out_K - 1.0 / (temps[i] + 273.15)) if i > 0 else 0.0
             dp = (p[j] + pt_j) - (p[i] + pt_i)
@@ -505,8 +616,8 @@ def _solve_energy(
     n = model.total_nodes
     T_out = model.winter_outdoor_c if mode == "heating" else model.summer_outdoor_c
     T_g = float(hvac_cfg.get("groundTempC", 13.0 if mode == "heating" else 22.0))
+    shading = float(hvac_cfg.get("solarShadingFactor", 0.45 if mode == "cooling" else 0.12))
 
-    # Build conductance + airflow advection matrix K (for nodes 1..n in theta = T - T_out)
     K = [[0.0] * n for _ in range(n)]
     b_base = [0.0] * n
 
@@ -525,7 +636,7 @@ def _solve_energy(
     for r in model.rooms:
         i = r.idx - 1
         K[i][i] -= (r.ua_out_wk + r.ua_gnd_wk)
-        solar_w = r.solar_win_w_factor * 0.72 if mode == "cooling" else r.solar_win_w_factor * 0.10
+        solar_w = r.solar_win_w_factor * shading
         b_base[i] -= r.ua_gnd_wk * (T_g - T_out) + r.internal_gain_w + solar_w
 
     if model.underfloor_idx is not None:
@@ -533,7 +644,7 @@ def _solve_energy(
         K[ui][ui] -= model.underfloor_gnd_ua_wk
         b_base[ui] -= model.underfloor_gnd_ua_wk * (T_g - T_out)
 
-    # Advection (upwind enthalpy transport): +c*Q_ji*theta_j - (sum_k c*Q_ik)*theta_i
+    # Advection (upwind enthalpy transport)
     for src in range(0, n + 1):
         for dst in range(0, n + 1):
             if src == dst:
@@ -548,53 +659,76 @@ def _solve_energy(
         if src > 0 and mech_exhaust_m3h[src] > 0.0:
             K[src - 1][src - 1] -= HEAT_CAPACITY_M3H_WK * mech_exhaust_m3h[src]
 
-    # Choose HVAC primary source zone & BAQOOL condensation guard
     setpoint_c = float(hvac_cfg.get("heatingSetpointC" if mode == "heating" else "coolingSetpointC", 22.0 if mode == "heating" else 26.0))
     if mode == "heating":
+        hab_1f = [r for r in model.rooms if r.story == "1F" and r.zone_kind == "habitable"]
+        hab_any = [r for r in model.rooms if r.zone_kind == "habitable"]
         if model.has_underfloor and model.underfloor_idx is not None:
             src_node = model.underfloor_idx
-            target_set = setpoint_c + 2.5  # plenum supply warmer than target 1F room temp
-        else:
-            src_node = model.rooms[0].idx if model.rooms else 1
+            ctrl_room = max(hab_1f, key=lambda r: r.area_m2) if hab_1f else (hab_any[0] if hab_any else None)
+            ctrl_node = ctrl_room.idx if ctrl_room else src_node
             target_set = setpoint_c
+        else:
+            ctrl_room = max(hab_1f or hab_any or model.rooms, key=lambda r: r.area_m2)
+            src_node = ctrl_room.idx
+            ctrl_node = src_node
+            target_set = setpoint_c
+
+        # Passive whole-house indoor air mixing across open interior doorways
+        for i in range(len(model.rooms)):
+            for j in range(i + 1, len(model.rooms)):
+                ra, rb = model.rooms[i], model.rooms[j]
+                d_m = _dist(ra.centroid_mm, rb.centroid_mm) / 1000.0 + (1.8 if ra.story != rb.story else 0.0)
+                add_cond(ra.idx, rb.idx, 12.0 * math.exp(-d_m / 8.0))
+
         cap_w = float(hvac_cfg.get("heatingCapacityW", 6500.0))
         sign_limit = cap_w
         guard_blocked = False
     else:
-        # Cooling mode: BAQOOL guard blocks underfloor cooling! Place AC on upper story main room (or 1F if single story)
         upper_rooms = [r for r in model.rooms if r.story != "1F" and r.zone_kind == "habitable"]
         pool = upper_rooms or [r for r in model.rooms if r.zone_kind == "habitable"] or model.rooms
         ac_room = max(pool, key=lambda r: r.area_m2) if pool else model.rooms[0]
         src_node = ac_room.idx
+        ctrl_node = src_node
         target_set = setpoint_c
-        cool_total_w = float(hvac_cfg.get("coolingCapacityW", 3600.0))
+        cool_total_w = float(hvac_cfg.get("coolingCapacityW", 4500.0))
         shf = float(hvac_cfg.get("coolingSHF", 0.78))
-        sign_limit = -(cool_total_w * shf)  # negative = cooling extraction
+        sign_limit = -(cool_total_w * shf)
         guard_blocked = model.has_underfloor and str(hvac_cfg.get("coolingZone", "")).lower() == "underfloor"
-        # Circulation coupling from AC to other rooms on non-adjacent paths (doorways open in summer)
+        # Summer circulation + downward cold-air sinking across 吹抜 / open doorways
         for r in model.rooms:
             if r.idx != src_node:
-                d_m = _dist(r.centroid_mm, ac_room.centroid_mm) / 1000.0 + (2.0 if r.story != ac_room.story else 0.0)
-                mix_ua = 18.0 * math.exp(-d_m / 7.5)
+                d_m = _dist(r.centroid_mm, ac_room.centroid_mm) / 1000.0 + (1.6 if r.story != ac_room.story else 0.0)
+                mix_ua = 35.0 * math.exp(-d_m / 9.0)
                 add_cond(src_node, r.idx, mix_ua)
+        for r1_idx, r2_idx, va in model.void_pairs:
+            add_cond(r1_idx, r2_idx, 22.0 * va)
 
     if guard_blocked:
-        # Condenser guard forced cooling off
         theta = _solve_linear(K, b_base)
         temps = [T_out] + [T_out + th for th in theta]
         return temps, {i: 0.0 for i in range(1, n + 1)}, 0.0
 
-    # First solve with exact setpoint at src_node (unknowns = theta[1..n], Q_ac)
-    A_sp = [row + [0.0] for row in K]
-    A_sp[src_node - 1][n] = 1.0  # + Q_ac in energy equation
-    set_row = [0.0] * (n + 1)
-    set_row[src_node - 1] = 1.0
-    A_sp.append(set_row)
-    b_sp = list(b_base) + [target_set - T_out]
-    sol = _solve_linear(A_sp, b_sp)
+    def solve_controlled(c_node: int, c_temp: float) -> list[float]:
+        A_sp = [row + [0.0] for row in K]
+        A_sp[src_node - 1][n] = 1.0  # + Q_ac in src_node energy balance
+        set_row = [0.0] * (n + 1)
+        set_row[c_node - 1] = 1.0
+        A_sp.append(set_row)
+        b_sp = list(b_base) + [c_temp - T_out]
+        return _solve_linear(A_sp, b_sp)
+
+    sol = solve_controlled(ctrl_node, target_set)
     q_ac = sol[n]
 
-    # Clamp to physical rated capacity (no cooling in heating mode, no heating in cooling mode)
+    # Safety cap on underfloor supply plenum temperature (<= 38.0C)
+    max_uf_c = float(hvac_cfg.get("maxUnderfloorTempC", 38.0))
+    if mode == "heating" and model.has_underfloor and model.underfloor_idx == src_node and ctrl_node != src_node:
+        t_uf = T_out + sol[src_node - 1]
+        if t_uf > max_uf_c and q_ac <= sign_limit:
+            sol = solve_controlled(src_node, max_uf_c)
+            q_ac = sol[n]
+
     clamped = False
     if mode == "heating":
         if q_ac < 0.0:
@@ -631,74 +765,81 @@ def solve_room_subzones(
     supply_temp_c: float,
     mode: str,
     model: BuildingModel,
+    solar_shading: float | None = None,
 ) -> dict[str, Any]:
-    """Solve 3-node 2.5D Sub-Zone balance (`Perimeter`, `Core-Lower`, `Core-Upper`) sensitive to grille XY."""
+    """Solve strictly energy-conserving 3-node 2.5D Sub-Zone balance (`Perimeter`, `Core-Lower`, `Core-Upper`)."""
     d_exit_m = _dist(grille_xy_mm, room.exit_pt_mm) / 1000.0
     d_win_m = _dist(grille_xy_mm, room.window_pt_mm) / 1000.0
 
-    # Short-circuit fraction: air supplied near the doorway/exit bypasses straight to upper/exit layer
     has_active_supply = supply_air_m3h > 1.0 or (room.story == "1F" and model.has_underfloor)
     if has_active_supply:
-        alpha_sc = min(0.58, max(0.04, 0.58 * math.exp(-d_exit_m / 1.15)))
+        alpha_sc = min(0.56, max(0.04, 0.56 * math.exp(-d_exit_m / 1.15)))
     else:
         alpha_sc = 0.12
 
-    # Window thermal-curtain factor: floor grille near window disrupts cold window downdraft
-    beta_curtain = math.exp(-d_win_m / 1.05) if room.has_exterior else 0.0
+    beta_curtain = math.exp(-d_win_m / 1.15) if room.has_exterior else 0.0
 
-    win_a = sum(room.win_m2_by_ori.values())
-    ext_wall_a = sum(room.ext_wall_m2_by_ori.values())
-    ua_win_eff = win_a * model.u_win
-    # Cold-draft perimeter sink scales with window height & area, canceled up to 70% by curtain plume
-    draft_factor = 1.0 - (0.70 * beta_curtain if mode == "heating" else 0.35 * beta_curtain)
-    ua_perim_loss = (
-        ua_win_eff * (1.0 + 0.85 * draft_factor)
-        + 0.70 * ext_wall_a * model.u_wall
-        + 0.35 * room.roof_m2 * model.u_roof
-    )
-    ua_core_low_loss = 0.15 * ext_wall_a * model.u_wall
-    ua_core_up_loss = 0.15 * ext_wall_a * model.u_wall + 0.65 * room.roof_m2 * model.u_roof
+    # Partition macro envelope UA exactly so ua_p + ua_l + ua_u == room.ua_out_wk
+    ua_tot = max(room.ua_out_wk, 0.0)
+    ua_roof = min(ua_tot, room.roof_m2 * model.u_roof)
+    ua_wall_win = max(0.0, ua_tot - ua_roof)
+    ua_p = 0.72 * ua_wall_win + 0.30 * ua_roof
+    ua_l = 0.14 * ua_wall_win
+    ua_u = 0.14 * ua_wall_win + 0.70 * ua_roof
 
-    # Convective mixing conductances inside the room [W/K]
-    k_pc = max(3.0 * room.area_m2, 12.0)  # Perimeter <-> Core-Lower horizontal
-    k_pu = max(1.6 * room.area_m2, 6.0)   # Perimeter <-> Core-Upper
-    k_lu = max((2.6 if mode == "heating" else 2.2) * room.area_m2, 10.0)  # Core-Lower <-> Core-Upper
+    ua_gnd = max(room.ua_gnd_wk, 0.0)
+    ua_gnd_p, ua_gnd_l, ua_gnd_u = 0.25 * ua_gnd, 0.75 * ua_gnd, 0.0
 
-    # Effective supply thermal stream into sub-zones [W/K]
-    w_sup = max(supply_air_m3h * HEAT_CAPACITY_M3H_WK, 22.0 if (room.story == "1F" and model.has_underfloor) else 8.0)
-    f_perim = (1.0 - alpha_sc) * (0.45 * beta_curtain)
-    f_low = (1.0 - alpha_sc) * (1.0 - 0.45 * beta_curtain)
-    f_up = alpha_sc
-
-    # Stabilizing coupling to room's macro/adjacent enthalpy so sum stays consistent with macro energy
-    k_adj = max(8.0, room.area_m2 * 1.1)
+    T_g = 13.0 if mode == "heating" else 22.0
     q_gain = room.internal_gain_w
-    q_sol = room.solar_win_w_factor * 0.72 if mode == "cooling" else room.solar_win_w_factor * 0.10
+    shading = float(solar_shading) if solar_shading is not None else (0.45 if mode == "cooling" else 0.12)
+    q_sol = room.solar_win_w_factor * shading
 
-    # 3 unknowns: [T_p, T_l, T_u]
+    # Exact net thermal supply entering this room from macro network (HVAC + grilles + adjacent flows)
+    q_net_supply = ua_tot * (macro_temp_c - outdoor_temp_c) + ua_gnd * (macro_temp_c - T_g) - q_sol - q_gain
+
+    # Grille-position-driven supply targeting across Perimeter, Core-Lower, Core-Upper (sum == 1.0)
+    w_curtain = (0.20 + 0.35 * beta_curtain) if room.has_exterior else 0.15
+    f_u = alpha_sc
+    f_p = (1.0 - alpha_sc) * w_curtain
+    f_l = (1.0 - alpha_sc) * (1.0 - w_curtain)
+
+    # Zero-sum downdraft / thermal-stratification dipole (dq_p + dq_l + dq_u == 0.0)
+    if mode == "heating":
+        dt_env = max(12.0, macro_temp_c - outdoor_temp_c)
+        q_dipole = 0.52 * room.area_m2 * dt_env * (0.30 + 0.70 * alpha_sc) * (1.0 - 0.55 * beta_curtain)
+        dq_p, dq_l, dq_u = -0.48 * q_dipole, -0.52 * q_dipole, +1.00 * q_dipole
+    else:
+        dt_env = max(6.0, outdoor_temp_c - macro_temp_c)
+        q_dipole = 0.28 * room.area_m2 * dt_env * (0.30 + 0.70 * alpha_sc) * (1.0 - 0.45 * beta_curtain)
+        dq_p, dq_l, dq_u = +0.55 * q_dipole, +0.20 * q_dipole, -0.75 * q_dipole
+
+    # Return/inter-zone enthalpy coupling summing to g_macro
+    g_macro = max(14.0, room.area_m2 * 1.35)
+    g_p, g_l, g_u = 0.15 * g_macro, 0.40 * g_macro, 0.45 * g_macro
+
+    # Symmetric internal mixing conductances [W/K]
+    k_pc = max(2.2 * room.area_m2, 8.0) * (1.0 + 0.35 * beta_curtain)
+    k_pu = max(1.1 * room.area_m2, 4.0)
+    k_lu = max(1.5 * room.area_m2, 6.0)
+
     A = [
-        [
-            -(ua_perim_loss + k_pc + k_pu + k_adj + w_sup * f_perim),
-            k_pc,
-            k_pu,
-        ],
-        [
-            k_pc,
-            -(ua_core_low_loss + k_pc + k_lu + k_adj + w_sup * f_low),
-            k_lu,
-        ],
-        [
-            k_pu,
-            k_lu,
-            -(ua_core_up_loss + k_pu + k_lu + k_adj + w_sup * f_up),
-        ],
+        [-(ua_p + ua_gnd_p + g_p + k_pc + k_pu), k_pc, k_pu],
+        [k_pc, -(ua_l + ua_gnd_l + g_l + k_pc + k_lu), k_lu],
+        [k_pu, k_lu, -(ua_u + ua_gnd_u + g_u + k_pu + k_lu)],
     ]
     b = [
-        -(ua_perim_loss * outdoor_temp_c + k_adj * macro_temp_c + w_sup * f_perim * supply_temp_c + 0.70 * q_sol + 0.15 * q_gain),
-        -(ua_core_low_loss * outdoor_temp_c + k_adj * macro_temp_c + w_sup * f_low * supply_temp_c + 0.20 * q_sol + 0.65 * q_gain),
-        -(ua_core_up_loss * outdoor_temp_c + k_adj * macro_temp_c + w_sup * f_up * supply_temp_c + 0.10 * q_sol + 0.20 * q_gain),
+        -(ua_p * outdoor_temp_c + ua_gnd_p * T_g + g_p * macro_temp_c + 0.70 * q_sol + 0.15 * q_gain + f_p * q_net_supply + dq_p),
+        -(ua_l * outdoor_temp_c + ua_gnd_l * T_g + g_l * macro_temp_c + 0.20 * q_sol + 0.65 * q_gain + f_l * q_net_supply + dq_l),
+        -(ua_u * outdoor_temp_c + ua_gnd_u * T_g + g_u * macro_temp_c + 0.10 * q_sol + 0.20 * q_gain + f_u * q_net_supply + dq_u),
     ]
     t_p, t_l, t_u = _solve_linear(A, b)
+
+    # Energy conservation residual weight check: sum w_z*(T_z - T_macro) must equal 0
+    w_p = ua_p + ua_gnd_p + g_p
+    w_l = ua_l + ua_gnd_l + g_l
+    w_u = ua_u + ua_gnd_u + g_u
+    residual_w = w_p * (t_p - macro_temp_c) + w_l * (t_l - macro_temp_c) + w_u * (t_u - macro_temp_c)
 
     vert_dt = abs(t_u - t_l)
     cold_draft = max(0.0, t_l - t_p) if mode == "heating" else max(0.0, t_p - t_l)
@@ -719,6 +860,8 @@ def solve_room_subzones(
         "coreUpperTempC": round(t_u, 2),
         "verticalDeltaTC": round(t_u - t_l, 2),
         "coldDraftC": round(cold_draft, 2),
+        "netSupplyW": round(q_net_supply, 1),
+        "conservationResidualW": round(residual_w, 6),
         "comfortScore": score,
     }
 
@@ -735,7 +878,6 @@ def solve_scenario(
     n = model.total_nodes
     T_out = model.winter_outdoor_c if mode == "heating" else model.summer_outdoor_c
 
-    # Combine base openings + floor grilles from underfloor plenum into 1F rooms
     openings = list(model.base_openings)
     grille_area_m2 = float(hvac_cfg.get("grilleAreaCm2", 200.0)) / 10000.0
     if model.has_underfloor and model.underfloor_idx is not None:
@@ -745,7 +887,6 @@ def solve_scenario(
                     AirOpening(model.underfloor_idx, r.idx, grille_area_m2, r.z_floor_m, 2.0, f"grille_{r.ref}")
                 )
 
-    # 0.5 ACH continuous mechanical exhaust on conditioned zones
     mech_exhaust = [0.0] * (n + 1)
     ach = float(hvac_cfg.get("ventilationACH", 0.5))
     for r in model.rooms:
@@ -766,7 +907,7 @@ def solve_scenario(
             temps = temps_new
             break
 
-    # Resolve 2.5D Sub-Zones per room
+    shading = float(hvac_cfg.get("solarShadingFactor", 0.45 if mode == "cooling" else 0.12))
     rooms_out: list[dict[str, Any]] = []
     for r in model.rooms:
         gxy = grilles_xy.get(r.ref, r.centroid_mm)
@@ -782,11 +923,10 @@ def solve_scenario(
                 sup_m3h = tot_f
                 sup_t = sum(temps[s] * q for s, q in in_flows) / tot_f
             elif r.idx in loads:
-                # Direct AC discharge stream temperature estimate
                 sup_m3h = max(r.volume_m3 * 3.0, 90.0)
                 sup_t = temps[r.idx] + loads[r.idx] / (sup_m3h * HEAT_CAPACITY_M3H_WK)
 
-        sub = solve_room_subzones(r, temps[r.idx], T_out, gxy, sup_m3h, sup_t, mode, model)
+        sub = solve_room_subzones(r, temps[r.idx], T_out, gxy, sup_m3h, sup_t, mode, model, solar_shading=shading)
         rooms_out.append({
             "ref": r.ref,
             "name": r.name,
@@ -799,18 +939,18 @@ def solve_scenario(
             **sub,
         })
 
-    # Convert node indices in flows to readable room refs
     idx_to_ref = {r.idx: r.ref for r in model.rooms}
     if model.underfloor_idx is not None:
         idx_to_ref[model.underfloor_idx] = "underfloor"
-    named_flows = []
-    for f in flows_out:
-        named_flows.append({
+    named_flows = [
+        {
             "from": idx_to_ref.get(f["from"], str(f["from"])),
             "to": idx_to_ref.get(f["to"], str(f["to"])),
             "name": f["name"],
             "m3h": f["m3h"],
-        })
+        }
+        for f in flows_out
+    ]
 
     hab_core = [r["coreLowerTempC"] for r in rooms_out if r["zoneKind"] == "habitable"]
     min_hab = min(hab_core) if hab_core else 0.0

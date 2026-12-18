@@ -243,10 +243,19 @@ fn handle(req: &Value) -> Option<Value> {
     match method {
         "initialize" => ok(Obj::new()
             .with("protocolVersion", "2024-11-05")
-            .with("capabilities", Obj::new().with("tools", Obj::new()))
+            .with(
+                "capabilities",
+                Obj::new()
+                    .with("tools", Obj::new())
+                    .with("resources", Obj::new())
+                    .with("prompts", Obj::new()),
+            )
             .with("serverInfo", Obj::new().with("name", "sen").with("version", env!("CARGO_PKG_VERSION")))
             .into()),
-        "notifications/initialized" => None,
+        "notifications/initialized" | "notifications/cancelled" => None,
+        "ping" => ok(Obj::new().into()),
+        "resources/list" => ok(Obj::new().with("resources", Value::Arr(vec![])).into()),
+        "prompts/list" => ok(Obj::new().with("prompts", Value::Arr(vec![])).into()),
         "tools/list" => ok(Obj::new().with("tools", tools()).into()),
         "tools/call" => {
             let name = params.and_then(|p| p.get("name")).and_then(Value::as_str);
@@ -278,28 +287,94 @@ fn handle(req: &Value) -> Option<Value> {
     }
 }
 
-pub fn serve() -> ! {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
+fn parse_error_response() -> Value {
+    Obj::new()
+        .with("jsonrpc", "2.0")
+        .with("id", Value::Null)
+        .with(
+            "error",
+            Obj::new()
+                .with("code", -32700)
+                .with("message", "Parse error"),
+        )
+        .into()
+}
+
+/// Serve MCP requests supporting both newline-delimited JSON-RPC and `Content-Length:` LSP framing.
+pub fn serve_stdio_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else { break };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let resp = match json::parse(&line) {
+
+        let (payload, framed) = if trimmed
+            .get(..15)
+            .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"))
+        {
+            let rest = &trimmed[15..];
+            let Ok(content_len) = rest.trim().parse::<usize>() else {
+                let _ = writeln!(writer, "{}", parse_error_response().stringify());
+                let _ = writer.flush();
+                continue;
+            };
+            // Drain any remaining header lines (e.g. Content-Type) until blank separator line
+            loop {
+                let mut hdr = String::new();
+                let Ok(hn) = reader.read_line(&mut hdr) else { return };
+                if hn == 0 || hdr.trim().is_empty() {
+                    break;
+                }
+            }
+            if content_len > 64 * 1024 * 1024 {
+                break;
+            }
+            let mut buf = vec![0u8; content_len];
+            if reader.read_exact(&mut buf).is_err() {
+                break;
+            }
+            match String::from_utf8(buf) {
+                Ok(s) => (s, true),
+                Err(_) => {
+                    let msg = parse_error_response().stringify();
+                    let _ = write!(writer, "Content-Length: {}
+
+{}", msg.len(), msg);
+                    let _ = writer.flush();
+                    continue;
+                }
+            }
+        } else {
+            (trimmed.to_owned(), false)
+        };
+
+        let resp = match json::parse(&payload) {
             Ok(req) => handle(&req),
-            Err(_) => Some(
-                Obj::new()
-                    .with("jsonrpc", "2.0")
-                    .with("id", Value::Null)
-                    .with("error", Obj::new().with("code", -32700).with("message", "Parse error"))
-                    .into(),
-            ),
+            Err(_) => Some(parse_error_response()),
         };
         if let Some(r) = resp {
-            let _ = writeln!(stdout, "{}", r.stringify());
-            let _ = stdout.flush();
+            let body = r.stringify();
+            if framed {
+                let _ = write!(writer, "Content-Length: {}
+
+{}", body.len(), body);
+            } else {
+                let _ = writeln!(writer, "{body}");
+            }
+            let _ = writer.flush();
         }
     }
+}
+
+pub fn serve() -> ! {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    serve_stdio_loop(stdin.lock(), stdout.lock());
     std::process::exit(0)
 }

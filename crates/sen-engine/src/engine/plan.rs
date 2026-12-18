@@ -175,7 +175,7 @@ impl Planner<'_> {
     fn scale_of(&self, id: &str) -> R<f64> {
         let g = id.split(':').next().and_then(|g| usize::from_str_radix(g, 16).ok()).filter(|g| *g < 16);
         let s = g.map(|g| self.scales[g]).unwrap_or(f64::NAN);
-        if !s.is_finite() || !(s > 0.0) { return fail_with("E_JWW_SCALE", id); }
+        if !s.is_finite() || s <= 0.0 { return fail_with("E_JWW_SCALE", id); }
         Ok(s)
     }
     fn build(&self, e: &NewEnt, font: &str) -> R<(&'static str, Props, bool)> {

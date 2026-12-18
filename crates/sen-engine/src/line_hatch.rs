@@ -57,7 +57,7 @@ fn filter(v: Option<&Value>) -> R<Option<Vec<Value>>> {
         _ => fail("E_CLI_OPERATION"),
     }
 }
-fn matches_filter(set: &Option<Vec<Value>>, v: Option<Value>) -> bool { set.as_ref().map_or(true, |s| v.is_some_and(|v| s.contains(&v))) }
+fn matches_filter(set: &Option<Vec<Value>>, v: Option<Value>) -> bool { set.as_ref().is_none_or(|s| v.is_some_and(|v| s.contains(&v))) }
 
 /// Parameter intervals along p(t) = o + u*t inside one polygon (even-odd).
 fn inside(poly: &[P], o: P, u: P, n: P, off: f64) -> Vec<Interval> {
@@ -71,7 +71,7 @@ fn inside(poly: &[P], o: P, u: P, n: P, off: f64) -> Vec<Interval> {
         ts.push((x - o[0]) * u[0] + (y - o[1]) * u[1]);
     }
     ts.sort_by(|p, q| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal));
-    ts.chunks_exact(2).map(|p| [p[0], p[1]]).collect()
+    ts.as_chunks::<2>().0.to_vec()
 }
 
 fn union(mut list: Vec<Interval>) -> Vec<Interval> {
@@ -109,7 +109,7 @@ pub fn line_hatch_ops(doc: &Document, params: &Obj) -> R<(Vec<Value>, Obj)> {
     let default_angles = Value::Arr(vec![45.0.into()]);
     let angles = get("angles").unwrap_or(&default_angles).as_arr();
     let color = get("color").unwrap_or(&Value::Num(2.0)).as_f64().filter(|n| n.is_finite() && n.fract() == 0.0);
-    if !(pitch > 0.0) || !matches!(lines, Some(1.0 | 3.0)) || !(spacing > 0.0)
+    if !pitch.is_finite() || pitch <= 0.0 || !matches!(lines, Some(1.0 | 3.0)) || !spacing.is_finite() || spacing <= 0.0
         || !angles.is_some_and(|a| !a.is_empty() && a.iter().all(|n| n.as_f64().is_some_and(f64::is_finite))) || color.is_none() {
         return fail("E_HATCH_PARAMS");
     }
