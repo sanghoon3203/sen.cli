@@ -299,6 +299,111 @@ class TestSenSimPhysics(unittest.TestCase):
         codes = [s["code"] for s in uval["sashes"]]
         self.assertEqual(codes, ["QHTP-25620", "QXS-11911"])
 
+    def test_baqool_solver_and_missing_window_gate(self) -> None:
+        from sen_sim.baqool_solver import MissingWindowUError, solve_house_spec
+
+        spec = {
+            "project_name": "synthetic-baqool-case",
+            "conditions": {"outdoor_temp": -10.0, "heat_source_temp": 32.0, "internal_gains": {}, "grille_filter": False},
+            "u_values": {
+                "window_mode": "individual",
+                "table": {"基礎": 0.40, "土台": 0.286, "外壁": 0.132, "階間": 0.16, "サッシュ": 1.10, "玄関ドア": 1.5, "外気床": 0.0, "天井": 0.11},
+            },
+            "levels": {"has_2f": False, "exhaust_tower_m": 6.0, "fl1_m": 0.545},
+            "rooms": [
+                {"no": 1, "name": "給気室", "floor": "B", "at": [40.0, 20.0]},
+                {"no": 2, "name": "熱源室", "floor": "B", "at": [10.0, 20.0]},
+                {"no": 3, "name": "LDK", "floor": "1F", "at": [-60.0, 20.0]},
+            ],
+            "openings": {
+                "supply": {"from": 1, "alpha_a": 0.0104},
+                "exhaust": {"from": 3, "alpha_a": 0.0111},
+                "supply_room_opening": {"from": 1, "to": 2, "width": 0.5, "height": 0.2, "ratio": 0.7},
+                "floor_grilles": [{"from": 2, "to": 3, "type": "yv-15079", "count": 2}],
+                "return_openings": [{"kind": "floor_grille", "from": 1, "to": 3, "width": 1.0, "height": 0.3, "opening_ratio": 0.5, "eff_ratio": 0.6, "z": 0.545}],
+            },
+            "heat": {
+                "exterior": {
+                    "2": {"foundation": [12.0, 1.0], "sill": [12.0, 0.145]},
+                    "3": {
+                        "wall": [18.0, 2.43],
+                        "ceiling": [25.0, 1.0],
+                        "windows": [{"tag": "W-1", "code": "QHTP-16520", "area": 3.3}],
+                    },
+                },
+                "pairs": [
+                    {"a": 1, "b": 2, "e": 2.0, "g": 0.545},
+                    {"a": 2, "b": 3, "e": 12.0, "g": 2.0},
+                ],
+            },
+            "overlay": {"arrows": [{"from_jww": [10.0, 20.0], "to_jww": [-60.0, 20.0], "color": "red"}], "flows": [{"between": [2, 3], "at_jww": [-25.0, 25.0], "kind": "warm"}]},
+        }
+
+        res, _ = solve_house_spec(spec)
+        self.assertTrue(res["converged"])
+        self.assertGreater(res["heatingLoad"], 500.0)
+        self.assertGreater(res["rooms"][2]["temp"], 15.0)
+
+        # Uncatalogued window must raise MissingWindowUError
+        spec["heat"]["exterior"]["3"]["windows"].append({"tag": "W-2", "code": "UNVERIFIED-99999", "area": 1.2})
+        with self.assertRaises(MissingWindowUError):
+            solve_house_spec(spec)
+
+    def test_jww_insulation_parser_and_xlsx_pdf_outputs(self) -> None:
+        import zipfile
+        from sen_sim.excel_export import export_baqool_spec_xlsx, export_sen_sim_xlsx
+        from sen_sim.pdf_report import render_baqool_spec_pdf
+        from sen_sim.uvalue import parse_jww_insulation_specs
+
+        det = parse_jww_insulation_specs([
+            {"text": "旭川市", "at": [0, 0], "layer": "0:0"},
+            {"text": "グラスウール t=105+外張硬質ウレタンパネル t=60", "at": [10, 0], "layer": "0:0"},
+            {"text": "吹込用グラスウール-18k t=400", "at": [10, -10], "layer": "0:0"},
+            {"text": "基礎断熱 XPS3種 t=100", "at": [10, -20], "layer": "0:0"},
+        ])
+        self.assertEqual(det["city"], "旭川")
+        self.assertTrue(det["found"])
+        self.assertEqual(det["missing_parts"], [])
+        self.assertEqual(det["spec"]["wall"]["in_m"], 0.105)
+        self.assertEqual(det["spec"]["wall"]["out_m"], 0.06)
+
+        ir = _sample_building_ir()
+        with tempfile.TemporaryDirectory() as td:
+            pdf_p = str(Path(td) / "sim_result.pdf")
+            xlsx_p = str(Path(td) / "kenzan.xlsx")
+            resp = run_plugin({
+                "schema": "sen-plugin-request/1",
+                "iteration": 1,
+                "sourceFile": "/tmp/test_house.jww",
+                "building": ir,
+                "params": {"city": "札幌", "mode": "both", "pdfOut": pdf_p, "xlsxOut": xlsx_p},
+            })
+            self.assertTrue(resp["converged"])
+            self.assertTrue(Path(pdf_p).exists())
+            self.assertTrue(Path(pdf_p).read_bytes().startswith(b"%PDF-"))
+            self.assertTrue(Path(xlsx_p).exists())
+            with zipfile.ZipFile(xlsx_p) as zf:
+                wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
+                for sname in ("室温確認", "開口リスト", "伝熱リスト", "外皮U値計算"):
+                    self.assertIn(sname, wb_xml)
+
+            # Also verify render_baqool_spec_pdf & export_baqool_spec_xlsx
+            spec_pdf = str(Path(td) / "spec_out.pdf")
+            spec_xlsx = str(Path(td) / "spec_out.xlsx")
+            spec = {
+                "project_name": "synthetic-spec",
+                "rooms": [{"no": 1, "name": "給気室", "floor": "B", "at": [20, 20]}, {"no": 2, "name": "熱源室", "floor": "B", "at": [0, 20]}],
+                "heat": {"exterior": {}, "pairs": [{"a": 1, "b": 2}]},
+                "u_values": {"table": {"外壁": 0.132}},
+                "overlay": {"arrows": [{"from_jww": [20, 20], "to_jww": [0, 20], "color": "green"}], "flows": []},
+            }
+            sim_res = {"outdoorTemp": -10, "passes": 8, "lastChange": 0.002, "heatingLoad": 1500.0, "rooms": [{"no": 1, "name": "給気室", "temp": 10.0}, {"no": 2, "name": "熱源室", "temp": 32.0, "heated": True, "load": 1500.0}], "openings": []}
+            render_baqool_spec_pdf(spec, sim_res, spec_pdf)
+            export_baqool_spec_xlsx(spec_xlsx, spec, sim_res)
+            self.assertTrue(Path(spec_pdf).read_bytes().startswith(b"%PDF-"))
+            self.assertTrue(Path(spec_xlsx).exists())
+
+
 
 if __name__ == "__main__":
     unittest.main()

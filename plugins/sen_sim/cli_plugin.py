@@ -18,6 +18,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from sen_sim.excel_export import export_sen_sim_xlsx
 from sen_sim.pdf_report import generate_pdf_report
 from sen_sim.physics import extract_building_model, solve_scenario
 from sen_sim.recommender import build_stage1_companion_ops, build_stage2_draft_ops, recommend_grilles
@@ -187,6 +188,20 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             review_gate,
         )
 
+    xlsx_written = None
+    xlsx_out = params.get("xlsxOut")
+    if xlsx_out and converged:
+        xlsx_written = export_sen_sim_xlsx(
+            str(xlsx_out),
+            building_ir,
+            uval,
+            model,
+            winter_final,
+            summer_final,
+            review_gate,
+            stage,
+        )
+
     resp: dict[str, Any] = {
         "schema": "sen-plugin-response/1",
         "converged": converged,
@@ -201,6 +216,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             "committedGrilles": committed_grilles,
             "reviewGate": review_gate,
             "pdfReport": pdf_written,
+            "xlsxReport": xlsx_written,
         },
         "draftOps": draft_ops,
         "companionSheets": companion_sheets,

@@ -3,11 +3,251 @@
 
 use crate::understand;
 use crate::understand::assembly::assemble_models;
+use crate::understand::prim::{flatten, Prim, Shape};
 use sen_codec::record::Rec;
 use sen_codec::view;
 use sen_core::error::{fail_with, R};
 use sen_core::fsx::sha256_hex;
 use sen_core::json::{Obj, Value};
+
+fn r1(v: f64) -> f64 {
+    if v.is_finite() { (v * 10.0).round() / 10.0 } else { 0.0 }
+}
+
+fn r3_rad(v: f64) -> f64 {
+    if v.is_finite() { (v * 1000.0).round() / 1000.0 } else { 0.0 }
+}
+
+fn clean_jww_ctrl(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '^' {
+            match chars.peek().copied() {
+                Some('$') => {
+                    chars.next();
+                    if chars.peek().is_some_and(|n| n.is_ascii_alphanumeric()) {
+                        chars.next();
+                    }
+                    continue;
+                }
+                Some('!') => {
+                    chars.next();
+                    continue;
+                }
+                Some('@') => {
+                    chars.next();
+                    while chars.peek().is_some_and(|n| n.is_ascii_alphanumeric()) {
+                        chars.next();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out.trim().to_owned()
+}
+
+/// Extract a compact on-paper CAD vector backdrop (coordinates in paper mm)
+/// for rendering official BAQOOL `SIM結果.pdf` overlays with real architectural linework.
+pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
+    let norm = sen_codec::jwc::normalize_to_jww_cow(bytes)?;
+    let doc = sen_codec::decode(&norm, None)?;
+    if let Some(p) = &doc.partial {
+        return fail_with("E_JWW_CODEC_PARTIAL", &p.message);
+    }
+    let flat = flatten(&doc);
+    let model = understand::build(&doc, file_name);
+
+    let pbox = flat
+        .paper
+        .map(|(_, b)| b)
+        .unwrap_or([-210.0, -148.5, 210.0, 148.5]);
+    let (pw, ph) = ((pbox[2] - pbox[0]) * 0.06, (pbox[3] - pbox[1]) * 0.06);
+    let p_frame = [pbox[0] - pw, pbox[1] - ph, pbox[2] + pw, pbox[3] + ph];
+    let in_frame = |px: f64, py: f64| -> bool {
+        px >= p_frame[0] && px <= p_frame[2] && py >= p_frame[1] && py <= p_frame[3]
+    };
+
+    let best_plan = model
+        .views
+        .iter()
+        .filter(|v| v.kind == "plan")
+        .max_by_key(|v| (usize::from(v.on_paper), v.prims.len()));
+    let plan_group = best_plan.map(|v| v.group).unwrap_or(0);
+    let plan_scale = best_plan
+        .map(|v| v.scale)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or_else(|| {
+            let s = flat.scales[plan_group as usize];
+            if s.is_finite() && s > 0.0 { s } else { 100.0 }
+        });
+
+    let is_visible_prim = |p: &Prim| -> bool {
+        let g = p.group as usize;
+        let l = p.layer as usize;
+        if g >= 16 || l >= 16 {
+            return false;
+        }
+        if doc.header.group_state(g) == 0 || doc.header.layer_state(g, l) == 0 {
+            return false;
+        }
+        // Hide BAQOOL plot-only layers (D:* and C:D) and Jw_cad non-printing aux pen 9
+        if g == 13 || (g == 12 && l == 13) || p.color == 9 {
+            return false;
+        }
+        let s = flat.scales[g];
+        !(plan_scale >= 10.0 && s < 10.0)
+    };
+
+    let mut lines: Vec<(f64, [f64; 4], u16, u8)> = Vec::new();
+    let mut arcs: Vec<[f64; 6]> = Vec::new();
+    let mut texts: Vec<(f64, f64, f64, f64, u16, String)> = Vec::new();
+
+    for p in &flat.prims {
+        if !is_visible_prim(p) {
+            continue;
+        }
+        let s = flat.scales[p.group as usize].max(1e-6);
+        match &p.shape {
+            Shape::Line { a, b } => {
+                let (ax, ay, bx, by) = (a[0] / s, a[1] / s, b[0] / s, b[1] / s);
+                if !(in_frame(ax, ay) || in_frame(bx, by)) {
+                    continue;
+                }
+                let len_mm = (bx - ax).hypot(by - ay);
+                if len_mm < 0.05 {
+                    continue;
+                }
+                lines.push((len_mm, [r1(ax), r1(ay), r1(bx), r1(by)], p.color, p.style));
+            }
+            Shape::Dim { a, b, text, at, h } => {
+                let (ax, ay, bx, by) = (a[0] / s, a[1] / s, b[0] / s, b[1] / s);
+                if in_frame(ax, ay) || in_frame(bx, by) {
+                    let len_mm = (bx - ax).hypot(by - ay);
+                    if len_mm >= 0.05 {
+                        lines.push((len_mm, [r1(ax), r1(ay), r1(bx), r1(by)], p.color, p.style));
+                    }
+                }
+                let (tx, ty) = (at[0] / s, at[1] / s);
+                if in_frame(tx, ty) && texts.len() < 2000 {
+                    let cleaned = clean_jww_ctrl(text);
+                    if !cleaned.is_empty() && !cleaned.starts_with("Printer_") {
+                        let ang = (by - ay).atan2(bx - ax).to_degrees();
+                        texts.push((r1(tx), r1(ty), r1((*h / s).clamp(1.0, 12.0)), r1(ang), p.color, cleaned));
+                    }
+                }
+            }
+            Shape::Arc { c, r, start, sweep, full } => {
+                let (cx, cy, rm) = (c[0] / s, c[1] / s, *r / s);
+                if rm < 0.05 || !in_frame(cx, cy) {
+                    continue;
+                }
+                if arcs.len() < 4000 {
+                    let sw = if *full { std::f64::consts::TAU } else { *sweep };
+                    arcs.push([r1(cx), r1(cy), r1(rm), r3_rad(*start), r3_rad(sw), p.color as f64]);
+                }
+            }
+            Shape::Solid { p: quad } => {
+                // Draw quad outline if visible
+                let q0 = [quad[0][0] / s, quad[0][1] / s];
+                if in_frame(q0[0], q0[1]) {
+                    for k in 0..4 {
+                        let pa = quad[k];
+                        let pb = quad[(k + 1) % 4];
+                        let (ax, ay, bx, by) = (pa[0] / s, pa[1] / s, pb[0] / s, pb[1] / s);
+                        let len_mm = (bx - ax).hypot(by - ay);
+                        if len_mm >= 0.08 {
+                            lines.push((len_mm, [r1(ax), r1(ay), r1(bx), r1(by)], p.color, 1));
+                        }
+                    }
+                }
+            }
+            Shape::Text { at, end, text, h } => {
+                if texts.len() >= 2000 {
+                    continue;
+                }
+                let (tx, ty) = (at[0] / s, at[1] / s);
+                if !in_frame(tx, ty) {
+                    continue;
+                }
+                if text.starts_with("Printer_")
+                    || text.starts_with("View_")
+                    || text.starts_with("Draw_")
+                    || text.starts_with("^@BM")
+                {
+                    continue;
+                }
+                let cleaned = clean_jww_ctrl(text);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let (ex, ey) = (end[0] / s, end[1] / s);
+                let ang = if (ex - tx).hypot(ey - ty) > 0.2 {
+                    (ey - ty).atan2(ex - tx).to_degrees()
+                } else {
+                    0.0
+                };
+                texts.push((r1(tx), r1(ty), r1((*h / s).clamp(1.0, 12.0)), r1(ang), p.color, cleaned));
+            }
+            Shape::Point { .. } => {}
+        }
+    }
+
+    if lines.len() > 18_000 {
+        lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        lines.truncate(18_000);
+    }
+
+    let lines_v: Vec<Value> = lines
+        .into_iter()
+        .map(|(_, coords, col, sty)| {
+            Value::Arr(vec![
+                coords[0].into(),
+                coords[1].into(),
+                coords[2].into(),
+                coords[3].into(),
+                (col as usize).into(),
+                (sty as usize).into(),
+            ])
+        })
+        .collect();
+    let arcs_v: Vec<Value> = arcs
+        .into_iter()
+        .map(|a| {
+            Value::Arr(vec![
+                a[0].into(),
+                a[1].into(),
+                a[2].into(),
+                a[3].into(),
+                a[4].into(),
+                (a[5] as usize).into(),
+            ])
+        })
+        .collect();
+    let texts_v: Vec<Value> = texts
+        .into_iter()
+        .map(|(x, y, h, ang, col, txt)| {
+            Value::Arr(vec![x.into(), y.into(), h.into(), ang.into(), (col as usize).into(), txt.into()])
+        })
+        .collect();
+
+    Ok(Obj::new()
+        .with("schema", "sen-cad-backdrop/1")
+        .with("fileName", file_name.unwrap_or("drawing.jww"))
+        .with("planGroup", format!("{:X}", plan_group))
+        .with("scale", plan_scale)
+        .with(
+            "paperMm",
+            Value::Arr(vec![r1(pbox[0]).into(), r1(pbox[1]).into(), r1(pbox[2]).into(), r1(pbox[3]).into()]),
+        )
+        .with("lines", lines_v)
+        .with("arcs", arcs_v)
+        .with("texts", texts_v)
+        .into())
+}
 
 pub fn build_building_ir(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
     build_building_ir_with_extras(bytes, file_name, &[])

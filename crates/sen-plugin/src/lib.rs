@@ -6,7 +6,7 @@ use sen_core::fsx::{self, sha256_hex};
 use sen_core::json::{self, Obj, Value};
 use sen_engine::companion::{create_companion_bytes, CompanionMode};
 use sen_engine::draft::apply_ops_bytes;
-use sen_understand::ir::build_building_ir_with_extras;
+use sen_understand::ir::{build_building_ir_with_extras, extract_cad_backdrop};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -102,6 +102,23 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
         .map(|(n, b)| (b.as_slice(), Some(n.as_str())))
         .collect();
 
+    let want_pdf = cfg
+        .params
+        .get("pdfOut")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let extra_backdrops: Vec<Value> = if want_pdf {
+        let mut bs = Vec::with_capacity(loaded_extras.len());
+        for (ename, ebytes) in &loaded_extras {
+            if let Ok(bd) = extract_cad_backdrop(ebytes, Some(ename.as_str())) {
+                bs.push(bd);
+            }
+        }
+        bs
+    } else {
+        Vec::new()
+    };
+
     let mut iterations_log = Vec::new();
     let mut final_results = Value::Null;
     let mut final_diagnostics = Value::Arr(vec![]);
@@ -110,7 +127,17 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
 
     for iter in 1..=cfg.max_iterations {
         let working_hash = sha256_hex(&working_bytes);
-        let building_ir = build_building_ir_with_extras(&working_bytes, file_name.as_deref(), &extra_refs)?;
+        let mut building_ir = build_building_ir_with_extras(&working_bytes, file_name.as_deref(), &extra_refs)?;
+        if want_pdf {
+            let mut all_bd = Vec::with_capacity(1 + extra_backdrops.len());
+            if let Ok(bd) = extract_cad_backdrop(&working_bytes, file_name.as_deref()) {
+                all_bd.push(bd);
+            }
+            all_bd.extend(extra_backdrops.iter().cloned());
+            if let Value::Obj(o) = &mut building_ir {
+                o.set("cadBackdrops", Value::Arr(all_bd));
+            }
+        }
         let req: Value = Obj::new()
             .with("schema", "sen-plugin-request/1")
             .with("iteration", iter)

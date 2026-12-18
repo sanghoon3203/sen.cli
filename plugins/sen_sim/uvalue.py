@@ -98,23 +98,31 @@ DESIGN_WINTER_TEMPS: dict[str, float] = {
     "名寄": -18.7, "稚内": -8.1, "旭川": -13.9, "留萌": -9.9, "札幌": -8.6,
     "深川": -14.1, "滝川": -16.3, "岩見沢": -12.6, "小樽": -8.2, "釧路": -10.6,
     "帯広": -13.0, "苫小牧": -7.9, "函館": -8.7, "室蘭": -5.2, "北見": -14.5,
-    "青森": -4.0, "盛岡": -5.8, "仙台": -1.1, "新潟": -1.3, "長野": -3.8,
-    "東京": 3.9, "横浜": 3.8, "名古屋": 1.6, "大阪": 3.2, "広島": 2.4,
-    "福岡": 3.5, "那覇": 13.0,
+    "網走": -12.6, "紋別": -11.7,
+    "青森": -4.0, "弘前": -6.3, "秋田": -4.2, "盛岡": -5.8, "仙台": -1.1,
+    "山形": -2.2, "福島": -1.6, "郡山": -3.5, "宇都宮": -0.8,
+    "新潟": -1.3, "長野": -3.8, "東京": 3.9, "横浜": 3.8, "名古屋": 1.6,
+    "大阪": 3.2, "広島": 2.4, "福岡": 3.5, "那覇": 13.0,
 }
 
 DESIGN_SUMMER_TEMPS: dict[str, float] = {
-    "名寄": 28.5, "稚内": 25.0, "旭川": 29.8, "札幌": 29.5, "函館": 28.2,
-    "青森": 30.2, "盛岡": 31.0, "仙台": 31.5, "新潟": 32.8, "長野": 32.5,
-    "東京": 34.8, "横浜": 34.0, "名古屋": 35.6, "大阪": 35.5, "広島": 34.5,
-    "福岡": 34.4, "那覇": 32.8,
+    "名寄": 28.5, "稚内": 25.0, "旭川": 29.8, "留萌": 28.0, "札幌": 29.5,
+    "深川": 29.5, "滝川": 29.5, "岩見沢": 29.3, "小樽": 28.8, "釧路": 24.5,
+    "帯広": 30.2, "苫小牧": 26.8, "函館": 28.2, "室蘭": 26.5, "北見": 29.8,
+    "網走": 27.6, "紋別": 27.0,
+    "青森": 30.2, "弘前": 30.8, "秋田": 31.2, "盛岡": 31.0, "仙台": 31.5,
+    "山形": 32.8, "福島": 33.4, "郡山": 32.6, "宇都宮": 33.8,
+    "新潟": 32.8, "長野": 32.5, "東京": 34.8, "横浜": 34.0, "名古屋": 35.6,
+    "大阪": 35.5, "広島": 34.5, "福岡": 34.4, "那覇": 32.8,
 }
 
 CITY_REGIONS: dict[str, int] = {
-    "名寄": 1, "旭川": 1, "北見": 1, "帯広": 1, "釧路": 2,
-    "札幌": 2, "小樽": 2, "函館": 3, "青森": 3, "盛岡": 3,
-    "仙台": 4, "新潟": 5, "長野": 4, "東京": 6, "横浜": 6,
-    "名古屋": 6, "大阪": 6, "広島": 6, "福岡": 7, "那覇": 8,
+    "名寄": 1, "旭川": 1, "北見": 1, "帯広": 1, "深川": 1, "滝川": 1, "網走": 1, "紋別": 1,
+    "釧路": 2, "札幌": 2, "小樽": 2, "稚内": 2, "留萌": 2, "岩見沢": 2, "苫小牧": 2, "室蘭": 2,
+    "函館": 3, "青森": 3, "弘前": 3, "盛岡": 3,
+    "秋田": 4, "仙台": 4, "山形": 4, "福島": 4, "郡山": 4, "長野": 4,
+    "宇都宮": 5, "新潟": 5,
+    "東京": 6, "横浜": 6, "名古屋": 6, "大阪": 6, "広島": 6, "福岡": 7, "那覇": 8,
 }
 
 # Japanese Building Energy Conservation Act Region 1..8 UA thresholds [W/(m2*K)]
@@ -129,13 +137,19 @@ REGION_UA_THRESHOLDS: dict[int, dict[str, float]] = {
     8: {"grade4": 1.00, "grade5": 0.80, "grade6": 0.60, "grade7": 0.40},
 }
 
+# Official YKK AP APW430/431 triple-pane Ar-gas sash U-values (W/m2K),
+# calibrated against verified office workbooks and JIS A 2102 WindEye catalog.
 KNOWN_SASH_U: dict[str, float] = {
-    "QHTP-25622": 1.03, "QHTP-25620": 1.05, "QHTP-25120": 1.12, "QXOP-08720": 1.05,
-    "QHKP-16518": 1.14, "QXF-119043": 1.07, "QXF-119023": 1.25, "QXF-060023": 1.33,
-    "QXF-074023": 1.28, "QXF-074033": 1.17, "QXF-16505": 0.98, "QXF-03605": 1.23,
-    "QXV-04605": 1.28, "QXV-046050": 1.23, "QXV-03605": 1.34, "QXV-06909": 1.09,
-    "QXV-07409": 1.03, "QXV-04615": 1.16, "QXS-096093": 1.08, "QXS-146143": 0.92,
-    "QXS-119033": 1.29, "QXS-11903": 1.16, "QXS-06905": 1.15, "QXD-119033": 1.22,
+    "QHTP-25622": 1.03, "QHTP-25620": 1.05, "QHTP-25120": 1.12, "QHTP-16520": 1.13,
+    "QXOP-08720": 1.05, "QHKP-16518": 1.14, "QHF-16511": 1.18,
+    "QXF-119043": 1.07, "QXF-119033": 1.12, "QXF-119023": 1.25, "QXF-165033": 1.10,
+    "QXF-060023": 1.33, "QXF-074023": 1.28, "QXF-074033": 1.17, "QXF-16505": 0.98,
+    "QXF-03605": 1.23, "QXF-06011": 1.00,
+    "QXV-04605": 1.28, "QXV-046050": 1.23, "QXV-03605": 1.34, "QXV-03620": 1.16,
+    "QXV-06909": 1.09, "QXV-07409": 1.03, "QXV-04615": 1.16,
+    "QXV-16513": 0.97, "QXV-16509": 1.01,
+    "QXS-096093": 1.08, "QXS-146143": 0.92, "QXS-119033": 1.29, "QXS-11903": 1.16,
+    "QXS-11911": 1.01, "QXS-06905": 1.15, "QXD-119033": 1.22,
 }
 
 # Cooling orientation incident-solar adjustment factors (nu_C, Region 6 representative)
@@ -385,10 +399,235 @@ def classify_grade(region: int, ua: float) -> str:
     return "等級4未満"
 
 
+_NOISE_INS_RE = re.compile(
+    r"(FP板|フレキダクト|保温t|保温×|ロックウール巻|ロックウール\d|GWt50巻|換気扇|排水|給湯|レンジフード|浴室|浴槽|人通口内|ハッチ部分|リモコン・床下放熱器)"
+)
+_NON_INS_THICK_RE = re.compile(
+    r"(?:コンクリート|モルタル|サイディング|石膏ボード|ボード|合板|フローリング|パネル|水切り)[^\d]{0,10}[tT]\s*[=＝]?\s*\d+(?:\+\d+)?"
+)
+
+
+def _parse_thickness_mm(s: str) -> float | None:
+    m_stack = re.search(r"[tT]\s*[=＝]?\s*(\d{2,3})\s*\+\s*[tT]?\s*(\d{2,3})", s)
+    if m_stack:
+        tot = float(m_stack.group(1)) + float(m_stack.group(2))
+        if 15.0 <= tot <= 600.0:
+            return tot
+    for pat in (
+        r"[tT]\s*[=＝]?\s*(\d{2,3})(?:\s*(?:mm|㎜))?(?!\d)",
+        r"(\d{2,3})\s*(?:mm|㎜)",
+    ):
+        m = re.search(pat, s)
+        if m:
+            val = float(m.group(1))
+            if 15.0 <= val <= 600.0:
+                return val
+    return None
+
+
+def _detect_mat_token(s: str, default_poly: str | None = None) -> str | None:
+    compact = s.replace(" ", "")
+    if resolve_lambda(compact) is not None:
+        for k in INSULATION_LAMBDA:
+            if unicodedata.normalize("NFKC", k).upper() in compact.upper():
+                return k
+        for alias, target in _SORTED_ALIASES:
+            if unicodedata.normalize("NFKC", alias).upper() in compact.upper():
+                return target
+    if default_poly and ("ポリスチレンフォーム" in compact or "スタイロ" in compact):
+        return default_poly
+    return None
+
+
+def parse_jww_insulation_specs(texts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Parse JWW drawing/legend insulation texts into component specs without fabricating missing parts."""
+    items: list[dict[str, Any]] = []
+    for t in texts:
+        raw = str(t.get("text", "")).strip()
+        if not raw:
+            continue
+        norm = unicodedata.normalize("NFKC", raw).replace("\u3000", " ").strip()
+        at = t.get("at") or [0.0, 0.0]
+        items.append({
+            "raw": raw,
+            "norm": norm,
+            "compact": norm.replace(" ", ""),
+            "layer": str(t.get("layer", "")),
+            "x": float(at[0]),
+            "y": float(at[1]),
+        })
+
+    structure = "軸組"
+    if any(re.search(r"(枠組壁|2×4|2×6|2x4|2x6|TJI|床根太\s*206|床根太\s*210|ツーバイ)", it["norm"], re.I) for it in items):
+        structure = "枠組"
+
+    city: str | None = None
+    design_outdoor_temp: float | None = None
+    for it in items:
+        for cname, ctemp in DESIGN_WINTER_TEMPS.items():
+            if cname in it["norm"]:
+                city = cname
+                design_outdoor_temp = ctemp
+                break
+        if city:
+            break
+
+    foundation_type = "open"
+    if any(k in it["compact"] for it in items for k in ("布基礎", "中布基礎", "人通口")):
+        foundation_type = "nuno"
+
+    heating_source: str | None = None
+    for it in items:
+        c = it["compact"]
+        if _NOISE_INS_RE.search(c):
+            continue
+        if "床下放熱器" in c or "UFN-" in c.upper():
+            heating_source = "floor_radiator"
+            break
+        if "床下暖房用AC" in c or "床下エアコン" in c or "床下AC" in c:
+            heating_source = heating_source or "floor_ac"
+    rec_heat_temp = 32.0 if heating_source == "floor_radiator" else (26.0 if heating_source == "floor_ac" else None)
+
+    has_neoma_hint = any("ネオマフォーム" in it["compact"] for it in items)
+    poly_floor_hint: str | None = None
+    for it in items:
+        c = it["compact"]
+        if "ポリスチレンフォーム" in c and "2種B" in c.upper():
+            poly_floor_hint = "XPS2種"
+            break
+
+    evidence: dict[str, list[str]] = {"wall": [], "ceiling": [], "foundation": []}
+    wall_in_mat = wall_out_mat = ceil_mat = None
+    wall_in_mm = wall_out_mm = ceil_mm = None
+    ceil_outer_only = False
+    fd_wall_cands: list[tuple[float, str, str]] = []
+    fd_floor_cands: list[tuple[float, str, str]] = []
+
+    def _adjacent_texts(it: dict[str, Any], max_dx: float = 40.0, max_dy: float = 12.0) -> str:
+        parts = [
+            o["norm"] for o in items
+            if o["layer"] == it["layer"] and abs(o["x"] - it["x"]) <= max_dx and abs(o["y"] - it["y"]) <= max_dy
+        ]
+        return _NON_INS_THICK_RE.sub(" ", " ".join(parts))
+
+    for it in items:
+        c, n = it["compact"], it["norm"]
+        if _NOISE_INS_RE.search(c):
+            continue
+        if "+" in c and ("外張" in c or "付加" in c) and any(k in c for k in ("グラスウール", "ウレタン", "ネオマ", "フェノール")):
+            left, right = n.split("+", 1)
+            m_in, t_in = _detect_mat_token(left), _parse_thickness_mm(left)
+            m_out, t_out = _detect_mat_token(right), _parse_thickness_mm(right)
+            if m_in and t_in:
+                wall_in_mat, wall_in_mm = m_in, t_in
+            if m_out and t_out:
+                wall_out_mat, wall_out_mm = m_out, t_out
+            evidence["wall"].append(it["raw"])
+            continue
+        if re.match(r"^壁[：:\s]?", c) and any(k in c for k in ("スタイロ", "XPS", "EPS", "ネオマ", "フェノール")):
+            mat, t_mm = _detect_mat_token(c), _parse_thickness_mm(n)
+            if mat and t_mm and wall_in_mat is None:
+                wall_out_mat, wall_out_mm = mat, t_mm
+                evidence["wall"].append(it["raw"])
+                continue
+        if "高性能グラスウール" in c or ("HGW" in c.upper() and "t" in c.lower()):
+            mat = _detect_mat_token(c) or "HGW16k"
+            t_mm = _parse_thickness_mm(n)
+            if t_mm is None:
+                adj = _adjacent_texts(it, max_dx=25.0, max_dy=8.0)
+                t_mm = _parse_thickness_mm(adj)
+            if t_mm and (wall_in_mm is None or t_mm > wall_in_mm):
+                wall_in_mat, wall_in_mm = mat, t_mm
+                evidence["wall"].append(it["raw"])
+            continue
+        if ("フェノールフォーム" in c or "ネオマ" in c or "付加断熱" in c) and not ("基礎" in c or "屋根" in c):
+            t_mm = _parse_thickness_mm(n)
+            mat = _detect_mat_token(c) or ("PF1種2号CⅡ" if (has_neoma_hint or "フェノール" in c) else None)
+            if mat and t_mm:
+                if wall_out_mm is None or t_mm >= wall_out_mm:
+                    wall_out_mat, wall_out_mm = mat, t_mm
+                evidence["wall"].append(it["raw"])
+            continue
+        if re.match(r"^(?:屋根|天井\(|下屋)", c) and any(k in c for k in ("スタイロ", "XPS", "フェノール", "ネオマ")):
+            mat, t_mm = _detect_mat_token(c), _parse_thickness_mm(n)
+            if mat and t_mm and re.match(r"^(?:屋根|天井\()", c):
+                ceil_mat, ceil_mm, ceil_outer_only = mat, t_mm, True
+                evidence["ceiling"].append(it["raw"])
+            continue
+        if ("吹込" in c or "ブロー" in c) and any(k in c for k in ("グラスウール", "GW", "ウレタン", "セルロース")):
+            mat, t_mm = _detect_mat_token(c), _parse_thickness_mm(n)
+            if mat and t_mm and (ceil_mm is None or t_mm > ceil_mm):
+                ceil_mat, ceil_mm, ceil_outer_only = mat, t_mm, False
+                evidence["ceiling"].append(it["raw"])
+            continue
+        if any(k in c for k in ("土間", "押えコンクリート下", "押えコン下", "スカート断熱")) or (
+            "敷込" in c and any(k in c for k in ("ポリスチレン", "スタイロ", "XPS", "EPS"))
+        ):
+            mat = _detect_mat_token(c, default_poly=poly_floor_hint or "XPS2種")
+            t_mm = _parse_thickness_mm(_NON_INS_THICK_RE.sub(" ", n))
+            if mat and t_mm and "外周" not in c:
+                fd_floor_cands.append((t_mm, mat, it["raw"]))
+                evidence["foundation"].append(it["raw"])
+                continue
+        if any(k in c for k in ("基礎断熱", "布基礎外周", "外部布基礎", "外張り断熱基礎", "XPS", "EPS", "押出法ポリスチレン")):
+            t_mm = _parse_thickness_mm(_NON_INS_THICK_RE.sub(" ", n))
+            mat = _detect_mat_token(c)
+            if t_mm is None or mat is None:
+                adj = _adjacent_texts(it, max_dx=45.0, max_dy=10.0)
+                t_mm = t_mm or _parse_thickness_mm(adj)
+                mat = mat or _detect_mat_token(adj.replace(" ", ""))
+            if mat and t_mm:
+                fd_wall_cands.append((t_mm, mat, it["raw"]))
+                evidence["foundation"].append(it["raw"])
+
+    spec: dict[str, Any] = {"structure": structure}
+    missing_parts: list[str] = []
+    if (wall_in_mat and wall_in_mm) or (wall_out_mat and wall_out_mm):
+        spec["wall"] = {
+            "in_mat": wall_in_mat,
+            "in_m": round((wall_in_mm or 0.0) / 1000.0, 4),
+            "out_mat": wall_out_mat,
+            "out_m": round((wall_out_mm or 0.0) / 1000.0, 4),
+        }
+    else:
+        missing_parts.append("wall")
+    if ceil_mat and ceil_mm:
+        spec["ceiling"] = {"mat": ceil_mat, "m": round(ceil_mm / 1000.0, 4), "outer_only": ceil_outer_only}
+    else:
+        missing_parts.append("ceiling")
+    if fd_wall_cands:
+        fd_w_mm, fd_w_mat, _ = max(fd_wall_cands, key=lambda x: x[0])
+        fd_f_mm, fd_f_mat = (max(fd_floor_cands, key=lambda x: x[0])[:2] if fd_floor_cands else (0.0, None))
+        spec["foundation"] = {
+            "wall_mat": fd_w_mat,
+            "wall_m": round(fd_w_mm / 1000.0, 4),
+            "floor_mat": fd_f_mat,
+            "floor_m": round(fd_f_mm / 1000.0, 4),
+        }
+    else:
+        missing_parts.append("foundation")
+
+    return {
+        "found": any(k in spec for k in ("wall", "ceiling", "foundation")),
+        "spec": spec,
+        "missing_parts": missing_parts,
+        "evidence": {k: sorted(set(v)) for k, v in evidence.items()},
+        "heating_source": heating_source,
+        "recommended_heat_source_temp": rec_heat_temp,
+        "city": city,
+        "design_outdoor_temp": design_outdoor_temp,
+        "foundation_type": foundation_type,
+    }
+
+
 def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Compute Japanese residential UA, cooling etaAC, Insulation Grade, and window audit from Building IR."""
     params = params or {}
-    city_name, region, winter_out, summer_out = lookup_city_climate(params.get("city"))
+    raw_texts = list(building_ir.get("texts") or [])
+    detected = parse_jww_insulation_specs(raw_texts)
+
+    city_arg = params.get("city") or detected.get("city")
+    city_name, region, winter_out, summer_out = lookup_city_climate(city_arg)
     if params.get("region") is not None:
         region = int(params["region"])
     if params.get("outdoorTempC") is not None:
@@ -400,6 +639,10 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     env = asm.get("envelope") if isinstance(asm, dict) else None
 
     u_spec = dict(params.get("insulation") or {})
+    det_spec = detected.get("spec") or {}
+    for part in ("structure", "wall", "ceiling", "foundation"):
+        if part not in u_spec and part in det_spec:
+            u_spec[part] = det_spec[part]
     u_spec.setdefault("structure", params.get("structure", "軸組"))
     for k in ("u_wall", "u_roof", "u_overhang", "u_foundation"):
         if params.get(k) is not None:
@@ -418,7 +661,6 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     eta_window = float(params.get("windowEtaC", 0.45))
 
     # Scan texts for Japanese sash codes (preferring onPaper texts per sourceFile when available)
-    raw_texts = list(building_ir.get("texts") or [])
     has_on_paper_by_src: dict[str, bool] = {}
     for t in raw_texts:
         src = str(t.get("sourceFile") or "")
@@ -552,4 +794,5 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         },
         "sashes": sashes,
         "diagnostics": diagnostics,
+        "detectedSpecs": detected,
     }

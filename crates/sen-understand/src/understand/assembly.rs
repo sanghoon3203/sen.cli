@@ -198,6 +198,13 @@ fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>, has_habitable:
             }
         }
     }
+    if let Some(fname) = source_file {
+        if let Some((id, kind, ord)) = norm_story_tag(fname) {
+            if !(has_habitable && id == "FND") {
+                return (id, kind, ord, true);
+            }
+        }
+    }
     // Short heading text inside the view
     for &pi in &v.prims {
         if let Shape::Text { text, .. } = &flat.prims[pi].shape {
@@ -207,13 +214,6 @@ fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>, has_habitable:
                         return (id, kind, ord, true);
                     }
                 }
-            }
-        }
-    }
-    if let Some(fname) = source_file {
-        if let Some((id, kind, ord)) = norm_story_tag(fname) {
-            if !(has_habitable && id == "FND") {
-                return (id, kind, ord, true);
             }
         }
     }
@@ -318,6 +318,103 @@ fn covered_len_on_wall(w: &RegisteredWall, refs: &[&RegisteredWall], tol_perp: f
 
 fn shift_box(b: B, dx: f64, dy: f64) -> B {
     [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]
+}
+
+fn is_opening_tag_label(lbl: &str) -> bool {
+    let prefixes = ["AW", "SD", "GD", "PD", "EW", "FD", "W", "D"];
+    for p in prefixes {
+        if let Some(rest) = lbl.strip_prefix(p) {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Find the largest 1D consensus cluster of alignment offsets (within `tol_mm`),
+/// returning `(mean_offset, max_abs_residual, inlier_count)`.
+fn consensus_offset(vals: &[f64], tol_mm: f64) -> Option<(f64, f64, usize)> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, f64, f64, f64)> = None; // (count, neg_spread, mean, max_res)
+    for &anchor in vals {
+        let cluster: Vec<f64> = vals.iter().copied().filter(|&v| (v - anchor).abs() <= tol_mm).collect();
+        let cnt = cluster.len();
+        let lo = cluster.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = cluster.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let spread = hi - lo;
+        let mean = cluster.iter().sum::<f64>() / cnt as f64;
+        let max_res = cluster.iter().map(|v| (v - mean).abs()).fold(0.0f64, f64::max);
+        let better = match best {
+            None => true,
+            Some((bc, b_neg_sp, _, _)) => cnt > bc || (cnt == bc && -spread > b_neg_sp),
+        };
+        if better {
+            best = Some((cnt, -spread, mean, max_res));
+        }
+    }
+    best.map(|(cnt, _, mean, max_res)| (mean, max_res, cnt))
+}
+
+fn indoor_rooms_bbox_reg(rooms: &[RegisteredRoom]) -> Option<B> {
+    let mut b: Option<B> = None;
+    for r in rooms {
+        if r.zone_kind == "exterior" {
+            continue;
+        }
+        b = Some(match b {
+            Some(cur) => union(cur, r.bbox),
+            None => r.bbox,
+        });
+    }
+    b
+}
+
+fn wall_near_box(a: P, b: P, bx: B, pad: f64) -> bool {
+    let min_x = a[0].min(b[0]);
+    let max_x = a[0].max(b[0]);
+    let min_y = a[1].min(b[1]);
+    let max_y = a[1].max(b[1]);
+    max_x >= bx[0] - pad && min_x <= bx[2] + pad && max_y >= bx[1] - pad && min_y <= bx[3] + pad
+}
+
+/// Collapse duplicate parallel/collinear exterior wall segments on the same facade line
+/// (within `perp_tol_mm` transversely and `gap_tol_mm` axially) without merging real setbacks.
+fn merge_collinear_wall_lengths(segs: &[(f64, f64, f64)], perp_tol_mm: f64, gap_tol_mm: f64) -> f64 {
+    if segs.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = segs.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut clusters: Vec<(f64, Vec<(f64, f64)>)> = Vec::new();
+    for (perp, t0, t1) in sorted {
+        let (lo, hi) = (t0.min(t1), t0.max(t1));
+        if hi - lo < 10.0 {
+            continue;
+        }
+        if let Some(last) = clusters.last_mut().filter(|(anchor, _)| (perp - *anchor).abs() <= perp_tol_mm) {
+            last.1.push((lo, hi));
+        } else {
+            clusters.push((perp, vec![(lo, hi)]));
+        }
+    }
+    let mut total = 0.0;
+    for (_, mut ivals) in clusters {
+        ivals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cur = ivals[0];
+        for &(s, e) in &ivals[1..] {
+            if s <= cur.1 + gap_tol_mm {
+                cur.1 = cur.1.max(e);
+            } else {
+                total += cur.1 - cur.0;
+                cur = (s, e);
+            }
+        }
+        total += cur.1 - cur.0;
+    }
+    total
 }
 
 fn box_iou(a: B, b: B) -> f64 {
@@ -508,10 +605,19 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
         .map(|a| (norm_lbl(&a.label), a.pos + datum_offset[1]))
         .collect();
 
+    let datum_rbox = super::prim::bbox(
+        snaps[datum_idx]
+            .plan
+            .rooms
+            .iter()
+            .filter(|r| r.zone_kind != "exterior")
+            .flat_map(|r| [[r.bbox[0], r.bbox[1]], [r.bbox[2], r.bbox[3]]]),
+    );
     let datum_walls_shifted: Vec<(P, P, bool)> = snaps[datum_idx]
         .plan
         .walls
         .iter()
+        .filter(|w| datum_rbox.is_none_or(|rb| wall_near_box(w.a, w.b, rb, 1200.0)))
         .map(|w| {
             (
                 [w.a[0] + datum_offset[0], w.a[1] + datum_offset[1]],
@@ -549,7 +655,7 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                 residual_mm: 0.0,
             }
         } else {
-            // Tier 1: matching explicit 通り芯 labels on X and Y
+            // Tier 1: matching explicit 通り芯 labels on X and Y (with outlier rejection)
             let cur_x: Vec<(String, f64)> = sn
                 .plan
                 .module_grid
@@ -557,6 +663,7 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                 .iter()
                 .filter(|a| a.source == "explicit")
                 .map(|a| (norm_lbl(&a.label), a.pos))
+                .filter(|(l, _)| !is_opening_tag_label(l))
                 .collect();
             let cur_y: Vec<(String, f64)> = sn
                 .plan
@@ -565,31 +672,54 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                 .iter()
                 .filter(|a| a.source == "explicit")
                 .map(|a| (norm_lbl(&a.label), a.pos))
+                .filter(|(l, _)| !is_opening_tag_label(l))
                 .collect();
 
             let mut dx_matches: Vec<f64> = Vec::new();
             for (lbl, dpos) in &datum_axes_x {
+                if is_opening_tag_label(lbl) {
+                    continue;
+                }
                 if let Some((_, cpos)) = cur_x.iter().find(|(cl, _)| cl == lbl) {
                     dx_matches.push(dpos - cpos);
                 }
             }
             let mut dy_matches: Vec<f64> = Vec::new();
             for (lbl, dpos) in &datum_axes_y {
+                if is_opening_tag_label(lbl) {
+                    continue;
+                }
                 if let Some((_, cpos)) = cur_y.iter().find(|(cl, _)| cl == lbl) {
                     dy_matches.push(dpos - cpos);
                 }
             }
 
-            if !dx_matches.is_empty() && !dy_matches.is_empty() {
-                let dx = dx_matches.iter().sum::<f64>() / dx_matches.len() as f64;
-                let dy = dy_matches.iter().sum::<f64>() / dy_matches.len() as f64;
-                let res_x = dx_matches.iter().map(|v| (v - dx).abs()).fold(0.0f64, f64::max);
-                let res_y = dy_matches.iter().map(|v| (v - dy).abs()).fold(0.0f64, f64::max);
+            let grid_consensus = match (
+                consensus_offset(&dx_matches, 80.0),
+                consensus_offset(&dy_matches, 80.0),
+            ) {
+                (Some((dx, res_x, in_x)), Some((dy, res_y, in_y))) => {
+                    let res = res_x.hypot(res_y);
+                    let min_in_x = if dx_matches.len() >= 3 { 2 } else { 1 };
+                    let min_in_y = if dy_matches.len() >= 3 { 2 } else { 1 };
+                    let non_conflicting =
+                        (in_x >= min_in_x && in_y >= min_in_y)
+                        && (in_x + in_y >= 3 || (dx_matches.len() == 1 && dy_matches.len() == 1));
+                    if non_conflicting && res <= 250.0 {
+                        Some((dx, dy, r2(res)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some((dx, dy, residual_mm)) = grid_consensus {
                 RegistrationInfo {
                     offset: [dx, dy],
                     method: "grid-labels",
                     confidence: 0.98,
-                    residual_mm: r2(res_x.hypot(res_y)),
+                    residual_mm,
                 }
             } else {
                 // Tier 2: stairwell / void shaft anchor snapped to half-module
@@ -613,7 +743,20 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                     }
                 } else {
                     // Tier 3: corner-pair scoring against exterior + interior walls snapped to half-module
-                    let cur_wbox = super::prim::bbox(sn.plan.walls.iter().flat_map(|w| [w.a, w.b]))
+                    let cur_rbox = super::prim::bbox(
+                        sn.plan
+                            .rooms
+                            .iter()
+                            .filter(|r| r.zone_kind != "exterior")
+                            .flat_map(|r| [[r.bbox[0], r.bbox[1]], [r.bbox[2], r.bbox[3]]]),
+                    );
+                    let cur_walls_near: Vec<_> = sn
+                        .plan
+                        .walls
+                        .iter()
+                        .filter(|w| cur_rbox.is_none_or(|rb| wall_near_box(w.a, w.b, rb, 1200.0)))
+                        .collect();
+                    let cur_wbox = super::prim::bbox(cur_walls_near.iter().flat_map(|w| [w.a, w.b]))
                         .unwrap_or(sn.view.bbox);
                     let d_corners = [
                         [datum_wbox[0], datum_wbox[1]],
@@ -778,8 +921,19 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             .map(|r| r.area_m2)
             .sum());
 
-        let bbox = super::prim::bbox(walls.iter().flat_map(|w| [w.a, w.b]))
-            .unwrap_or_else(|| shift_box(sn.view.bbox, dx, dy));
+        let rbox = indoor_rooms_bbox_reg(&rooms);
+        let bbox = match rbox {
+            Some(rb) => super::prim::bbox(
+                walls
+                    .iter()
+                    .filter(|w| wall_near_box(w.a, w.b, rb, 1200.0))
+                    .flat_map(|w| [w.a, w.b])
+                    .chain([[rb[0], rb[1]], [rb[2], rb[3]]]),
+            )
+            .unwrap_or(rb),
+            None => super::prim::bbox(walls.iter().flat_map(|w| [w.a, w.b]))
+                .unwrap_or_else(|| shift_box(sn.view.bbox, dx, dy)),
+        };
 
         stories.push(StoryAssembly {
             story_id: sn.story_id.clone(),
@@ -1057,7 +1211,12 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
         let sb = st.bbox;
         let scx = (sb[0] + sb[2]) / 2.0;
         let scy = (sb[1] + sb[3]) / 2.0;
+        let rbox = indoor_rooms_bbox_reg(&st.rooms);
         let mut wall_dir: Vec<&'static str> = vec!["N"; st.walls.len()];
+        let mut segs_by_ori: BTreeMap<&'static str, Vec<(f64, f64, f64)>> = BTreeMap::new();
+        for dir in ["N", "E", "S", "W"] {
+            segs_by_ori.insert(dir, Vec::new());
+        }
 
         for (wi, w) in st.walls.iter().enumerate() {
             if !w.exterior {
@@ -1078,10 +1237,22 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                 "W"
             };
             wall_dir[wi] = ori;
-            let gross = (len / 1000.0) * ch_m;
+            if rbox.is_some_and(|rb| !wall_near_box(w.a, w.b, rb, 1200.0)) {
+                continue;
+            }
+            let seg = if ori == "N" || ori == "S" {
+                (mid[1], w.a[0].min(w.b[0]), w.a[0].max(w.b[0]))
+            } else {
+                (mid[0], w.a[1].min(w.b[1]), w.a[1].max(w.b[1]))
+            };
+            segs_by_ori.get_mut(ori).unwrap().push(seg);
+        }
+
+        for (ori, segs) in segs_by_ori {
+            let merged_len = merge_collinear_wall_lengths(&segs, 220.0, 20.0);
             let e = by_orientation.get_mut(ori).unwrap();
-            e.length_mm += len;
-            e.gross_area_m2 += gross;
+            e.length_mm += merged_len;
+            e.gross_area_m2 += (merged_len / 1000.0) * ch_m;
         }
 
         for o in &st.openings {
@@ -1121,14 +1292,23 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
         let low = stories.iter().find(|s| s.story_id == "1F");
         let high = stories.iter().find(|s| s.story_id == "2F");
         if let (Some(s1), Some(s2)) = (low, high) {
-            let refs_all: Vec<&RegisteredWall> = s1.walls.iter().collect();
-            let refs_ext: Vec<&RegisteredWall> = s1.walls.iter().filter(|w| w.exterior).collect();
+            let s1_rbox = indoor_rooms_bbox_reg(&s1.rooms);
+            let s2_rbox = indoor_rooms_bbox_reg(&s2.rooms);
+            let refs_all: Vec<&RegisteredWall> = s1
+                .walls
+                .iter()
+                .filter(|w| s1_rbox.is_none_or(|rb| wall_near_box(w.a, w.b, rb, 1200.0)))
+                .collect();
+            let refs_ext: Vec<&RegisteredWall> = refs_all.iter().copied().filter(|w| w.exterior).collect();
             let mut total_len = 0.0;
             let mut aligned_len = 0.0;
             let mut total_ext_len = 0.0;
             let mut aligned_ext_len = 0.0;
             let mut unsupported = Vec::new();
             for w in &s2.walls {
+                if s2_rbox.is_some_and(|rb| !wall_near_box(w.a, w.b, rb, 1200.0)) {
+                    continue;
+                }
                 let len = dist(w.a, w.b);
                 if len < 50.0 {
                     continue;
@@ -1348,5 +1528,41 @@ impl BuildingAssembly {
             .with("envelope", env_v)
             .with("structuralCheck", sc_v)
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consensus_offset_rejects_outlier_and_opening_tags() {
+        assert!(is_opening_tag_label("W01"));
+        assert!(is_opening_tag_label("D02"));
+        assert!(!is_opening_tag_label("X1"));
+        assert!(!is_opening_tag_label("Y10"));
+
+        let deltas = [-1118.0, -1118.0, -1118.0, 9000.0];
+        let (mean, res, cnt) = consensus_offset(&deltas, 80.0).unwrap();
+        assert_eq!(cnt, 3);
+        assert!((mean - (-1118.0)).abs() < 1e-6);
+        assert!(res < 1e-6);
+    }
+
+    #[test]
+    fn collinear_wall_dedup_and_near_box_filter() {
+        // Two overlapping exterior bands spaced 150 mm apart on the same wall line (10m total, not 20m)
+        let segs = vec![
+            (0.0, 0.0, 6000.0),
+            (150.0, 2000.0, 10000.0),
+            // Separate stepped facade 910 mm away (4m) -> must NOT merge
+            (910.0, 0.0, 4000.0),
+        ];
+        let merged = merge_collinear_wall_lengths(&segs, 220.0, 20.0);
+        assert!((merged - 14000.0).abs() < 1e-6, "got {merged}");
+
+        let rb = [0.0, 0.0, 10000.0, 8000.0];
+        assert!(wall_near_box([0.0, -300.0], [10000.0, -300.0], rb, 1200.0));
+        assert!(!wall_near_box([0.0, -3000.0], [10000.0, -3000.0], rb, 1200.0));
     }
 }

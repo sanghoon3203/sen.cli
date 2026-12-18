@@ -329,11 +329,15 @@ pub fn views(flat: &Flat, file_name: Option<&str>) -> Views {
                 let f_pad = [f[0] - fw * 0.06, f[1] - fh * 0.06, f[2] + fw * 0.06, f[3] + fh * 0.06];
                 let (on_p, off_p): (Vec<usize>, Vec<usize>) =
                     inside.iter().copied().partition(|&i| super::prim::inside(f_pad, paper_mid(i)));
-                if on_p.len() >= 25 && off_p.len() >= 25 {
+                if on_p.len() >= 15 && off_p.len() >= 25 {
                     let mut pts_on: Vec<P> = on_p.iter().map(|&i| paper_mid(i)).collect();
                     let mut pts_off: Vec<P> = off_p.iter().map(|&i| paper_mid(i)).collect();
                     if let (Some(bon), Some(boff)) = (robust_box(&mut pts_on, 0.0), robust_box(&mut pts_off, 0.0)) {
-                        if box_gap(bon, boff) >= 15.0 || overlap_share(bon, boff) < 0.15 {
+                        let off_far = (boff[2] - f_pad[2])
+                            .max(f_pad[0] - boff[0])
+                            .max(boff[3] - f_pad[3])
+                            .max(f_pad[1] - boff[1]);
+                        if box_gap(bon, boff) >= 15.0 || overlap_share(bon, boff) < 0.15 || off_far >= 80.0 {
                             chunks.extend(split_group(flat, &on_p, scale));
                             chunks.extend(split_group(flat, &off_p, scale));
                         }
