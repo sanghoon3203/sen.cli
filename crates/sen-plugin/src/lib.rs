@@ -140,29 +140,42 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
             final_companions_spec = cs.clone();
         }
 
-        let ops_vec = match resp.get("draftOps") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Arr(a)) => a.clone(),
-            Some(_) => return fail_with("E_PLUGIN_SCHEMA", "draftOps must be an array"),
-        };
-
-        let ops_applied = ops_vec.len();
-        if !ops_vec.is_empty() {
-            let (next_bytes, _) = apply_ops_bytes(&working_bytes, &ops_vec, &format!("sen loop iter {iter}"))?;
+        let mut compose_audit = Value::Null;
+        let ops_applied: usize;
+        if let Some(compose_req @ Value::Obj(_)) = resp.get("composeRequest") {
+            let (next_bytes, creport) =
+                sen_engine::expert::compose_bytes(&working_bytes, file_name.as_deref(), compose_req)?;
             working_bytes = next_bytes;
+            ops_applied = creport.get("opsCount").and_then(Value::as_f64).unwrap_or(0.0) as usize;
+            if let Some(aud) = creport.get("audit") {
+                compose_audit = aud.clone();
+            }
+        } else {
+            let ops_vec = match resp.get("draftOps") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Arr(a)) => a.clone(),
+                Some(_) => return fail_with("E_PLUGIN_SCHEMA", "draftOps must be an array"),
+            };
+
+            ops_applied = ops_vec.len();
+            if !ops_vec.is_empty() {
+                let (next_bytes, _) = apply_ops_bytes(&working_bytes, &ops_vec, &format!("sen loop iter {iter}"))?;
+                working_bytes = next_bytes;
+            }
         }
         let entities = sen_codec::count_entities(&working_bytes)?;
         let post_hash = sha256_hex(&working_bytes);
 
-        iterations_log.push(
-            Obj::new()
-                .with("iteration", iter)
-                .with("opsApplied", ops_applied)
-                .with("entities", entities)
-                .with("workingHash", post_hash)
-                .with("converged", iter_converged)
-                .into(),
-        );
+        let mut iter_obj = Obj::new()
+            .with("iteration", iter)
+            .with("opsApplied", ops_applied)
+            .with("entities", entities)
+            .with("workingHash", post_hash)
+            .with("converged", iter_converged);
+        if !compose_audit.is_null() {
+            iter_obj.set("composeAudit", compose_audit);
+        }
+        iterations_log.push(iter_obj.into());
 
         converged = iter_converged;
         if converged {

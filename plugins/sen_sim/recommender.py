@@ -244,16 +244,19 @@ def _text_op(layer: str, at: list[float], text: str, height: float = 2.8, color:
 
 def _grille_symbol_ops(layer: str, xy: list[float], label: str, color: int) -> list[dict[str, Any]]:
     x, y = float(xy[0]), float(xy[1])
-    hw, hh = 150.0, 90.0
+    hw, hh = 403.5, 82.5
     ops = [
         _line_op(layer, [x - hw, y - hh], [x + hw, y - hh], color, 1),
         _line_op(layer, [x + hw, y - hh], [x + hw, y + hh], color, 1),
         _line_op(layer, [x + hw, y + hh], [x - hw, y + hh], color, 1),
         _line_op(layer, [x - hw, y + hh], [x - hw, y - hh], color, 1),
-        _line_op(layer, [x - hw, y - hh], [x + hw, y + hh], color, 1),
-        _line_op(layer, [x - hw, y + hh], [x + hw, y - hh], color, 1),
-        _text_op(layer, [x - hw, y + hh + 90.0], label, 2.2, color),
     ]
+    ihw, ihh = hw - 25.0, hh - 22.0
+    ops.append(_line_op(layer, [x - ihw, y - ihh], [x + ihw, y - ihh], color, 1))
+    ops.append(_line_op(layer, [x - ihw, y + ihh], [x + ihw, y + ihh], color, 1))
+    for lx in range(-330, 331, 60):
+        ops.append(_line_op(layer, [x + lx, y - ihh], [x + lx, y + ihh], color, 1))
+    ops.append(_text_op(layer, [x - hw, y + hh + 90.0], label, 2.2, color))
     return ops
 
 

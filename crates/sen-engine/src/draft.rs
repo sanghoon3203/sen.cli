@@ -62,6 +62,14 @@ pub fn command_ops(cmd: &str, doc: &Document, params: &Obj, input_name: &str) ->
             let (ops, info) = line_hatch::line_hatch_ops(doc, params)?;
             Ok((ops, Some(info)))
         }
+        "expert.compose" => {
+            let (ops, report) = crate::expert::compose_ops(&doc.doc, Some(input_name), &Value::Obj(params.clone()))?;
+            let info = match report {
+                Value::Obj(o) => Some(o),
+                _ => None,
+            };
+            Ok((ops, info))
+        }
         "pen.recolor" => {
             let integer = |k| params.get(k).and_then(Value::as_f64).filter(|n| n.is_finite() && n.fract() == 0.0);
             let (Some(from), Some(to)) = (integer("from"), integer("to")) else {

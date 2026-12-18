@@ -32,6 +32,23 @@ fn tool(name: &str, description: &str, input: Obj) -> Value {
 fn tools() -> Value {
     vec![
         tool(
+            "sen_compose",
+            "Draft complete, human-readable residential CAD equipment, solid arrowheads, multi-head leaders, and exterior legend callouts from a rough prompt or auto-plan.",
+            schema(
+                Obj::new()
+                    .with("file", ty("string"))
+                    .with("out", ty("string"))
+                    .with("prompt", ty("string"))
+                    .with("builder", ty("string"))
+                    .with("items", ty("array"))
+                    .with("flows", ty("array"))
+                    .with("auto", ty("boolean"))
+                    .with("includeLegend", ty("boolean"))
+                    .with("svgOut", ty("string")),
+                &["file", "out"],
+            ),
+        ),
+        tool(
             "sen_diff",
             "Diff a before/after CAD pair (.jww/.jwc) or audit overlay readability ergonomics on a single completed sheet.",
             schema(
@@ -129,6 +146,12 @@ fn req_str<'a>(v: &'a Value, key: &str) -> R<&'a str> {
 
 fn call_tool(name: Option<&str>, input: &Value) -> R<Value> {
     match name {
+        Some("sen_compose") => {
+            let file = req_str(input, "file")?;
+            let out = req_str(input, "out")?;
+            let svg = input.get("svgOut").and_then(Value::as_str);
+            sen_engine::expert::compose_file(file, out, input, svg)
+        }
         Some("sen_diff") => {
             let file = req_str(input, "file")?;
             let overlay = matches!(input.get("overlay"), Some(Value::Bool(true)));

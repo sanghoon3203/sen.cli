@@ -187,8 +187,12 @@ pub fn build_building_ir_with_extras(
             if !gscale.is_finite() || (gscale - plan_scale).abs() > 1e-3 {
                 continue;
             }
-            let min_l = if g == plan_group { 8 } else { 0 };
-            for l in min_l..16 {
+            let layers_order: &[usize] = if g == plan_group {
+                &[13, 14, 15, 8, 9, 10, 11, 12]
+            } else {
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            };
+            for &l in layers_order {
                 let lid = format!("{:X}:{:X}", g, l);
                 let cnt = counts_by_layer.get(&lid).copied().unwrap_or(0);
                 let prot = doc.header.layer_protect(g, l);

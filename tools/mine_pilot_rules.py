@@ -24,6 +24,7 @@ SEN_BIN = REPO_ROOT / "target" / "release" / "sen"
 CORPUS_ROOT = Path("/Users/kimsanghoon/Library/CloudStorage/GoogleDrive-kim@baqool.jp/공유 드라이브/BAQOOL")
 OUT_LOCAL = REPO_ROOT / ".local_corpus"
 OUT_PROFILE = REPO_ROOT / "profiles" / "learned_drafting_rules.json"
+OUT_EMBEDDED_GRAMMAR = REPO_ROOT / "crates" / "sen-engine" / "assets" / "drafting-grammar.json"
 
 
 def _safe_write_text(path: Path, content: str) -> None:
@@ -162,6 +163,13 @@ def _aggregate_builder_profile(builder_name: str, recs: list[dict[str, Any]]) ->
     overlay_counts: list[int] = []
     solid_counts: list[int] = []
     block_counts: list[int] = []
+    slotted_total = 0
+    hatched_sq_total = 0
+    circ_vents_total = 0
+    solid_arrow_lens: list[float] = []
+    solid_arrow_wids: list[float] = []
+    framed_rates: list[float] = []
+    wall_parallel_pcts: list[float] = []
 
     for r in recs:
         if r.get("overlayStrategy"):
@@ -213,6 +221,23 @@ def _aggregate_builder_profile(builder_name: str, recs: list[dict[str, Any]]) ->
         for cat in sym.get("equipmentCategories") or []:
             equip_cats[cat] += 1
 
+        gr = erg.get("grammar") or {}
+        sm = gr.get("symbolMotifs") or {}
+        slotted_total += int(sm.get("slottedGrilles", 0))
+        hatched_sq_total += int(sm.get("hatchedSquares", 0))
+        circ_vents_total += int(sm.get("circularDuctVents", 0))
+        sa = gr.get("solidArrowheads") or {}
+        if sa.get("medianLengthMm") is not None:
+            solid_arrow_lens.append(float(sa["medianLengthMm"]))
+        if sa.get("medianWidthMm") is not None:
+            solid_arrow_wids.append(float(sa["medianWidthMm"]))
+        fc = gr.get("framedCallouts") or {}
+        if int(fc.get("totalCallouts", 0)) > 0:
+            framed_rates.append(float(fc.get("rate", 0.0)))
+        wa = gr.get("wallAlignment") or {}
+        if int(wa.get("measuredCount", 0)) > 0:
+            wall_parallel_pcts.append(float(wa.get("parallelPct", 0.0)))
+
     def med(xs: list[float]) -> float | None:
         return round(statistics.median(xs), 2) if xs else None
 
@@ -257,6 +282,17 @@ def _aggregate_builder_profile(builder_name: str, recs: list[dict[str, Any]]) ->
             "sheetsUsingSolidArrowheads": sum(1 for x in solid_counts if x > 0),
             "sheetsUsingJwwBlocks": sum(1 for x in block_counts if x > 0),
             "equipmentCategoriesObserved": dict(equip_cats.most_common(12)),
+            "symbolMotifsTotal": {
+                "slottedGrilles": slotted_total,
+                "hatchedSquares": hatched_sq_total,
+                "circularDuctVents": circ_vents_total,
+            },
+            "solidArrowheadMedianMm": {
+                "length": med(solid_arrow_lens),
+                "width": med(solid_arrow_wids),
+            },
+            "framedCalloutRate": mean(framed_rates),
+            "wallParallelAlignmentPct": mean(wall_parallel_pcts),
         },
     }
 
@@ -337,8 +373,10 @@ def main() -> None:
     }
 
     _safe_write_text(OUT_LOCAL / "pilot_50_records.json", json.dumps(records, ensure_ascii=False, indent=2))
-    _safe_write_text(OUT_PROFILE, json.dumps(learned_db, ensure_ascii=False, indent=2))
-    print(f"Completed pilot in {learned_db['corpusStats']['elapsedSec']}s! Saved {OUT_PROFILE}")
+    payload = json.dumps(learned_db, ensure_ascii=False, indent=2)
+    _safe_write_text(OUT_PROFILE, payload)
+    _safe_write_text(OUT_EMBEDDED_GRAMMAR, payload)
+    print(f"Completed pilot in {learned_db['corpusStats']['elapsedSec']}s! Saved {OUT_PROFILE} and synced {OUT_EMBEDDED_GRAMMAR}")
 
 
 if __name__ == "__main__":

@@ -1253,3 +1253,193 @@ fn e2e_sen_diff_pair_overlay_and_overlay_target_routing() {
     assert_ne!(v_lay, "0:5");
     assert_ne!(v_lay, "0:6");
 }
+
+#[test]
+fn e2e_patch_v2_solid_jww_and_jwc_roundtrip() {
+    let blank = blank_jww(700, 50.0);
+    let solid_op = Obj::new()
+        .with("op", "add")
+        .with("tempId", Value::Null)
+        .with(
+            "entity",
+            Obj::new()
+                .with("kind", "solid")
+                .with("layer", "0:D")
+                .with(
+                    "points",
+                    Value::Arr(vec![
+                        Value::Arr(vec![1000.0.into(), 1000.0.into()]),
+                        Value::Arr(vec![910.0.into(), 975.0.into()]),
+                        Value::Arr(vec![910.0.into(), 1025.0.into()]),
+                    ]),
+                )
+                .with(
+                    "pen",
+                    Obj::new()
+                        .with("color", 2)
+                        .with("style", 1)
+                        .with("width", Value::Null),
+                ),
+        )
+        .into();
+
+    let (jww_bytes, cnt) = apply_ops_bytes(&blank, &[solid_op], "add solid triangle").unwrap();
+    assert_eq!(cnt, 1);
+    let dec = sen_codec::decode(&jww_bytes, None).unwrap();
+    assert_eq!(dec.entities.len(), 1);
+    assert_eq!(dec.entities[0].cls(), sen_codec::record::Cls::Solid);
+
+    // Export to .jwc converts solid boundary edges deterministically without panic
+    let jwc_bytes = sen_codec::jwc::encode_jww_for_target(&jww_bytes, "out_solid.jwc").unwrap();
+    assert!(jwc_bytes.starts_with(b"jw_cad(c)data"));
+    let dec_jwc = sen_codec::jwc::normalize_to_jww_cow(&jwc_bytes).unwrap();
+    assert!(sen_codec::count_entities(&dec_jwc).unwrap() >= 3);
+}
+
+#[test]
+fn e2e_expert_compose_vague_korean_prompt_and_auto_gates() {
+    use sen_engine::expert::compose_file;
+
+    let dir = std::env::temp_dir().join("sen_expert_compose_e2e");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let src = dir.join("house_plan.jww");
+    std::fs::write(&src, make_two_room_plan_jww()).unwrap();
+
+    // 1. Rough/vague Korean prompt + auto completion
+    let out1 = dir.join("composed_ko.jww");
+    let svg1 = dir.join("composed_ko.svg");
+    let req1 = Obj::new()
+        .with("prompt", "거실 창가에 바닥가라리 2개 화장실 배기팬 현관 리탄 환기계획도 그려줘")
+        .into();
+    let rep1 = compose_file(src.to_str().unwrap(), out1.to_str().unwrap(), &req1, Some(svg1.to_str().unwrap())).unwrap();
+    assert_eq!(rep1.get("schema").and_then(Value::as_str), Some("sen-compose/1"));
+    assert_eq!(rep1.get("autoCompleted"), Some(&Value::Bool(true)));
+    let aud1 = rep1.get("audit").unwrap();
+    assert_eq!(aud1.get("passed"), Some(&Value::Bool(true)), "audit1 failed: {aud1:?}");
+    assert_eq!(aud1.get("leaderCrossingCount").and_then(Value::as_f64), Some(0.0));
+    assert_eq!(aud1.get("doorSwingInterferenceCount").and_then(Value::as_f64), Some(0.0));
+    assert_eq!(aud1.get("coreLayerUntouched"), Some(&Value::Bool(true)));
+    assert!(aud1.get("leaderOrtho45Pct").and_then(Value::as_f64).unwrap_or(0.0) >= 85.0);
+    assert!(svg1.exists() && std::fs::read_to_string(&svg1).unwrap().contains("<svg"));
+
+    // Multi-head branched callout grouping check + native CDataSolid arrowheads written
+    let groups1 = rep1.get("calloutGroups").and_then(Value::as_arr).unwrap();
+    assert!(
+        groups1.iter().any(|g| g.get("anchorCount").and_then(Value::as_f64).unwrap_or(0.0) >= 2.0),
+        "expected multi-head callout group with >= 2 anchors: {groups1:?}"
+    );
+    let out_bytes = std::fs::read(&out1).unwrap();
+    let dec = sen_codec::decode(&out_bytes, None).unwrap();
+    assert!(
+        dec.entities.iter().any(|e| e.cls() == sen_codec::record::Cls::Solid),
+        "expected native CDataSolid arrowheads in composed output"
+    );
+
+    // 2. CLI `sen compose` + zero-prompt pure auto mode
+    let out2 = dir.join("composed_cli.jww");
+    let exe = env!("CARGO_BIN_EXE_sen");
+    let cp = std::process::Command::new(exe)
+        .args(["compose", src.to_str().unwrap(), "--out", out2.to_str().unwrap(), "--builder", "hoei"])
+        .output()
+        .unwrap();
+    assert!(cp.status.success(), "CLI sen compose failed: {}", String::from_utf8_lossy(&cp.stderr));
+    let cli_json = sen_core::json::parse(&String::from_utf8_lossy(&cp.stdout)).unwrap();
+    assert_eq!(cli_json.get("builderStyle").and_then(Value::as_str), Some("豊栄建設"));
+    assert_eq!(cli_json.get("audit").and_then(|a| a.get("passed")), Some(&Value::Bool(true)));
+
+    // 3. MCP `sen_compose` tool invocation
+    let out3 = dir.join("composed_mcp.jww");
+    let mcp_req = format!(
+        "{}\n{}\n",
+        Value::from(
+            Obj::new()
+                .with("jsonrpc", "2.0")
+                .with("id", 1)
+                .with("method", "initialize")
+                .with("params", Obj::new()),
+        )
+        .stringify(),
+        Value::from(
+            Obj::new()
+                .with("jsonrpc", "2.0")
+                .with("id", 2)
+                .with("method", "tools/call")
+                .with(
+                    "params",
+                    Obj::new()
+                        .with("name", "sen_compose")
+                        .with(
+                            "arguments",
+                            Obj::new()
+                                .with("file", src.to_str().unwrap())
+                                .with("out", out3.to_str().unwrap())
+                                .with("prompt", "LDK 床ガラリ 2箇所"),
+                        ),
+                ),
+        )
+        .stringify()
+    );
+    let mut child = std::process::Command::new(exe)
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(mcp_req.as_bytes()).unwrap();
+    let mcp_out = child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let mcp_txt = String::from_utf8_lossy(&mcp_out.stdout);
+    assert!(mcp_txt.contains("sen-compose/1") && out3.exists(), "MCP output: {mcp_txt}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_diff_grammar_extraction() {
+    use sen_understand::diff::diff_pair;
+    let before = make_two_room_plan_jww();
+    // Draw a slotted grille + solid arrowhead on 0:D
+    let after_ops = vec![
+        line_op("0:D", [1000.0, 500.0], [1800.0, 500.0]),
+        line_op("0:D", [1800.0, 500.0], [1800.0, 665.0]),
+        line_op("0:D", [1800.0, 665.0], [1000.0, 665.0]),
+        line_op("0:D", [1000.0, 665.0], [1000.0, 500.0]),
+        line_op("0:D", [1200.0, 520.0], [1200.0, 645.0]),
+        line_op("0:D", [1400.0, 520.0], [1400.0, 645.0]),
+        line_op("0:D", [1600.0, 520.0], [1600.0, 645.0]),
+        Obj::new()
+            .with("op", "add")
+            .with("tempId", Value::Null)
+            .with(
+                "entity",
+                Obj::new()
+                    .with("kind", "solid")
+                    .with("layer", "0:D")
+                    .with(
+                        "points",
+                        Value::Arr(vec![
+                            Value::Arr(vec![1400.0.into(), 580.0.into()]),
+                            Value::Arr(vec![1480.0.into(), 605.0.into()]),
+                            Value::Arr(vec![1480.0.into(), 555.0.into()]),
+                        ]),
+                    )
+                    .with("pen", Obj::new().with("color", 2).with("style", 1).with("width", Value::Null)),
+            )
+            .into(),
+        text_op("0:D", [9000.0, 580.0], "床ガラリ：W165*L807"),
+    ];
+    let (after, _) = apply_ops_bytes(&before, &after_ops, "grammar motif test").unwrap();
+    let res = diff_pair(&before, &after, Some("b.jww"), Some("a.jww")).unwrap();
+    let gr = res.get("ergonomics").and_then(|e| e.get("grammar")).unwrap();
+    assert!(
+        gr.get("symbolMotifs").and_then(|m| m.get("slottedGrilles")).and_then(Value::as_f64).unwrap_or(0.0) >= 1.0,
+        "expected >=1 slottedGrille motif in grammar: {gr:?}"
+    );
+    assert_eq!(
+        gr.get("solidArrowheads").and_then(|s| s.get("count")).and_then(Value::as_f64),
+        Some(1.0)
+    );
+}

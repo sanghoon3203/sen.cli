@@ -27,6 +27,8 @@ const VALUES: &[&str] = &[
     "--report",
     "--max-iter",
     "--extra",
+    "--prompt",
+    "--builder",
 ];
 
 #[derive(Debug, Default)]
@@ -139,6 +141,7 @@ fn help_json() -> Value {
                 "draft <file.jww|file.jwc> --out <new.jww|new.jwc> --cmd <patch|jw|hatch.insulation|hatch.lines|pen.recolor> [--params <json|@file>]".into(),
                 "companion <file.jww|file.jwc> --out <new.jww|new.jwc> [--extra <file.jww|file.jwc>]... [--mode <clone|blank|overlay>] [--extract-base] [--title <text>] [--ops <json|@file>]".into(),
                 "loop <file.jww|file.jwc> --plugin <cmd> [--extra <file.jww|file.jwc>]... [--out <new.jww|new.jwc>] [--companion-dir <dir>] [--report <report.json>] [--params <json|@file>] [--max-iter <N>]".into(),
+                "compose <file.jww|file.jwc> --out <new.jww|new.jwc> [--prompt <text>] [--builder <name>] [--data <json|@file>] [--svg <out.svg>]".into(),
                 "diff <before.jww|jwc> <after.jww|jwc> | diff --overlay <file.jww|jwc>".into(),
                 "mcp".into(),
                 "version".into(),
@@ -231,6 +234,24 @@ pub fn cmd_query(subcmd: &str, file: &str, args: &Obj) -> R<Value> {
     query::read_local(&bytes, subcmd, args)
 }
 
+pub fn cmd_compose(
+    file: &str,
+    out: &str,
+    prompt: Option<&str>,
+    builder: Option<&str>,
+    data: &Obj,
+    svg_out: Option<&str>,
+) -> R<Value> {
+    let mut req = data.clone();
+    if let Some(p) = prompt {
+        req.set("prompt", p);
+    }
+    if let Some(b) = builder {
+        req.set("builder", b);
+    }
+    sen_engine::expert::compose_file(file, out, &req.into(), svg_out)
+}
+
 pub fn main_argv(argv: &[String]) -> R<Value> {
     if argv.first().map(String::as_str) == Some("mcp") {
         crate::mcp::serve();
@@ -286,6 +307,23 @@ pub fn main_argv(argv: &[String]) -> R<Value> {
                 return fail("E_CLI_USAGE");
             }
             draft_file(&a.pos[0], &a.steps, a.value("--out"))
+        }
+        Some("compose") => {
+            if a.pos.len() != 1 {
+                return fail("E_CLI_USAGE");
+            }
+            let Some(out) = a.value("--out") else {
+                return fail("E_CLI_USAGE");
+            };
+            let data = parse_data_obj(a.value("--data"))?;
+            cmd_compose(
+                &a.pos[0],
+                out,
+                a.value("--prompt"),
+                a.value("--builder"),
+                &data,
+                a.value("--svg"),
+            )
         }
         Some("companion") => {
             if a.pos.len() != 1 {

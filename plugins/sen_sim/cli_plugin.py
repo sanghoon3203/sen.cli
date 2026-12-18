@@ -81,9 +81,10 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     recs = recommend_grilles(model, winter_base or solve_scenario(model, "heating", {}, params), summer_base)
 
     texts = [str(t.get("text") or "") for t in (building_ir.get("texts") or [])]
-    committed_grilles = [t for t in texts if "[床ガラリ-" in t]
+    committed_grilles = [t for t in texts if "[床ガラリ-" in t or "床ガラリ：" in t or "床ガラリ:" in t]
 
     draft_ops: list[dict[str, Any]] = []
+    compose_req: dict[str, Any] | None = None
     companion_sheets: list[dict[str, Any]] = []
     diagnostics = list(uval.get("diagnostics") or [])
 
@@ -111,6 +112,36 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
         if iteration == 1 and not committed_grilles and d_ops:
             converged = False
             draft_ops = d_ops
+            comp_items: list[dict[str, Any]] = []
+            for rrec in recs.get("rooms", []):
+                if target_story is not None and rrec.get("story") != target_story:
+                    continue
+                rref = rrec["roomRef"]
+                opt_letter = (
+                    apply_option.get(rref, apply_option.get("default", "A"))
+                    if isinstance(apply_option, dict)
+                    else str(apply_option).upper()
+                )
+                picked = next((o for o in rrec.get("options", []) if o["option"] == opt_letter), None)
+                if picked is None and rrec.get("options"):
+                    picked = rrec["options"][0]
+                if picked is None:
+                    continue
+                st_off = story_offsets.get(rrec["story"], story_offsets.get("1F") or [0.0, 0.0])
+                xy_local = [float(picked["xy"][0]) - float(st_off[0]), float(picked["xy"][1]) - float(st_off[1])]
+                w_sub = picked.get("winter") or {}
+                comp_items.append({
+                    "kind": "floor_grille",
+                    "room": rrec.get("roomName") or rref,
+                    "preferredXy": xy_local,
+                    "spec": "床ガラリ：W165*L807(城東テクノYV-15079)",
+                    "note": f"※{opt_letter}案 居住域{w_sub.get('coreLowerTempC', 21.0)}℃/窓際{w_sub.get('perimeterTempC', 20.0)}℃",
+                })
+            if comp_items:
+                compose_req = {
+                    "includeLegend": True,
+                    "items": comp_items,
+                }
             diagnostics.append({"level": "info", "message": f"Stage 2 Pass 1: 選択案({apply_option})の床ガラリを {len(d_ops)} ops で作図中"})
         else:
             converged = True
@@ -153,7 +184,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             review_gate,
         )
 
-    return {
+    resp: dict[str, Any] = {
         "schema": "sen-plugin-response/1",
         "converged": converged,
         "results": {
@@ -172,6 +203,9 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
         "companionSheets": companion_sheets,
         "diagnostics": diagnostics,
     }
+    if compose_req is not None:
+        resp["composeRequest"] = compose_req
+    return resp
 
 
 def main() -> None:

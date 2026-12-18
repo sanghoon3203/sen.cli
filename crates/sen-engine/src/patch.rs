@@ -22,9 +22,10 @@ pub enum NewEnt {
     Text { layer: String, at: Pt, text: String, height: Option<f64>, width: Option<f64>, spacing: Option<f64>, angle: Option<f64>, style: Option<i64>, color: Option<i64> },
     Arc { layer: String, center: Pt, radius: f64, start_angle: f64, sweep_angle: f64, flatness: Option<f64>, tilt: Option<f64>, pen: Pen },
     Point { layer: String, at: Pt, pen: Pen },
+    Solid { layer: String, points: [Pt; 4], pen: Pen },
 }
 impl NewEnt {
-    pub fn layer(&self) -> &str { match self { NewEnt::Line { layer, .. } | NewEnt::Text { layer, .. } | NewEnt::Arc { layer, .. } | NewEnt::Point { layer, .. } => layer } }
+    pub fn layer(&self) -> &str { match self { NewEnt::Line { layer, .. } | NewEnt::Text { layer, .. } | NewEnt::Arc { layer, .. } | NewEnt::Point { layer, .. } | NewEnt::Solid { layer, .. } => layer } }
     pub fn is_text(&self) -> bool { matches!(self, NewEnt::Text { .. }) }
 }
 
@@ -106,6 +107,7 @@ fn check_entity(e: &Value, at: &str, has_layer: &dyn Fn(&str) -> bool) -> R<NewE
         "text" => &["kind", "layer", "at", "text", "height", "width", "spacing", "angle", "style", "color"],
         "arc" => &["kind", "layer", "center", "radius", "startAngle", "sweepAngle", "flatness", "tilt", "pen"],
         "point" => &["kind", "layer", "at", "pen"],
+        "solid" => &["kind", "layer", "points", "pen"],
         _ => return fail_with("E_PATCH_SCHEMA", format!("{at}.kind")),
     };
     if !keys_are(e, keys) { return fail_with("E_PATCH_SCHEMA", format!("{at}.kind")); }
@@ -140,6 +142,25 @@ fn check_entity(e: &Value, at: &str, has_layer: &dyn Fn(&str) -> bool) -> R<NewE
             let flatness = opt_num(e.get("flatness"), |v| v > 0.0 && v <= 1000.0).map_err(|_| value())?;
             let tilt = opt_num(e.get("tilt"), |_| true).map_err(|_| value())?;
             Ok(NewEnt::Arc { layer, center, radius, start_angle: sa, sweep_angle: sw, flatness, tilt, pen: check_pen(e.get("pen"), at)? })
+        }
+        "solid" => {
+            let Some(arr) = e.get("points").and_then(Value::as_arr) else { return Err(value()) };
+            if arr.len() != 3 && arr.len() != 4 { return Err(value()); }
+            let mut pts = [[0.0, 0.0]; 4];
+            for (idx, v) in arr.iter().enumerate() {
+                pts[idx] = point(Some(v)).ok_or_else(value)?;
+            }
+            if arr.len() == 3 {
+                pts[3] = pts[2];
+            }
+            if pts.iter().all(|p| *p == pts[0]) {
+                return Err(value());
+            }
+            let pen = check_pen(e.get("pen"), at)?;
+            if pen.color == Some(10) {
+                return fail_with("E_PATCH_VALUE", format!("{at}.pen.color"));
+            }
+            Ok(NewEnt::Solid { layer, points: pts, pen })
         }
         _ => {
             let Some(p) = point(e.get("at")) else { return Err(value()) };

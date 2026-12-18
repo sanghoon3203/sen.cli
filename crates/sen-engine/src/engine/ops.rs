@@ -3,7 +3,7 @@
 
 use sen_codec::archive::{encode_cp932, JStr};
 use sen_codec::header::Header;
-use sen_codec::record::{Base, Cls, Enko, Moji, Rec, Sen, Ten};
+use sen_codec::record::{Base, Cls, Enko, Moji, Rec, Sen, Solid, Ten};
 use sen_core::error::{fail_with, Fail, R};
 use crate::patch::{ModSet, NewEnt, Pen, Pt};
 
@@ -203,6 +203,21 @@ pub fn make(version: u32, h: &Header, entity: &NewEnt, id: &str, font: &str) -> 
                 kankaku: pick(*spacing, "m_adMojiD", "m_dMojiKankaku"), degrees: angle.unwrap_or(0.0), font: JStr::new(font), text: JStr::new(text.as_str()) };
             update_text_end(&mut m);
             Rec::Moji(m)
+        }
+        NewEnt::Solid { layer, points, pen } => {
+            if pen.color == Some(10) { return fail_with("E_CODEC_PEN", "solid color 10"); }
+            let b = base(version, layer, pen.color, pen.style, pen.width)?;
+            let s = scale_of(h, b.glayer)?;
+            Rec::Solid(Solid {
+                b,
+                p: [
+                    [points[0][0] / s, points[0][1] / s],
+                    [points[1][0] / s, points[1][1] / s],
+                    [points[2][0] / s, points[2][1] / s],
+                    [points[3][0] / s, points[3][1] / s],
+                ],
+                color: None,
+            })
         }
     };
     check_finite(&rec, None, id)?;

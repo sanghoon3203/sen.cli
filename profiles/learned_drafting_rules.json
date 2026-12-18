@@ -4,7 +4,7 @@
     "pilotTargetDrawings": 50,
     "decodedSucceeded": 50,
     "decodedFailed": 0,
-    "elapsedSec": 12.76,
+    "elapsedSec": 12.68,
     "buildersSampled": {
       "豊栄建設": 28,
       "ロゴスホーム": 22
@@ -119,7 +119,18 @@
         "vent_grille": 47,
         "furring_wall": 46,
         "pipe_fan": 19
-      }
+      },
+      "symbolMotifsTotal": {
+        "slottedGrilles": 1271,
+        "hatchedSquares": 293,
+        "circularDuctVents": 2392
+      },
+      "solidArrowheadMedianMm": {
+        "length": 92.4,
+        "width": 47.2
+      },
+      "framedCalloutRate": 0.83,
+      "wallParallelAlignmentPct": 63.81
     }
   },
   "builders": {
@@ -227,7 +238,18 @@
           "vent_grille": 27,
           "furring_wall": 26,
           "pipe_fan": 4
-        }
+        },
+        "symbolMotifsTotal": {
+          "slottedGrilles": 465,
+          "hatchedSquares": 112,
+          "circularDuctVents": 1106
+        },
+        "solidArrowheadMedianMm": {
+          "length": 115.7,
+          "width": 56.6
+        },
+        "framedCalloutRate": 0.8,
+        "wallParallelAlignmentPct": 61.22
       }
     },
     "ロゴスホーム": {
@@ -339,7 +361,18 @@
           "supply_vent": 20,
           "vent_grille": 20,
           "pipe_fan": 15
-        }
+        },
+        "symbolMotifsTotal": {
+          "slottedGrilles": 806,
+          "hatchedSquares": 181,
+          "circularDuctVents": 1286
+        },
+        "solidArrowheadMedianMm": {
+          "length": 72.2,
+          "width": 23.3
+        },
+        "framedCalloutRate": 0.87,
+        "wallParallelAlignmentPct": 69.38
       }
     }
   },

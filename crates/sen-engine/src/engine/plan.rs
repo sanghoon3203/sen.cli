@@ -220,6 +220,21 @@ impl Planner<'_> {
                 set_text_end(&mut p);
                 Ok(("JwwMoji", p, true))
             }
+            NewEnt::Solid { points, pen, .. } => {
+                if pen.color == Some(10) { return fail_with("E_JWW_PEN_COLOR", "solid color 10"); }
+                let mut p = base(layer, pen)?;
+                let pts = [
+                    xy(&points[0], "solid.points")?,
+                    xy(&points[1], "solid.points")?,
+                    xy(&points[2], "solid.points")?,
+                    xy(&points[3], "solid.points")?,
+                ];
+                p.setn("m_start_x", pts[0][0]); p.setn("m_start_y", pts[0][1]);
+                p.setn("m_end_x", pts[1][0]); p.setn("m_end_y", pts[1][1]);
+                p.setn("m_DPoint2_x", pts[2][0]); p.setn("m_DPoint2_y", pts[2][1]);
+                p.setn("m_DPoint3_x", pts[3][0]); p.setn("m_DPoint3_y", pts[3][1]);
+                Ok(("JwwSolid", p, false))
+            }
         }
     }
 

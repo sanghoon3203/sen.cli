@@ -154,6 +154,315 @@ fn box_overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
 }
 
+struct GeomPrim {
+    bbox: [f64; 4],
+    is_line: bool,
+    ang_deg: Option<f64>,
+    len_mm: f64,
+    is_diag45: bool,
+}
+
+fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+fn extract_grammar(
+    doc: &Doc,
+    overlay_indices: &[usize],
+    recognized_walls: &[([f64; 2], [f64; 2])],
+    plan_model_box: Option<[f64; 4]>,
+) -> Value {
+    let mut prims: Vec<GeomPrim> = Vec::new();
+    let mut circ_vents = 0usize;
+    let mut solid_lens: Vec<f64> = Vec::new();
+    let mut solid_wids: Vec<f64> = Vec::new();
+    let mut h_lines: Vec<([f64; 4], f64)> = Vec::new();
+    let mut callout_boxes: Vec<[f64; 4]> = Vec::new();
+
+    for &idx in overlay_indices {
+        let e = &doc.entities[idx];
+        let b = e.rec.base();
+        let sc = clean_layer_scale(doc, b.glayer as u8);
+        match &e.rec {
+            Rec::Sen(s) => {
+                if !s.start.iter().chain(&s.end).all(|v| v.is_finite() && (v * sc).abs() <= 1e7) {
+                    continue;
+                }
+                let ax = s.start[0] * sc;
+                let ay = s.start[1] * sc;
+                let bx = s.end[0] * sc;
+                let by = s.end[1] * sc;
+                let dx = bx - ax;
+                let dy = by - ay;
+                let len = dx.hypot(dy);
+                if len < 1.0 {
+                    continue;
+                }
+                let bb = [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)];
+                if dy.abs() <= 3.0 && dx.abs() >= 150.0 {
+                    h_lines.push((bb, (ay + by) * 0.5));
+                }
+                if len > 2000.0 {
+                    continue;
+                }
+                let deg = ((dy.atan2(dx).to_degrees()) % 180.0 + 180.0) % 180.0;
+                let d45 = (deg - 45.0).abs() <= 5.0 || (deg - 135.0).abs() <= 5.0;
+                prims.push(GeomPrim {
+                    bbox: bb,
+                    is_line: true,
+                    ang_deg: Some(deg),
+                    len_mm: len,
+                    is_diag45: d45,
+                });
+            }
+            Rec::Enko(a) => {
+                if !a.center.iter().all(|v| v.is_finite() && (v * sc).abs() <= 1e7) || !a.radius.is_finite() {
+                    continue;
+                }
+                let r = (a.radius * sc).abs();
+                if r <= 0.5 || r > 500.0 {
+                    continue;
+                }
+                let cx = a.center[0] * sc;
+                let cy = a.center[1] * sc;
+                let full = a.full != 0 || (a.sweep.abs() - std::f64::consts::TAU).abs() < 0.15;
+                if full && (35.0..=120.0).contains(&r) {
+                    circ_vents += 1;
+                }
+                prims.push(GeomPrim {
+                    bbox: [cx - r, cy - r, cx + r, cy + r],
+                    is_line: false,
+                    ang_deg: None,
+                    len_mm: 0.0,
+                    is_diag45: false,
+                });
+            }
+            Rec::Solid(s) => {
+                if !s.p.iter().flat_map(|q| q.iter()).all(|v| v.is_finite() && (v * sc).abs() <= 1e7) {
+                    continue;
+                }
+                let xs = s.p.iter().map(|q| q[0] * sc);
+                let ys = s.p.iter().map(|q| q[1] * sc);
+                let bb = [
+                    xs.clone().fold(f64::INFINITY, f64::min),
+                    ys.clone().fold(f64::INFINITY, f64::min),
+                    xs.fold(f64::NEG_INFINITY, f64::max),
+                    ys.fold(f64::NEG_INFINITY, f64::max),
+                ];
+                let w = bb[2] - bb[0];
+                let h = bb[3] - bb[1];
+                let major = w.max(h);
+                let minor = w.min(h);
+                if (10.0..=300.0).contains(&major) {
+                    solid_lens.push(major);
+                    solid_wids.push(minor);
+                }
+                if major <= 400.0 {
+                    prims.push(GeomPrim {
+                        bbox: bb,
+                        is_line: false,
+                        ang_deg: None,
+                        len_mm: 0.0,
+                        is_diag45: false,
+                    });
+                }
+            }
+            Rec::Moji(m) => {
+                let txt = prim::fold(&m.text.text);
+                if !txt.starts_with('※') && !txt.starts_with('*') && txt.chars().count() >= 4 {
+                    if let Some(bb) = moji_bbox_mm(m, sc) {
+                        callout_boxes.push(bb);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // O(N) grid-accelerated connected component clustering with 25mm padding
+    let n = prims.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    let pad = 25.0;
+    let cell = 100.0;
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, p) in prims.iter().enumerate() {
+        let ix0 = ((p.bbox[0] - pad) / cell).floor() as i64;
+        let ix1 = ((p.bbox[2] + pad) / cell).floor() as i64;
+        let iy0 = ((p.bbox[1] - pad) / cell).floor() as i64;
+        let iy1 = ((p.bbox[3] + pad) / cell).floor() as i64;
+        if (ix1 - ix0 + 1) * (iy1 - iy0 + 1) > 64 {
+            continue;
+        }
+        for ix in ix0..=ix1 {
+            for iy in iy0..=iy1 {
+                let bucket = grid.entry((ix, iy)).or_default();
+                for &j in bucket.iter().take(24) {
+                    let a = prims[i].bbox;
+                    let b = prims[j].bbox;
+                    if a[0] - pad <= b[2] && a[2] + pad >= b[0] && a[1] - pad <= b[3] && a[3] + pad >= b[1] {
+                        let ri = uf_find(&mut parent, i);
+                        let rj = uf_find(&mut parent, j);
+                        if ri != rj {
+                            parent[ri] = rj;
+                        }
+                    }
+                }
+                bucket.push(i);
+            }
+        }
+    }
+
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let r = uf_find(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+
+    let mut slotted_grilles = 0usize;
+    let mut hatched_squares = 0usize;
+    let mut wall_parallel = 0usize;
+    let mut wall_perp = 0usize;
+    let mut wall_other = 0usize;
+
+    for idxs in groups.values() {
+        if idxs.len() < 3 {
+            continue;
+        }
+        let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut line_cnt = 0usize;
+        let mut diag45_cnt = 0usize;
+        let mut best_line: Option<(f64, f64)> = None; // (len, ang_deg)
+        for &k in idxs {
+            let p = &prims[k];
+            bb[0] = bb[0].min(p.bbox[0]);
+            bb[1] = bb[1].min(p.bbox[1]);
+            bb[2] = bb[2].max(p.bbox[2]);
+            bb[3] = bb[3].max(p.bbox[3]);
+            if p.is_line {
+                line_cnt += 1;
+                if p.is_diag45 {
+                    diag45_cnt += 1;
+                }
+                if let Some(ang) = p.ang_deg {
+                    if best_line.is_none_or(|(bl, _)| p.len_mm > bl) {
+                        best_line = Some((p.len_mm, ang));
+                    }
+                }
+            }
+        }
+        let w = bb[2] - bb[0];
+        let h = bb[3] - bb[1];
+        let minor = w.min(h);
+        let major = w.max(h);
+        let is_slotted = line_cnt >= 4 && (85.0..=300.0).contains(&minor) && (450.0..=1150.0).contains(&major);
+        if is_slotted {
+            slotted_grilles += 1;
+            if let (Some((_ml, sym_ang)), Some(pmb)) = (best_line, plan_model_box) {
+                let cx = (bb[0] + bb[2]) * 0.5;
+                let cy = (bb[1] + bb[3]) * 0.5;
+                if cx >= pmb[0] && cx <= pmb[2] && cy >= pmb[1] && cy <= pmb[3] && !recognized_walls.is_empty() {
+                    let mut min_d = f64::INFINITY;
+                    let mut near_ang = 0.0;
+                    for &(wa, wb) in recognized_walls {
+                        let mx = (wa[0] + wb[0]) * 0.5;
+                        let my = (wa[1] + wb[1]) * 0.5;
+                        let d = (cx - mx).hypot(cy - my);
+                        if d < min_d {
+                            min_d = d;
+                            near_ang = (((wb[1] - wa[1]).atan2(wb[0] - wa[0]).to_degrees()) % 180.0 + 180.0) % 180.0;
+                        }
+                    }
+                    let diff = (sym_ang - near_ang).abs().min(180.0 - (sym_ang - near_ang).abs());
+                    if diff <= 12.0 {
+                        wall_parallel += 1;
+                    } else if (diff - 90.0).abs() <= 12.0 {
+                        wall_perp += 1;
+                    } else {
+                        wall_other += 1;
+                    }
+                }
+            }
+        }
+        if line_cnt >= 6 && diag45_cnt >= 2 && (420.0..=800.0).contains(&w) && (420.0..=800.0).contains(&h) {
+            hatched_squares += 1;
+        }
+    }
+
+    let mut framed_count = 0usize;
+    for cb in &callout_boxes {
+        let th = (cb[3] - cb[1]).max(60.0);
+        let nearby_h = h_lines
+            .iter()
+            .filter(|(lb, ly)| {
+                lb[0] <= cb[2] + 300.0 && lb[2] >= cb[0] - 300.0 && *ly >= cb[1] - th * 1.5 && *ly <= cb[3] + th * 1.5
+            })
+            .count();
+        if nearby_h >= 1 {
+            framed_count += 1;
+        }
+    }
+
+    let wall_measured = wall_parallel + wall_perp + wall_other;
+    let med_solid_len = median(&mut solid_lens).map(r1);
+    let med_solid_wid = median(&mut solid_wids).map(r1);
+
+    Obj::new()
+        .with(
+            "symbolMotifs",
+            Obj::new()
+                .with("slottedGrilles", slotted_grilles)
+                .with("hatchedSquares", hatched_squares)
+                .with("circularDuctVents", circ_vents),
+        )
+        .with(
+            "solidArrowheads",
+            Obj::new()
+                .with("count", solid_wids.len())
+                .with("medianLengthMm", med_solid_len.map(Value::from).unwrap_or(Value::Null))
+                .with("medianWidthMm", med_solid_wid.map(Value::from).unwrap_or(Value::Null)),
+        )
+        .with(
+            "framedCallouts",
+            Obj::new()
+                .with("totalCallouts", callout_boxes.len())
+                .with("framedCount", framed_count)
+                .with(
+                    "rate",
+                    if !callout_boxes.is_empty() {
+                        r2(framed_count as f64 / callout_boxes.len() as f64)
+                    } else {
+                        0.0
+                    },
+                ),
+        )
+        .with(
+            "wallAlignment",
+            Obj::new()
+                .with("measuredCount", wall_measured)
+                .with(
+                    "parallelPct",
+                    if wall_measured > 0 {
+                        r1(wall_parallel as f64 * 100.0 / wall_measured as f64)
+                    } else {
+                        0.0
+                    },
+                )
+                .with(
+                    "perpendicularPct",
+                    if wall_measured > 0 {
+                        r1(wall_perp as f64 * 100.0 / wall_measured as f64)
+                    } else {
+                        0.0
+                    },
+                ),
+        )
+        .into()
+}
+
 fn moji_bbox_mm(m: &sen_codec::record::Moji, sc: f64) -> Option<[f64; 4]> {
     if !m.start[0].is_finite() || !m.start[1].is_finite() || m.start[0].abs() * sc > 1e7 || m.start[1].abs() * sc > 1e7 {
         return None;
@@ -197,6 +506,7 @@ fn analyze_overlay_ergonomics(
 
     // Plan building exterior bbox in paper mm from recognized base walls (strictly excluding overlay lines)
     let mut plan_walls_paper_box: Option<[f64; 4]> = None;
+    let mut recognized_walls_mm: Vec<([f64; 2], [f64; 2])> = Vec::new();
     if let Some((pv_idx, pv)) = model
         .views
         .iter()
@@ -207,6 +517,7 @@ fn analyze_overlay_ergonomics(
     {
         let pl = understand::plan::plan(&model.flat, pv, &model.roles[pv_idx]);
         if !pl.walls.is_empty() {
+            recognized_walls_mm = pl.walls.iter().map(|w| (w.a, w.b)).collect();
             let wall_pts = pl
                 .walls
                 .iter()
@@ -433,9 +744,12 @@ fn analyze_overlay_ergonomics(
     let tot_leaders = (leader_orth + leader_diag45 + leader_other).max(1) as f64;
     let mut cats_vec: Vec<&'static str> = equip_cats.into_iter().collect();
     cats_vec.sort_unstable();
+    let plan_model_box = plan_walls_paper_box.map(|wb| [wb[0] * plan_scale, wb[1] * plan_scale, wb[2] * plan_scale, wb[3] * plan_scale]);
+    let grammar_json = extract_grammar(doc, overlay_indices, &recognized_walls_mm, plan_model_box);
 
     Obj::new()
         .with("planScale", plan_scale)
+        .with("grammar", grammar_json)
         .with(
             "planWallsPaperBox",
             plan_walls_paper_box
