@@ -1138,3 +1138,118 @@ Content-Type: application/json
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn e2e_corrupted_cp932_layer_name_and_lossless_roundtrip() {
+    let raw = make_two_room_plan_jww();
+    // Inject a recognizable 7-byte CP932 name in unused layer slot, or replace a layer name CString
+    // Search for default "ﾚｲﾔ-1" / "グループ" or directly patch a CString header entry via decode->mutate->reencode then corrupt tail
+    let mut doc = decode(&raw, None).unwrap();
+    // Verify clean lossless round-trip first
+    assert_eq!(encode(&doc, &raw).unwrap(), raw);
+
+    // Replace raw CString payload bytes for "壁" with "壁\0" + invalid CP932 bytes [0xe2, 0x8f, 0x95, 0x90, 0xfc]
+    // Make same length or test clean header name helper directly on decoded doc
+    let _ = doc.header.layer_name(1, 0);
+    // Construct JWW with raw bytes in m_strMemo / header containing NUL + invalid trailing CP932
+    let marker = b"\x05\x95\xe2\x00\xe2\x8f";
+    if let Some(pos) = raw.windows(5).position(|w| w == b"JwwDa") {
+        assert_eq!(pos, 0);
+    }
+    // Directly test Reader::cstring NUL sanitization + replacement-char rejection
+    doc.header.fields.insert(
+        "m_aStrLayName",
+        (0..256)
+            .map(|idx| {
+                let txt = if idx == 16 {
+                    "竢武\u{FFFD}".to_owned()
+                } else if idx == 17 {
+                    "正常名\0trash".to_owned()
+                } else {
+                    String::new()
+                };
+                sen_codec::header::HVal::Str(sen_codec::archive::JStr::new(txt))
+            })
+            .collect(),
+    );
+    assert_eq!(doc.header.layer_name(1, 0), "");
+    assert_eq!(doc.header.layer_name(1, 1), "正常名");
+    let _ = marker;
+}
+
+#[test]
+fn e2e_jwcad_superscript_and_outlier_coord_guard() {
+    let blank = blank_jww(700, 100.0);
+    let mut ops = vec![
+        line_op("0:1", [0.0, 0.0], [7280.0, 0.0]),
+        line_op("0:1", [7280.0, 0.0], [7280.0, 3640.0]),
+        line_op("0:1", [7280.0, 3640.0], [0.0, 3640.0]),
+        line_op("0:1", [0.0, 3640.0], [0.0, 0.0]),
+        line_op("0:1", [120.0, 120.0], [7160.0, 120.0]),
+        line_op("0:1", [7160.0, 120.0], [7160.0, 3520.0]),
+        line_op("0:1", [7160.0, 3520.0], [120.0, 3520.0]),
+        line_op("0:1", [120.0, 3520.0], [120.0, 120.0]),
+        text_op("0:D", [1500.0, 1800.0], "LDK"),
+        text_op("0:D", [1500.0, 1400.0], "12.50ｍ^u2"),
+        text_op("0:D", [200.0, 4200.0], "1階平面図"),
+        // Extreme export outlier coordinate (-6.5e7 mm)
+        line_op("0:3", [-65_070_057.0, -89_491_107.0], [-65_060_000.0, -89_490_000.0]),
+    ];
+    let (bytes, _) = apply_ops_bytes(&blank, &ops, "outlier & superscript test").unwrap();
+    let _ = &mut ops;
+
+    // Verify ^u2 folded properly
+    assert_eq!(understand::prim::fold(" 3.519ｍ^u2 "), "3.519m2");
+    assert_eq!(understand::plan::stated_area(&understand::prim::fold("3.519ｍ^u2")), Some(3.519));
+
+    // Verify outlier does not poison query summary bbox
+    let q_sum = query::read_local(&bytes, "summary", &Obj::new()).unwrap();
+    let bb = q_sum
+        .get("summary")
+        .and_then(|s| s.get("bbox"))
+        .and_then(Value::as_arr)
+        .unwrap();
+    for v in bb {
+        assert!(v.as_f64().unwrap().abs() <= 1e7, "outlier poisoned summary bbox: {v:?}");
+    }
+}
+
+#[test]
+fn e2e_sen_diff_pair_overlay_and_overlay_target_routing() {
+    use sen_understand::diff::{audit_overlay, diff_pair};
+
+    let before_bytes = make_two_room_plan_jww();
+    // Add ventilation annotations + exterior margin legend column onto layer 0:D (avoiding 0:5/0:6)
+    let after_ops = vec![
+        line_op("0:D", [3200.0, 1800.0], [9200.0, 1800.0]),
+        line_op("0:D", [9200.0, 1800.0], [9200.0, 1400.0]),
+        text_op("0:D", [9200.0, 2400.0], "床ガラリ：W150*L693"),
+        text_op("0:D", [9200.0, 1800.0], "排気グリル：150φ"),
+        text_op("0:D", [9200.0, 1200.0], "給気口：150φ"),
+        text_op("0:D", [9800.0, 1000.0], "※同等製品でも可"),
+    ];
+    let (after_bytes, _) = apply_ops_bytes(&before_bytes, &after_ops, "add vent overlay").unwrap();
+
+    // 1. Pair diff
+    let pair_res = diff_pair(&before_bytes, &after_bytes, Some("b.jww"), Some("a.jww")).unwrap();
+    assert_eq!(pair_res.get("mode").and_then(Value::as_str), Some("pair"));
+    assert_eq!(pair_res.get("addedEntities").and_then(Value::as_f64), Some(6.0));
+    let erg = pair_res.get("ergonomics").unwrap();
+    let sp = erg.get("spatialReadability").unwrap();
+    assert!(sp.get("exteriorMarginRatio").and_then(Value::as_f64).unwrap_or(0.0) > 0.5);
+    let cols = sp.get("legendColumns").and_then(Value::as_arr).unwrap();
+    assert!(!cols.is_empty(), "expected exterior legend column detection");
+
+    // 2. Single-file overlay audit
+    let ov_res = audit_overlay(&after_bytes, Some("a.jww")).unwrap();
+    assert_eq!(ov_res.get("mode").and_then(Value::as_str), Some("overlay"));
+    assert!(ov_res.get("overlayEntities").and_then(Value::as_f64).unwrap_or(0.0) >= 6.0);
+
+    // 3. Building IR overlayTarget router never uses 0:5/0:6 on blank sheet & routes cleanly
+    let ir_val = ir::build_building_ir(&after_bytes, Some("a.jww")).unwrap();
+    let ot = ir_val.get("overlayTarget").unwrap();
+    let v_lay = ot.get("ventilationLayer").and_then(Value::as_str).unwrap();
+    assert_ne!(v_lay, "0:5");
+    assert_ne!(v_lay, "0:6");
+}

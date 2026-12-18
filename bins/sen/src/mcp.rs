@@ -32,6 +32,17 @@ fn tool(name: &str, description: &str, input: Obj) -> Value {
 fn tools() -> Value {
     vec![
         tool(
+            "sen_diff",
+            "Diff a before/after CAD pair (.jww/.jwc) or audit overlay readability ergonomics on a single completed sheet.",
+            schema(
+                Obj::new()
+                    .with("file", ty("string"))
+                    .with("afterFile", ty("string"))
+                    .with("overlay", ty("boolean")),
+                &["file"],
+            ),
+        ),
+        tool(
             "sen_inspect",
             "Losslessly inspect a .jww or .jwc CAD file (format, SHA-256, version, layers, entity count).",
             schema(Obj::new().with("file", ty("string")), &["file"]),
@@ -118,6 +129,12 @@ fn req_str<'a>(v: &'a Value, key: &str) -> R<&'a str> {
 
 fn call_tool(name: Option<&str>, input: &Value) -> R<Value> {
     match name {
+        Some("sen_diff") => {
+            let file = req_str(input, "file")?;
+            let overlay = matches!(input.get("overlay"), Some(Value::Bool(true)));
+            let after = if overlay { None } else { input.get("afterFile").and_then(Value::as_str) };
+            commands::cmd_diff(file, after)
+        }
         Some("sen_inspect") => commands::cmd_inspect(req_str(input, "file")?),
         Some("sen_understand") => {
             let file = req_str(input, "file")?;

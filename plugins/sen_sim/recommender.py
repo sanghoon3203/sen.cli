@@ -287,9 +287,14 @@ def build_stage1_companion_ops(
     recs: dict[str, Any],
     story_offsets: dict[str, list[float]],
     in_building_coords: bool = False,
+    overlay_target: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build Patch v2 ops for companion sheet showing Room temperatures, flows, and A/B/C markers."""
     ops: list[dict[str, Any]] = []
+    ot = overlay_target or {}
+    ann_layer = str(ot.get("annotationLayer") or "0:2")
+    vent_layer = str(ot.get("ventilationLayer") or "0:6")
+    marker_layer = str(ot.get("ventilationLayer") or "0:5")
     off = [0.0, 0.0] if in_building_coords else (story_offsets.get("1F") or [0.0, 0.0])
     get_off = lambda sid: [0.0, 0.0] if in_building_coords else story_offsets.get(sid, off)
     to_sheet = lambda xy: [float(xy[0]) - off[0], float(xy[1]) - off[1]]
@@ -310,7 +315,7 @@ def build_stage1_companion_ops(
             st_off = get_off(r.story)
             dy = -240.0 if (in_building_coords and r.story == "1F") else (220.0 if in_building_coords else -180.0)
             pt = [r.centroid_mm[0] - st_off[0], r.centroid_mm[1] - st_off[1] + dy]
-            ops.append(_text_op("0:2", pt, f"[{r.story}] {' '.join(parts)}", 2.4, 2 if r.story == "1F" else 3))
+            ops.append(_text_op(ann_layer, pt, f"[{r.story}] {' '.join(parts)}", 2.4, 2 if r.story == "1F" else 3))
 
     # Flow arrows on layer 0:6
     ref_flows = (winter_res or summer_res or {}).get("flows", [])
@@ -322,7 +327,7 @@ def build_stage1_companion_ops(
         st_off = get_off(ra.story)
         pa = (ra.centroid_mm[0] - st_off[0], ra.centroid_mm[1] - st_off[1])
         pb = (rb.centroid_mm[0] - st_off[0], rb.centroid_mm[1] - st_off[1])
-        ops.extend(_flow_arrow_ops("0:6", pa, pb, f"{fl['m3h']}m3/h"))
+        ops.extend(_flow_arrow_ops(vent_layer, pa, pb, f"{fl['m3h']}m3/h"))
 
     # A/B/C recommendation markers on layer 0:5
     opt_colors = {"A": 4, "B": 5, "C": 9}
@@ -332,12 +337,12 @@ def build_stage1_companion_ops(
             letter = opt["option"]
             col = opt_colors.get(letter, 9)
             px = [float(opt["xy"][0]) - st_off[0], float(opt["xy"][1]) - st_off[1]]
-            ops.append(_arc_op("0:5", px, 160.0 if letter == "A" else 120.0, col, 1))
-            ops.append(_text_op("0:5", [px[0] + 180.0, px[1] - 60.0], f"案{letter}", 2.2, col))
+            ops.append(_arc_op(marker_layer, px, 160.0 if letter == "A" else 120.0, col, 1))
+            ops.append(_text_op(marker_layer, [px[0] + 180.0, px[1] - 60.0], f"案{letter}", 2.2, col))
 
     # Summary note above 1F
     if winter_res:
-        ops.append(_text_op("0:2", to_sheet([0.0, -950.0]), f"[STAGE1-REC] 冬外気{winter_res['outdoorTempC']}℃ / 最小居室{winter_res['habitableMinCoreC']}℃ / 推奨A案マーカー(0:5)", 2.8, 2))
+        ops.append(_text_op(ann_layer, to_sheet([0.0, -950.0]), f"[STAGE1-REC] 冬外気{winter_res['outdoorTempC']}℃ / 最小居室{winter_res['habitableMinCoreC']}℃ / 推奨A案マーカー(0:5)", 2.8, 2))
     return ops
 
 
@@ -346,6 +351,7 @@ def build_stage2_draft_ops(
     recs: dict[str, Any],
     story_offsets: dict[str, list[float]],
     target_story: str | None = None,
+    overlay_target: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, tuple[float, float]]]:
     """Generate L1/L2-valid Patch v2 ops for the designer-selected Option A/B/C grilles."""
     ops: list[dict[str, Any]] = []
@@ -370,6 +376,7 @@ def build_stage2_draft_ops(
         if target_story is None or rrec["story"] == target_story:
             st_off = story_offsets.get(rrec["story"], off_default)
             pt = [float(picked["xy"][0]) - st_off[0], float(picked["xy"][1]) - st_off[1]]
-            ops.extend(_grille_symbol_ops("0:6", pt, f"[床ガラリ-{picked['option']}] 200cm2", 4))
+            vent_layer = str((overlay_target or {}).get("ventilationLayer") or "0:6")
+            ops.extend(_grille_symbol_ops(vent_layer, pt, f"[床ガラリ-{picked['option']}] 200cm2", 4))
 
     return ops, chosen_xy

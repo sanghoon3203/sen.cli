@@ -56,6 +56,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     model = extract_building_model(building_ir, uval, params)
     asm = building_ir.get("assembly") or {}
     stories_meta = asm.get("stories") or [] if isinstance(asm, dict) else []
+    overlay_target = building_ir.get("overlayTarget") or {}
     story_offsets: dict[str, list[float]] = {}
     primary_source_files: set[str] = set()
     src_base = os.path.basename(str(req.get("sourceFile") or ""))
@@ -91,7 +92,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
         stage = "Stage1_Recommend_ABC"
         winter_final, summer_final = winter_base, summer_base
         converged = True
-        comp_ops = build_stage1_companion_ops(model, winter_final, summer_final, recs, story_offsets, in_building_coords=len(stories_meta) > 1)
+        comp_ops = build_stage1_companion_ops(model, winter_final, summer_final, recs, story_offsets, in_building_coords=len(stories_meta) > 1, overlay_target=overlay_target)
         companion_sheets.append({
             "name": "sim_recommend_abc.jww",
             "mode": "overlay" if len(stories_meta) > 1 else "blank",
@@ -103,7 +104,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     else:
         # Stage 2: Designer selected Option A/B/C -> Pass 1 drafts grilles, Pass 2 verifies & emits final sheets
         stage = f"Stage2_Applied_{apply_option}"
-        d_ops, chosen_xy = build_stage2_draft_ops(apply_option, recs, story_offsets, target_story=target_story)
+        d_ops, chosen_xy = build_stage2_draft_ops(apply_option, recs, story_offsets, target_story=target_story, overlay_target=overlay_target)
         winter_final = solve_scenario(model, "heating", chosen_xy, params) if run_heat else None
         summer_final = solve_scenario(model, "cooling", chosen_xy, params) if run_cool else None
 
@@ -114,7 +115,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
         else:
             converged = True
             if winter_final:
-                w_ops = build_stage1_companion_ops(model, winter_final, None, {"rooms": []}, story_offsets, in_building_coords=len(stories_meta) > 1)
+                w_ops = build_stage1_companion_ops(model, winter_final, None, {"rooms": []}, story_offsets, in_building_coords=len(stories_meta) > 1, overlay_target=overlay_target)
                 companion_sheets.append({
                     "name": "sim_heating.jww",
                     "mode": "overlay" if len(stories_meta) > 1 else "blank",
@@ -123,7 +124,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
                     "ops": w_ops,
                 })
             if summer_final:
-                c_ops = build_stage1_companion_ops(model, None, summer_final, {"rooms": []}, story_offsets, in_building_coords=len(stories_meta) > 1)
+                c_ops = build_stage1_companion_ops(model, None, summer_final, {"rooms": []}, story_offsets, in_building_coords=len(stories_meta) > 1, overlay_target=overlay_target)
                 companion_sheets.append({
                     "name": "sim_cooling.jww",
                     "mode": "overlay" if len(stories_meta) > 1 else "blank",

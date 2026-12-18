@@ -72,6 +72,11 @@ pub struct Header {
     pub fields: HashMap<&'static str, Vec<HVal>>,
 }
 
+fn clean_header_name(s: &str) -> &str {
+    let s = s.split('\0').next().unwrap_or(s);
+    if s.contains('\u{FFFD}') { "" } else { s }
+}
+
 impl Header {
     pub fn u32(&self, name: &str, i: usize) -> u32 {
         match self.fields.get(name).and_then(|v| v.get(i)) { Some(HVal::U32(x)) => *x, _ => 0 }
@@ -83,8 +88,8 @@ impl Header {
         match self.fields.get(name).and_then(|v| v.get(i)) { Some(HVal::Str(s)) => &s.text, _ => "" }
     }
     pub fn memo(&self) -> &str { self.str("m_strMemo", 0) }
-    pub fn layer_name(&self, g: usize, l: usize) -> &str { self.str("m_aStrLayName", g * 16 + l) }
-    pub fn group_name(&self, g: usize) -> &str { self.str("m_aStrGLayName", g) }
+    pub fn layer_name(&self, g: usize, l: usize) -> &str { clean_header_name(self.str("m_aStrLayName", g * 16 + l)) }
+    pub fn group_name(&self, g: usize) -> &str { clean_header_name(self.str("m_aStrGLayName", g)) }
     pub fn scale(&self, g: usize) -> f64 { self.f64("m_adScale", g) }
     pub fn layer_state(&self, g: usize, l: usize) -> u32 { self.u32("m_aanLay", g * 16 + l) }
     pub fn layer_protect(&self, g: usize, l: usize) -> u32 { self.u32("m_aanLayProtect", g * 16 + l) }

@@ -68,7 +68,13 @@ impl Index {
                 .with("width", width.map(|v| Value::from(v as i16 as i32))).into();
             entities.push(Item { id: e.id.clone(), kind, ty: rec.cls().type_name(), layer, editable, geom, bbox, pen, norm });
         }
-        let bbox = boxes(entities.iter().filter_map(|e| e.bbox));
+        let clean_bbox = boxes(
+            entities
+                .iter()
+                .filter_map(|e| e.bbox)
+                .filter(|b| b.iter().all(|v| v.is_finite() && v.abs() <= 1e7)),
+        );
+        let bbox = clean_bbox.or_else(|| boxes(entities.iter().filter_map(|e| e.bbox)));
         let by_id = entities.iter().enumerate().map(|(i,e)| (e.id.clone(),i)).collect();
         Ok(Self { hash, entities, by_id, layers, layer_map, bbox, definitions: doc.blocks.len(), instances: expand.instances })
     }

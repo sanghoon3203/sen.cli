@@ -46,7 +46,7 @@ pub fn build_building_ir_with_extras(
     let assembly = assemble_models(&inputs);
     let asm_json = assembly.as_ref().map(|a| a.to_json()).unwrap_or(Value::Null);
 
-    let mut texts = Vec::new();
+    let mut texts: Vec<Value> = Vec::new();
     for e in &doc.entities {
         if let Rec::Moji(m) = &e.rec {
             let g = m.b.glayer as usize;
@@ -95,14 +95,124 @@ pub fn build_building_ir_with_extras(
         }
     }
 
-    let active_layers: Vec<Value> = view::layers(&doc)
+    let mut counts_by_layer: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in &doc.entities {
+        *counts_by_layer.entry(e.layer()).or_insert(0) += 1;
+    }
+
+    let all_layers: Vec<Value> = view::layers(&doc)
         .into_iter()
-        .filter(|ly| {
-            let lid = ly.get("id").and_then(Value::as_str).unwrap_or("");
-            let name = ly.get("name").and_then(Value::as_str).unwrap_or("");
-            !name.is_empty() || doc.entities.iter().any(|e| e.layer() == lid)
+        .map(|mut ly| {
+            if let Value::Obj(o) = &mut ly {
+                let lid = o.get("id").and_then(Value::as_str).unwrap_or("");
+                let cnt = counts_by_layer.get(lid).copied().unwrap_or(0);
+                o.set("entityCount", cnt);
+            }
+            ly
         })
         .collect();
+
+    let active_layers: Vec<Value> = all_layers
+        .iter()
+        .filter(|ly| {
+            let name = ly.get("name").and_then(Value::as_str).unwrap_or("");
+            let cnt = ly.get("entityCount").and_then(Value::as_f64).unwrap_or(0.0) as usize;
+            !name.is_empty() || cnt > 0
+        })
+        .cloned()
+        .collect();
+
+    let plan_view = outlined
+        .get("views")
+        .and_then(Value::as_arr)
+        .and_then(|vs| vs.iter().find(|v| v.get("type").and_then(Value::as_str) == Some("plan")));
+    let plan_group = plan_view
+        .and_then(|v| v.get("group").and_then(Value::as_str))
+        .and_then(|g| usize::from_str_radix(g, 16).ok())
+        .unwrap_or(0);
+    let raw_scale = doc.header.scale(plan_group);
+    let plan_scale = if raw_scale.is_finite() && raw_scale > 0.0 { raw_scale } else { 100.0 };
+
+    let matches_vent_name = |s: &str| {
+        ["換気", "BAQOOL", "空調", "プロット"].iter().any(|k| s.contains(k))
+    };
+    let matches_heat_name = |s: &str| {
+        ["ＰＨ", "PH", "暖房", "床下"].iter().any(|k| s.contains(k))
+    };
+
+    let mut vent_layer: Option<(String, &'static str)> = None;
+    let mut heat_layer: Option<String> = None;
+
+    for ly in &all_layers {
+        let lid = ly.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = ly.get("name").and_then(Value::as_str).unwrap_or("");
+        let sc = ly.get("scale").and_then(Value::as_f64).unwrap_or(plan_scale);
+        let prot = ly.get("protect").and_then(Value::as_f64).unwrap_or(0.0) as u32;
+        if prot != 0 || (sc - plan_scale).abs() > 1e-3 {
+            continue;
+        }
+        if vent_layer.is_none() && matches_vent_name(name) {
+            vent_layer = Some((lid.to_owned(), "named-ventilation-layer"));
+        }
+        if heat_layer.is_none() && matches_heat_name(name) {
+            heat_layer = Some(lid.to_owned());
+        }
+    }
+
+    if vent_layer.is_none() {
+        // Check upper groups (E, D, C, B) for an existing ventilation/IC text layer or clean empty layer at plan_scale
+        for g in [14usize, 13, 12, 11, 10] {
+            let gscale = doc.header.scale(g);
+            if !gscale.is_finite() || (gscale - plan_scale).abs() > 1e-3 {
+                continue;
+            }
+            let prefix = format!("{:X}:", g);
+            let existing_ic = texts.iter().find(|tv| {
+                let lid = tv.get("layer").and_then(Value::as_str).unwrap_or("");
+                let txt = tv.get("text").and_then(Value::as_str).unwrap_or("");
+                lid.starts_with(&prefix) && ["ガラリ", "ｶﾞﾗﾘ", "換気", "給気", "排気", "ふかし"].iter().any(|k| txt.contains(k))
+            });
+            if let Some(tv) = existing_ic {
+                let lid = tv.get("layer").and_then(Value::as_str).unwrap_or("E:0");
+                vent_layer = Some((lid.to_owned(), "existing-ic-group"));
+                break;
+            }
+        }
+    }
+
+    if vent_layer.is_none() {
+        // Find an empty unnamed / non-protected layer at plan_scale in upper groups (E..A) or unused layers >= 8 in plan_group
+        for g in [14usize, 13, 12, 11, 10, plan_group] {
+            let gscale = doc.header.scale(g);
+            if !gscale.is_finite() || (gscale - plan_scale).abs() > 1e-3 {
+                continue;
+            }
+            let min_l = if g == plan_group { 8 } else { 0 };
+            for l in min_l..16 {
+                let lid = format!("{:X}:{:X}", g, l);
+                let cnt = counts_by_layer.get(&lid).copied().unwrap_or(0);
+                let prot = doc.header.layer_protect(g, l);
+                let lname = doc.header.layer_name(g, l);
+                let safe_name = lname.is_empty() || lname.starts_with("ﾚｲﾔ") || matches_vent_name(lname) || ["その他", "設備", "補助"].iter().any(|k| lname.contains(k));
+                if cnt == 0 && prot == 0 && safe_name {
+                    vent_layer = Some((lid, "empty-same-scale-layer"));
+                    break;
+                }
+            }
+            if vent_layer.is_some() {
+                break;
+            }
+        }
+    }
+
+    let (vent_lid, router_strategy) = vent_layer.unwrap_or_else(|| (format!("{:X}:E", plan_group), "fallback-plan-group"));
+    let heat_lid = heat_layer.unwrap_or_else(|| vent_lid.clone());
+    let overlay_target = Obj::new()
+        .with("ventilationLayer", vent_lid.as_str())
+        .with("heatingLayer", heat_lid.as_str())
+        .with("annotationLayer", vent_lid.as_str())
+        .with("scale", plan_scale)
+        .with("strategy", router_strategy);
 
     let (stories_count, module_mm, wall_direct_ratio, env_floor_m2) = match &assembly {
         Some(a) => (
@@ -122,6 +232,7 @@ pub fn build_building_ir_with_extras(
         .with("version", doc.version)
         .with("units", "model-mm")
         .with("layers", active_layers)
+        .with("overlayTarget", overlay_target)
         .with("views", outlined.get("views").cloned().unwrap_or_else(|| Value::Arr(vec![])))
         .with("assembly", asm_json)
         .with("blocks", outlined.get("blocks").cloned().unwrap_or(Value::Null))

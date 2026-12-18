@@ -1,0 +1,364 @@
+{
+  "schema": "sen-drafting-rules/1",
+  "corpusStats": {
+    "pilotTargetDrawings": 50,
+    "decodedSucceeded": 50,
+    "decodedFailed": 0,
+    "elapsedSec": 12.76,
+    "buildersSampled": {
+      "豊栄建設": 28,
+      "ロゴスホーム": 22
+    }
+  },
+  "globalDefault": {
+    "builder": "GLOBAL_DEFAULT",
+    "sampleCount": 50,
+    "modeBreakdown": {
+      "pair": 19,
+      "overlay": 31
+    },
+    "dominantPlanScales": {
+      "50": 41,
+      "100": 5,
+      "150": 2,
+      "60": 1
+    },
+    "overlayTargetStrategies": {},
+    "preferredLayers": {
+      "0:D": 27,
+      "5:D": 25,
+      "6:D": 23,
+      "3:0": 19,
+      "6:0": 18,
+      "5:0": 17,
+      "5:8": 17,
+      "0:E": 15
+    },
+    "preferredLayerNames": {
+      "換気": 27,
+      "ＰＨ": 15,
+      "1階平面図": 15,
+      "･": 13,
+      "住設": 12,
+      "その他": 12,
+      "枠": 12,
+      "2階平面図": 8
+    },
+    "preferredGroupNames": {
+      "１階換気暖房": 98,
+      "平面": 90,
+      "床下換気暖房": 74,
+      "1階平面図": 44,
+      "平面詳細": 39,
+      "立面図": 31
+    },
+    "typographyRules": {
+      "paperHeightsMmDistribution": {
+        "2.5": 7931,
+        "3.0": 3459,
+        "2.0": 2552,
+        "4.0": 467,
+        "1.7": 420,
+        "2.1": 221,
+        "1.8": 209,
+        "3.5": 208
+      },
+      "textColorDistribution": {
+        "2": 12661,
+        "1": 1802,
+        "8": 1006,
+        "9": 294,
+        "3": 285,
+        "6": 153
+      },
+      "lineColorDistribution": {
+        "1": 188885,
+        "2": 85051,
+        "5": 23907,
+        "108": 21777,
+        "6": 20522,
+        "8": 19910,
+        "9": 14888,
+        "3": 9579
+      },
+      "lineStyleDistribution": {
+        "1": 329316,
+        "2": 45853,
+        "9": 14065,
+        "5": 1000,
+        "3": 875,
+        "31": 751
+      },
+      "recommendedPaperHeightsMm": {
+        "title": 3.5,
+        "primaryLegend": 3.0,
+        "roomEquipmentTag": 2.5,
+        "subnote": 2.0
+      }
+    },
+    "spatialErgonomics": {
+      "medianExteriorMarginTextRatio": 0.36,
+      "meanExteriorMarginTextRatio": 0.49,
+      "medianBaseTextCollisionPct": 24.29,
+      "medianLegendColumnOffsetFromPlanRightPaperMm": -137.9,
+      "medianLegendLinePitchPaperMm": 8.5,
+      "medianSubnoteIndentPaperMm": 16.1,
+      "medianLeaderOrthogonalPct": 81.5,
+      "medianLeaderDiagonal45Pct": 15.1
+    },
+    "symbolPatterns": {
+      "medianOverlayEntitiesPerSheet": 8650.5,
+      "sheetsUsingSolidArrowheads": 47,
+      "sheetsUsingJwwBlocks": 8,
+      "equipmentCategoriesObserved": {
+        "exhaust_grill": 47,
+        "floor_grille": 47,
+        "heating_or_underfloor": 47,
+        "return_grille": 47,
+        "supply_vent": 47,
+        "vent_grille": 47,
+        "furring_wall": 46,
+        "pipe_fan": 19
+      }
+    }
+  },
+  "builders": {
+    "豊栄建設": {
+      "builder": "豊栄建設",
+      "sampleCount": 28,
+      "modeBreakdown": {
+        "pair": 13,
+        "overlay": 15
+      },
+      "dominantPlanScales": {
+        "50": 28
+      },
+      "overlayTargetStrategies": {},
+      "preferredLayers": {
+        "0:D": 27,
+        "5:D": 24,
+        "6:D": 23,
+        "0:E": 15,
+        "6:0": 15,
+        "5:0": 14,
+        "0:0": 13,
+        "1:D": 12
+      },
+      "preferredLayerNames": {
+        "換気": 27,
+        "ＰＨ": 15,
+        "･": 13,
+        "住設": 12,
+        "その他": 12,
+        "枠": 12,
+        "柱": 3,
+        "階段": 3
+      },
+      "preferredGroupNames": {
+        "１階換気暖房": 98,
+        "平面": 90,
+        "床下換気暖房": 74,
+        "平面詳細": 39,
+        "敷地": 16,
+        "暖房": 12
+      },
+      "typographyRules": {
+        "paperHeightsMmDistribution": {
+          "3.0": 1714,
+          "2.0": 1061,
+          "2.5": 914,
+          "10.0": 72,
+          "4.0": 49,
+          "5.0": 7
+        },
+        "textColorDistribution": {
+          "2": 1897,
+          "1": 1721,
+          "9": 82,
+          "5": 72,
+          "8": 40,
+          "3": 4
+        },
+        "lineColorDistribution": {
+          "1": 95469,
+          "2": 15706,
+          "6": 15070,
+          "5": 10474,
+          "9": 3888,
+          "7": 2441,
+          "3": 1688,
+          "4": 1594
+        },
+        "lineStyleDistribution": {
+          "1": 119204,
+          "2": 23108,
+          "9": 4238,
+          "3": 752,
+          "5": 273,
+          "47": 58
+        },
+        "recommendedPaperHeightsMm": {
+          "title": 3.0,
+          "primaryLegend": 3.0,
+          "roomEquipmentTag": 2.5,
+          "subnote": 2.0
+        }
+      },
+      "spatialErgonomics": {
+        "medianExteriorMarginTextRatio": 0.23,
+        "meanExteriorMarginTextRatio": 0.25,
+        "medianBaseTextCollisionPct": 43.89,
+        "medianLegendColumnOffsetFromPlanRightPaperMm": -303.3,
+        "medianLegendLinePitchPaperMm": 7.2,
+        "medianSubnoteIndentPaperMm": 16.2,
+        "medianLeaderOrthogonalPct": 78.6,
+        "medianLeaderDiagonal45Pct": 17.3
+      },
+      "symbolPatterns": {
+        "medianOverlayEntitiesPerSheet": 7143.0,
+        "sheetsUsingSolidArrowheads": 27,
+        "sheetsUsingJwwBlocks": 0,
+        "equipmentCategoriesObserved": {
+          "exhaust_grill": 27,
+          "floor_grille": 27,
+          "heating_or_underfloor": 27,
+          "return_grille": 27,
+          "supply_vent": 27,
+          "vent_grille": 27,
+          "furring_wall": 26,
+          "pipe_fan": 4
+        }
+      }
+    },
+    "ロゴスホーム": {
+      "builder": "ロゴスホーム",
+      "sampleCount": 22,
+      "modeBreakdown": {
+        "pair": 6,
+        "overlay": 16
+      },
+      "dominantPlanScales": {
+        "50": 13,
+        "100": 5,
+        "150": 2,
+        "60": 1
+      },
+      "overlayTargetStrategies": {},
+      "preferredLayers": {
+        "3:0": 19,
+        "5:8": 17,
+        "4:0": 12,
+        "E:4": 11,
+        "E:1": 8,
+        "E:A": 8,
+        "E:3": 6,
+        "2:0": 4
+      },
+      "preferredLayerNames": {
+        "1階平面図": 15,
+        "2階平面図": 8,
+        "概要": 7,
+        "配置図": 3,
+        "ﾚｲﾔ-88": 3,
+        "立面図": 2,
+        "基礎伏図": 2,
+        "土台伏図": 2
+      },
+      "preferredGroupNames": {
+        "1階平面図": 44,
+        "立面図": 31,
+        "配置図": 29,
+        "2階平面図": 23,
+        "基礎伏図": 22,
+        "土台伏図": 15
+      },
+      "typographyRules": {
+        "paperHeightsMmDistribution": {
+          "2.5": 7017,
+          "3.0": 1745,
+          "2.0": 1491,
+          "1.7": 420,
+          "4.0": 418,
+          "2.1": 221,
+          "1.8": 209,
+          "3.5": 208
+        },
+        "textColorDistribution": {
+          "2": 10764,
+          "8": 966,
+          "3": 281,
+          "9": 212,
+          "6": 153,
+          "101": 88
+        },
+        "lineColorDistribution": {
+          "1": 93416,
+          "2": 69345,
+          "108": 21777,
+          "8": 18575,
+          "5": 13433,
+          "9": 11000,
+          "3": 7891,
+          "6": 5452
+        },
+        "lineStyleDistribution": {
+          "1": 210112,
+          "2": 22745,
+          "9": 9827,
+          "31": 751,
+          "5": 727,
+          "4": 526
+        },
+        "recommendedPaperHeightsMm": {
+          "title": 3.5,
+          "primaryLegend": 2.5,
+          "roomEquipmentTag": 2.5,
+          "subnote": 2.0
+        }
+      },
+      "spatialErgonomics": {
+        "medianExteriorMarginTextRatio": 0.85,
+        "meanExteriorMarginTextRatio": 0.81,
+        "medianBaseTextCollisionPct": 7.9,
+        "medianLegendColumnOffsetFromPlanRightPaperMm": -25.3,
+        "medianLegendLinePitchPaperMm": 9.0,
+        "medianSubnoteIndentPaperMm": 16.1,
+        "medianLeaderOrthogonalPct": 83.65,
+        "medianLeaderDiagonal45Pct": 12.55
+      },
+      "symbolPatterns": {
+        "medianOverlayEntitiesPerSheet": 12162.5,
+        "sheetsUsingSolidArrowheads": 20,
+        "sheetsUsingJwwBlocks": 8,
+        "equipmentCategoriesObserved": {
+          "exhaust_grill": 20,
+          "floor_grille": 20,
+          "furring_wall": 20,
+          "heating_or_underfloor": 20,
+          "return_grille": 20,
+          "supply_vent": 20,
+          "vent_grille": 20,
+          "pipe_fan": 15
+        }
+      }
+    }
+  },
+  "hardReadabilityGates": {
+    "maxBaseTextCollisionPct": 2.0,
+    "minLeaderOrthogonalOr45Pct": 75.0,
+    "maxLegendColumnXDeviationPaperMm": 1.0,
+    "neverTouchArchitecturalCoreLayers": [
+      "0:0",
+      "0:1",
+      "0:2",
+      "0:3",
+      "0:4",
+      "0:5",
+      "0:6",
+      "0:7",
+      "0:A",
+      "0:B",
+      "0:C"
+    ]
+  }
+}

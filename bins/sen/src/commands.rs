@@ -7,11 +7,11 @@ use sen_core::json::{self, Obj, Value};
 use sen_engine::companion::{create_companion_file_with_extras, CompanionMode};
 use sen_engine::draft::{draft_file, DraftStep};
 use sen_plugin::{run_loop, LoopConfig};
-use sen_understand::{ir, query, understand};
+use sen_understand::{diff, ir, query, understand};
 use std::collections::HashMap;
 use std::path::Path;
 
-const FLAGS: &[&str] = &["--help", "--version", "--extract-base", "--json"];
+const FLAGS: &[&str] = &["--help", "--version", "--extract-base", "--json", "--overlay"];
 const VALUES: &[&str] = &[
     "--out",
     "--svg",
@@ -139,6 +139,7 @@ fn help_json() -> Value {
                 "draft <file.jww|file.jwc> --out <new.jww|new.jwc> --cmd <patch|jw|hatch.insulation|hatch.lines|pen.recolor> [--params <json|@file>]".into(),
                 "companion <file.jww|file.jwc> --out <new.jww|new.jwc> [--extra <file.jww|file.jwc>]... [--mode <clone|blank|overlay>] [--extract-base] [--title <text>] [--ops <json|@file>]".into(),
                 "loop <file.jww|file.jwc> --plugin <cmd> [--extra <file.jww|file.jwc>]... [--out <new.jww|new.jwc>] [--companion-dir <dir>] [--report <report.json>] [--params <json|@file>] [--max-iter <N>]".into(),
+                "diff <before.jww|jwc> <after.jww|jwc> | diff --overlay <file.jww|jwc>".into(),
                 "mcp".into(),
                 "version".into(),
             ]),
@@ -209,6 +210,21 @@ pub fn cmd_understand(file: &str, extras: &[String], svg_out: Option<&str>, ir_o
     Ok(res)
 }
 
+pub fn cmd_diff(before_file: &str, after_file: Option<&str>) -> R<Value> {
+    let rb = fsx::realpath(&fsx::cad_path(before_file)?)?;
+    let bb = fsx::read(&fsx::path_buf(&rb))?;
+    let bn = Path::new(&rb).file_name().and_then(|n| n.to_str());
+    match after_file {
+        Some(af) => {
+            let ra = fsx::realpath(&fsx::cad_path(af)?)?;
+            let ba = fsx::read(&fsx::path_buf(&ra))?;
+            let an = Path::new(&ra).file_name().and_then(|n| n.to_str());
+            diff::diff_pair(&bb, &ba, bn, an)
+        }
+        None => diff::audit_overlay(&bb, bn),
+    }
+}
+
 pub fn cmd_query(subcmd: &str, file: &str, args: &Obj) -> R<Value> {
     let resolved = fsx::realpath(&fsx::cad_path(file)?)?;
     let bytes = fsx::read(&fsx::path_buf(&resolved))?;
@@ -245,6 +261,18 @@ pub fn main_argv(argv: &[String]) -> R<Value> {
             }
             let data = parse_data_obj(a.value("--data"))?;
             cmd_understand(&a.pos[0], &a.extras, a.value("--svg"), a.value("--ir"), &data)
+        }
+        Some("diff") => {
+            if a.flag("--overlay") || a.pos.len() == 1 {
+                if a.pos.len() != 1 {
+                    return fail("E_CLI_USAGE");
+                }
+                cmd_diff(&a.pos[0], None)
+            } else if a.pos.len() == 2 {
+                cmd_diff(&a.pos[0], Some(&a.pos[1]))
+            } else {
+                fail("E_CLI_USAGE")
+            }
         }
         Some("query") => {
             if a.pos.len() != 2 {

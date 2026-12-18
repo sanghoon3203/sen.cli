@@ -169,9 +169,12 @@ impl<'a> Reader<'a> {
         let start = self.o;
         let (body, unicode) = self.cstring_body()?;
         let text = if unicode {
-            let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+            let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).take_while(|&u| u != 0).collect();
             String::from_utf16_lossy(&units)
-        } else { decode_cp932(body) };
+        } else {
+            let clean_body = body.split(|&b| b == 0).next().unwrap_or(body);
+            decode_cp932(clean_body)
+        };
         Ok(JStr { text, raw: Some(self.b[start..self.o].into()), unicode })
     }
     pub fn tag(&mut self) -> R<Tag<'a>> {

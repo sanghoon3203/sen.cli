@@ -86,7 +86,16 @@ pub fn box_gap(a: B, b: B) -> f64 {
 pub fn inside(b: B, p: P) -> bool { p[0] >= b[0] && p[0] <= b[2] && p[1] >= b[1] && p[1] <= b[3] }
 
 /// NFKC, trimmed: the text as the recognisers compare it (全角/半角 folded).
-pub fn fold(s: &str) -> String { s.nfkc().collect::<String>().trim().to_owned() }
+pub fn fold(s: &str) -> String {
+    let folded: String = s.nfkc().collect();
+    folded
+        .replace("^u2", "2")
+        .replace("^U2", "2")
+        .replace("^u3", "3")
+        .replace("^U3", "3")
+        .trim()
+        .to_owned()
+}
 
 type M = [f64; 6];
 fn compose(a: M, b: M) -> M {
@@ -94,7 +103,7 @@ fn compose(a: M, b: M) -> M {
         a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]]
 }
 fn tf(m: M, p: P) -> P { [m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]] }
-fn ok(p: P) -> bool { p[0].is_finite() && p[1].is_finite() && p[0].abs() < 1e9 && p[1].abs() < 1e9 }
+fn ok(p: P) -> bool { p[0].is_finite() && p[1].is_finite() && p[0].abs() <= 1e7 && p[1].abs() <= 1e7 }
 
 pub const MAX_PRIMS: usize = 600_000;
 
