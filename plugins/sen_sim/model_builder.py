@@ -259,8 +259,11 @@ def build_baqool_spec_from_ir(
     fnd_openings_spec: list[dict[str, Any]] = []
     foundation_audit: dict[str, Any]
 
-    if fnd_asm and (fnd_asm.get("zones") or []):
-        raw_zones = [z for z in fnd_asm["zones"] if z.get("role") != "entrance_excluded"]
+    fnd_param = params.get("foundationSpec") if isinstance(params.get("foundationSpec"), dict) else None
+    fnd_src = fnd_param if (fnd_param and fnd_param.get("zones")) else (fnd_asm if (fnd_asm and fnd_asm.get("zones")) else None)
+
+    if fnd_src and (fnd_src.get("zones") or []):
+        raw_zones = [z for z in fnd_src["zones"] if z.get("role") != "entrance_excluded"]
         sup_src = next((z for z in raw_zones if z.get("role") == "supply"), None)
         hs_src = next(
             (z for z in raw_zones if z.get("role") == "heat_source"),
@@ -330,7 +333,7 @@ def build_baqool_spec_from_ir(
                 b["perim_m"] = round(total_fnd_perim * (b["area_m2"] / tot_ca), 3)
 
         sup_room_op = {"from": 1, "to": 2, "width": 0.5, "height": 0.2, "ratio": 0.7}
-        for fo in fnd_asm.get("openings") or []:
+        for fo in fnd_src.get("openings") or []:
             fa_no = orig_to_new.get(int(fo["fromZone"]))
             tb_no = orig_to_new.get(int(fo["toZone"]))
             if fa_no is None or tb_no is None or fa_no == tb_no:
@@ -350,7 +353,7 @@ def build_baqool_spec_from_ir(
                 })
 
         # Bridge any isolated布基礎 zones in preview/auto-repair with suggested 750mm 人通口 so graph solves cleanly
-        conn = fnd_asm.get("connectivity") or {}
+        conn = fnd_src.get("connectivity") or {}
         for sj in conn.get("suggestedJintsuko") or []:
             za = orig_to_new.get(int(sj["zoneA"]))
             zb = orig_to_new.get(int(sj["zoneB"]))
@@ -365,9 +368,9 @@ def build_baqool_spec_from_ir(
                 })
 
         foundation_audit = {
-            "source": "cad_foundation",
-            "method": fnd_asm.get("method", "nuno"),
-            "acPlacement": fnd_asm.get("acPlacement"),
+            "source": "param_foundation_spec" if fnd_src is fnd_param else "cad_foundation",
+            "method": fnd_src.get("method", "nuno"),
+            "acPlacement": fnd_src.get("acPlacement"),
             "connectivity": conn,
             "zoneCount": len(crawl_blocks),
             "openingCount": len(fnd_openings_spec),
