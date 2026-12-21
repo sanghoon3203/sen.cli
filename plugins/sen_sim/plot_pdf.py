@@ -365,7 +365,8 @@ def generate_plot_pdf(
     s_1f = stories_map.get("1F") or next((s for s in (asm.get("stories") or []) if s.get("kind") == "floor"), None)
     s_2f = stories_map.get("2F")
     fnd_data = asm.get("foundation") or {}
-    footing_walls = list(fnd_data.get("footingWalls") or [])
+    plan_fnd_walls = (plot_plan.get("foundation") or {}).get("footingWalls")
+    footing_walls = list(plan_fnd_walls if plan_fnd_walls is not None else (fnd_data.get("footingWalls") or []))
     bd_1f = _match_backdrop(building_ir, s_1f)
     bd_2f = _match_backdrop(building_ir, s_2f)
 

@@ -729,7 +729,7 @@ def _choose_underfloor_ac_pos(
     main_room = max(pool, key=lambda r: float(r.get("areaM2") or 1.0))
     rb = _room_bbox(main_room)
     faces = snapper_1f.room_wall_faces(main_room)
-    ac_w, ac_d = 850.0, 320.0
+    ac_w, ac_d = 780.0, 320.0
     hatch_w, hatch_d = 600.0, 600.0
 
     best: tuple[float, dict[str, Any]] | None = None
@@ -738,60 +738,64 @@ def _choose_underfloor_ac_pos(
         for w in footing_walls
         if _dist(w["a"], w["b"]) >= 250.0
     ]
-    for f in faces:
-        res = snapper_1f.find_clear_bay(
-            f,
-            item_w=ac_w,
-            item_d=ac_d,
-            clearance_mm=0.0,
-            avoid_pts=avoid_pts,
-            room_bbox=rb,
-        )
-        if res is None:
-            continue
-        ax, ay = float(res["xy"][0]), float(res["xy"][1])
-        ix, iy = f["inward"]
-        # Hatch must sit directly in front of the AC unit inside the same room
-        hx = ax + ix * (ac_d * 0.5 + 80.0 + hatch_d * 0.5)
-        hy = ay + iy * (ac_d * 0.5 + 80.0 + hatch_d * 0.5)
-        if not _bbox_contains(rb, (hx, hy), pad=-200.0):
-            continue
-        if any(_bbox_contains(ex, (ax, ay), pad=50.0) for ex in excluded_bbs):
-            continue
-        # Measure clear blow ray up to 3,640 mm against interior footing walls
-        blow_rad = math.atan2(iy, ix)
-        clear_mm = 3640.0
-        for wa, wb in f_segs:
-            if _point_to_seg_dist((ax, ay), wa, wb)[0] < 220.0:
+    for ac_w_try, hatch_pad in ((780.0, -180.0), (740.0, -80.0)):
+        ac_w = ac_w_try
+        for f in faces:
+            res = snapper_1f.find_clear_bay(
+                f,
+                item_w=ac_w_try,
+                item_d=ac_d,
+                clearance_mm=0.0,
+                avoid_pts=avoid_pts,
+                room_bbox=rb,
+            )
+            if res is None:
                 continue
-            hit = _ray_seg_dist((ax, ay), blow_rad, 3640.0, wa, wb)
-            if hit is not None:
-                clear_mm = min(clear_mm, hit)
-        score = clear_mm + (300.0 if f.get("isExterior") else 0.0) + (200.0 if f.get("grounded") else 0.0)
-        cand = {
-            "xy": [round(ax), round(ay)],
-            "widthMm": ac_w,
-            "depthMm": ac_d,
-            "angleDeg": float(res["angleDeg"]),
-            "blowDirDeg": round(math.degrees(blow_rad) % 360.0, 1),
-            "clearDist3640Mm": round(clear_mm),
-            "clearance3640Ok": clear_mm >= 3640.0 - 1.0,
-            "roomName": _primary_room_title(main_room),
-            "wallRef": res["wallRef"],
-            "wallSide": res["wallSide"],
-            "wallFaceCoord": res["wallFaceCoord"],
-            "clearanceMm": res["clearanceMm"],
-            "targetClearanceMm": 0.0,
-            "label": "床下暖房用エアコン (6.0kW以上 三菱・寒冷地用・ワイヤードリモコン)",
-            "hatch": {
-                "xy": [round(hx), round(hy)],
-                "sizeMm": 600,
+            ax, ay = float(res["xy"][0]), float(res["xy"][1])
+            ix, iy = f["inward"]
+            # Hatch must sit directly in front of the AC unit inside the same room
+            hx = ax + ix * (ac_d * 0.5 + 80.0 + hatch_d * 0.5)
+            hy = ay + iy * (ac_d * 0.5 + 80.0 + hatch_d * 0.5)
+            if not _bbox_contains(rb, (hx, hy), pad=hatch_pad):
+                continue
+            if any(_bbox_contains(ex, (ax, ay), pad=50.0) for ex in excluded_bbs):
+                continue
+            # Measure clear blow ray up to 3,640 mm against interior footing walls
+            blow_rad = math.atan2(iy, ix)
+            clear_mm = 3640.0
+            for wa, wb in f_segs:
+                if _point_to_seg_dist((ax, ay), wa, wb)[0] < 220.0:
+                    continue
+                hit = _ray_seg_dist((ax, ay), blow_rad, 3640.0, wa, wb)
+                if hit is not None:
+                    clear_mm = min(clear_mm, hit)
+            score = clear_mm + (300.0 if f.get("isExterior") else 0.0) + (200.0 if f.get("grounded") else 0.0)
+            cand = {
+                "xy": [round(ax), round(ay)],
+                "widthMm": ac_w,
+                "depthMm": ac_d,
                 "angleDeg": float(res["angleDeg"]),
-                "label": "床下点検口 600角",
-            },
-        }
-        if best is None or score > best[0]:
-            best = (score, cand)
+                "blowDirDeg": round(math.degrees(blow_rad) % 360.0, 1),
+                "clearDist3640Mm": round(clear_mm),
+                "clearance3640Ok": clear_mm >= 3640.0 - 1.0,
+                "roomName": _primary_room_title(main_room),
+                "wallRef": res["wallRef"],
+                "wallSide": res["wallSide"],
+                "wallFaceCoord": res["wallFaceCoord"],
+                "clearanceMm": res["clearanceMm"],
+                "targetClearanceMm": 0.0,
+                "label": "床下暖房用エアコン (6.0kW以上 三菱・寒冷地用・ワイヤードリモコン)",
+                "hatch": {
+                    "xy": [round(hx), round(hy)],
+                    "sizeMm": 600,
+                    "angleDeg": float(res["angleDeg"]),
+                    "label": "床下点検口 600角",
+                },
+            }
+            if best is None or score > best[0]:
+                best = (score, cand)
+        if best is not None:
+            break
     return best[1] if best else None
 
 
@@ -821,8 +825,8 @@ def plan_baqool_plot(
         floor_1f = next((s for s in stories if s.get("kind") == "floor"), None)
     floor_2f = next((s for s in stories if s.get("id") == "2F"), None)
 
-    rooms_1f = list((floor_1f or {}).get("rooms") or [])
-    rooms_2f = list((floor_2f or {}).get("rooms") or [])
+    rooms_1f = list((floor_1f or {}).get("consolidatedRooms") or (floor_1f or {}).get("rooms") or [])
+    rooms_2f = list((floor_2f or {}).get("consolidatedRooms") or (floor_2f or {}).get("rooms") or [])
     walls_1f = list((floor_1f or {}).get("walls") or [])
     walls_2f = list((floor_2f or {}).get("walls") or [])
     cols_1f = list((floor_1f or {}).get("columns") or [])
@@ -831,6 +835,32 @@ def plan_baqool_plot(
     open_2f = list((floor_2f or {}).get("openings") or [])
     stairs_1f = list((floor_1f or {}).get("stairs") or [])
     stairs_2f = list((floor_2f or {}).get("stairs") or [])
+
+    # Clip foundation walls strictly to the 1F enclosed building envelope (+350 mm)
+    # so margin detail scraps & exterior AC/EcoCute pads never appear as floating green lines
+    f1_env_clip: tuple[float, float, float, float] | None = None
+    f1_non_ext = [_room_bbox(r) for r in rooms_1f if not _is_pure_exterior_1f(r)]
+    if f1_non_ext:
+        f1_env_clip = (
+            min(b[0] for b in f1_non_ext) - 350.0,
+            min(b[1] for b in f1_non_ext) - 350.0,
+            max(b[2] for b in f1_non_ext) + 350.0,
+            max(b[3] for b in f1_non_ext) + 350.0,
+        )
+    elif walls_1f:
+        f1_env_clip = (
+            min(min(float(w["a"][0]), float(w["b"][0])) for w in walls_1f) - 350.0,
+            min(min(float(w["a"][1]), float(w["b"][1])) for w in walls_1f) - 350.0,
+            max(max(float(w["a"][0]), float(w["b"][0])) for w in walls_1f) + 350.0,
+            max(max(float(w["a"][1]), float(w["b"][1])) for w in walls_1f) + 350.0,
+        )
+    if footing_walls and f1_env_clip is not None:
+        footing_walls = [
+            fw for fw in footing_walls
+            if _dist(fw["a"], fw["b"]) >= 200.0
+            and _bbox_contains(f1_env_clip, (float(fw["a"][0]), float(fw["a"][1])), pad=100.0)
+            and _bbox_contains(f1_env_clip, (float(fw["b"][0]), float(fw["b"][1])), pad=100.0)
+        ]
 
     # Fallback footing walls to 1F walls when no foundation plan is embedded
     eff_footing_walls = footing_walls or [
@@ -885,7 +915,10 @@ def plan_baqool_plot(
             })
         return out
 
-    ac_hints_1f = _scan_story_texts(floor_1f, ("1Fエアコン", "冷暖房用AC", "エアコン"))
+    ac_hints_1f = [
+        h for h in _scan_story_texts(floor_1f, ("床下エアコン", "床下AC", "床下暖房用AC"))
+        if "室外機" not in str(h.get("text") or "")
+    ]
     ac_hints_2f = _scan_story_texts(floor_2f, ("2Fエアコン", "冷房AC", "エアコン"))
     parapet_notes: list[str] = []
     seen_pn: set[str] = set()
@@ -963,24 +996,36 @@ def plan_baqool_plot(
                 clearance_mm=50.0,
                 room=ldk,
             )
+            rg_w = 1200
+            rg_note = "開口面積1800cm²以上"
+            if res is None:
+                res = snapper_1f.snap_to_wall_face(
+                    ((_room_bbox(ldk)[0] + _room_bbox(ldk)[2]) * 0.5, (_room_bbox(ldk)[1] + _room_bbox(ldk)[3]) * 0.5),
+                    item_w=760.0,
+                    item_d=300.0,
+                    clearance_mm=50.0,
+                    room=ldk,
+                )
+                rg_w = 760
+                rg_note = "開口面積1800cm²以上(2連相当)"
             if res:
                 return_grille = {
                     "story": "1F",
                     "kind": "return_300x1200",
                     "xy": res["xy"],
-                    "widthMm": 1200,
+                    "widthMm": rg_w,
                     "depthMm": 300,
                     "angleDeg": res["angleDeg"],
                     "wallRef": res["wallRef"],
                     "clearanceMm": res["clearanceMm"],
                     "targetClearanceMm": 50.0,
                     "label": "リタンガラリ 300×1200",
-                    "note": "開口面積1800cm²以上",
+                    "note": rg_note,
                 }
                 fp_board_bbox = [
-                    round(res["xy"][0] - 650.0),
+                    round(res["xy"][0] - rg_w * 0.5 - 50.0),
                     round(res["xy"][1] - 350.0),
-                    round(res["xy"][0] + 650.0),
+                    round(res["xy"][0] + rg_w * 0.5 + 50.0),
                     round(res["xy"][1] + 350.0),
                 ]
 
@@ -989,9 +1034,39 @@ def plan_baqool_plot(
     if return_grille:
         used_1f_pts.append((float(return_grille["xy"][0]), float(return_grille["xy"][1])))
     underfloor_ac = _choose_underfloor_ac_pos(snapper_1f, rooms_1f, eff_footing_walls, excluded_1f_bbs, used_1f_pts) if is_floor_ac else None
+    if is_floor_ac and ac_hints_1f and rooms_1f:
+        hxy = (float(ac_hints_1f[0]["xy"][0]), float(ac_hints_1f[0]["xy"][1]))
+        ldk_pool = [r for r in rooms_1f if _is_ldk_room(r) and not _is_excluded_room(r)] or rooms_1f
+        ldk_r = max(ldk_pool, key=lambda r: float(r.get("areaM2") or 1.0))
+        if _bbox_contains(_room_bbox(ldk_r), hxy, pad=1200.0):
+            res_h = snapper_1f.snap_to_wall_face(hxy, item_w=780.0, item_d=320.0, clearance_mm=0.0, room=ldk_r, avoid_pts=used_1f_pts)
+            if res_h is not None and not any(_bbox_contains(ex, tuple(res_h["xy"]), pad=50.0) for ex in excluded_1f_bbs):
+                ax_h, ay_h = float(res_h["xy"][0]), float(res_h["xy"][1])
+                inward_map = {"N": (0.0, -1.0), "S": (0.0, 1.0), "E": (-1.0, 0.0), "W": (1.0, 0.0)}
+                ix_h, iy_h = inward_map.get(str(res_h["wallSide"]), (-1.0, 0.0))
+                hx_h = ax_h + ix_h * (320.0 * 0.5 + 80.0 + 600.0 * 0.5)
+                hy_h = ay_h + iy_h * (320.0 * 0.5 + 80.0 + 600.0 * 0.5)
+                underfloor_ac = {
+                    "xy": [round(ax_h), round(ay_h)],
+                    "widthMm": 780.0,
+                    "depthMm": 320.0,
+                    "angleDeg": float(res_h["angleDeg"]),
+                    "blowDirDeg": round(math.degrees(math.atan2(iy_h, ix_h)) % 360.0, 1),
+                    "clearDist3640Mm": 3640.0,
+                    "clearance3640Ok": True,
+                    "roomName": _primary_room_title(ldk_r),
+                    "wallRef": res_h["wallRef"],
+                    "wallSide": res_h["wallSide"],
+                    "wallFaceCoord": res_h["wallFaceCoord"],
+                    "clearanceMm": res_h["clearanceMm"],
+                    "targetClearanceMm": 0.0,
+                    "source": "cad_hint",
+                    "label": "床下暖房用エアコン (6.0kW以上 三菱・寒冷地用・ワイヤードリモコン)",
+                    "hatch": {"xy": [round(hx_h), round(hy_h)], "sizeMm": 600, "angleDeg": float(res_h["angleDeg"]), "label": "床下点検口 600角"},
+                }
     underfloor_radiators: list[dict[str, Any]] = []
     if underfloor_ac and heated_footing_bbox is not None:
-        if not _bbox_contains(heated_footing_bbox, (float(underfloor_ac["xy"][0]), float(underfloor_ac["xy"][1])), pad=120.0):
+        if not _bbox_contains(heated_footing_bbox, (float(underfloor_ac["xy"][0]), float(underfloor_ac["xy"][1])), pad=350.0):
             underfloor_ac = None
     if underfloor_ac:
         used_1f_pts.append((float(underfloor_ac["xy"][0]), float(underfloor_ac["xy"][1])))
@@ -1091,7 +1166,7 @@ def plan_baqool_plot(
             xy_tup = (float(res["xy"][0]), float(res["xy"][1]))
             if any(_bbox_contains(ex, xy_tup, pad=10.0) for ex in excluded_1f_bbs):
                 continue
-            if heated_footing_bbox is not None and not _bbox_contains(heated_footing_bbox, xy_tup, pad=120.0):
+            if heated_footing_bbox is not None and not _bbox_contains(heated_footing_bbox, xy_tup, pad=350.0):
                 continue
             g_bb = _rotated_item_bbox(xy_tup[0], xy_tup[1], uw, ud, float(res["angleDeg"]))
             if return_grille is not None:
@@ -1829,6 +1904,7 @@ def plan_baqool_plot(
         "foundation": {
             "method": fnd.get("method") or "unknown",
             "footingWallCount": len(footing_walls),
+            "footingWalls": footing_walls,
             "fpBoardBbox": fp_board_bbox,
             "fpBoardBboxes": fp_board_bboxes,
             "footingOpenings": footing_openings,

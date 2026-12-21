@@ -626,26 +626,65 @@ def _generate_pil_pdf(
     recs_by_ref = {r["roomRef"]: r for r in recs.get("rooms", [])}
     t_min, t_max = (15.0, 26.0) if primary_sim.get("mode") == "heating" else (24.0, 31.0)
 
+    crawl_blocks = list((winter_res or {}).get("crawlspaceBlocks") or [])
+    global_no = {str(k): int(v) for k, v in ((winter_res or {}).get("globalNoByRef") or {}).items()}
+    raw_res = (winter_res or {}).get("baqoolRawResult") or {}
+    raw_temp_by_no = {int(r["no"]): float(r["temp"]) for r in (raw_res.get("rooms") or [])}
+    raw_openings = list(raw_res.get("openings") or [])
+    has_crawl_panel = bool(crawl_blocks)
+    is_two_story_pdf = len(stories_order) >= 2
+
     occ = _OccupancyTracker(W, H)
 
     margin_x = 58
     vp_top = 122
-    vp_bottom = H - 310
-    panel_count = min(len(stories_order), 2)
-    panel_gap = 36
-    panel_w = (W - 2 * margin_x - panel_gap * max(panel_count - 1, 0)) // max(panel_count, 1)
-    panel_h = vp_bottom - vp_top
+    panel_gap = 28
 
-    r_idx_map = {r.ref: i + 1 for i, r in enumerate(model.rooms)}
+    if has_crawl_panel and is_two_story_pdf:
+        # Official 2-story BAQOOL layout (matches koseki/SIM結果.pdf):
+        # Top row: 1階区割図 (left) | 2階区割図 (right)
+        # Bottom row: 床下区割図 (left) | Conditions + Disclaimer + 【考察と注意事項】 (right)
+        top_h = int((H - vp_top - 64) * 0.56)
+        bot_top = vp_top + top_h + 22
+        bot_h = H - bot_top - 52
+        panel_w = (W - 2 * margin_x - panel_gap) // 2
+        panel_rects = {
+            stories_order[0]: (margin_x, vp_top, panel_w, top_h),
+            stories_order[1]: (margin_x + panel_w + panel_gap, vp_top, panel_w, top_h),
+            "B": (margin_x, bot_top, panel_w, bot_h),
+        }
+    elif has_crawl_panel and not is_two_story_pdf:
+        # Official 1-story 平屋 BAQOOL layout (matches shinkawa/sai SIM結果.pdf):
+        # Main row: 1階区割図 (left) | 床下区割図 (right)
+        # Bottom band: Conditions + Disclaimer + 【考察と注意事項】
+        main_h = H - vp_top - 298
+        panel_w = (W - 2 * margin_x - panel_gap) // 2
+        panel_rects = {
+            stories_order[0]: (margin_x, vp_top, panel_w, main_h),
+            "B": (margin_x + panel_w + panel_gap, vp_top, panel_w, main_h),
+        }
+    else:
+        vp_bottom = H - 310
+        panel_count = min(len(stories_order), 2)
+        panel_w = (W - 2 * margin_x - panel_gap * max(panel_count - 1, 0)) // max(panel_count, 1)
+        panel_h = vp_bottom - vp_top
+        panel_rects = {
+            sid: (margin_x + pi * (panel_w + panel_gap), vp_top, panel_w, panel_h)
+            for pi, sid in enumerate(stories_order[:2])
+        }
+
+    # Global sequential block numbering: ①..k (床下), k+1..m (1F), m+1..N (2F)
+    r_idx_map = {r.ref: global_no.get(r.ref, i + 1 + len(crawl_blocks)) for i, r in enumerate(model.rooms)}
 
     # Draw subtle room temperature tint layer cleanly via RGBA alpha blend so CAD stays crisp
     tint_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     tdraw = ImageDraw.Draw(tint_layer)
 
     vp_data: list[dict[str, Any]] = []
-    for pi, sid in enumerate(stories_order[:2]):
-        px0 = margin_x + pi * (panel_w + panel_gap)
-        py0 = vp_top
+    for sid in stories_order[:2]:
+        if sid not in panel_rects:
+            continue
+        px0, py0, pw_cur, ph_cur = panel_rects[sid]
         s_rooms = [r for r in model.rooms if r.story == sid]
         if not s_rooms:
             continue
@@ -654,11 +693,11 @@ def _generate_pil_pdf(
         by0 = min(r.bbox_mm[1] for r in s_rooms) - 900.0
         bx1 = max(r.bbox_mm[2] for r in s_rooms) + 900.0
         by1 = max(r.bbox_mm[3] for r in s_rooms) + 900.0
-        cw = panel_w - 76
-        ch = panel_h - 90
+        cw = pw_cur - 76
+        ch = ph_cur - 90
         scale = min(cw / max(bx1 - bx0, 1.0), ch / max(by1 - by0, 1.0))
         ox = px0 + 38 + (cw - (bx1 - bx0) * scale) * 0.5
-        oy = py0 + 62 + (ch - (by1 - by0) * scale) * 0.5
+        oy = py0 + 58 + (ch - (by1 - by0) * scale) * 0.5
 
         def make_mapper(ox_=ox, oy_=oy, bx0_=bx0, by1_=by1, sc_=scale):
             return lambda pt: (ox_ + (float(pt[0]) - bx0_) * sc_, oy_ + (by1_ - float(pt[1])) * sc_)
@@ -666,7 +705,7 @@ def _generate_pil_pdf(
         map_pt = make_mapper()
         for r in s_rooms:
             sr = sim_by_ref.get(r.ref, {})
-            tc = float(sr.get("coreLowerTempC", 21.0))
+            tc = float(sr.get("macroTempC", sr.get("coreLowerTempC", 21.0)))
             tint = _temp_tint(tc, t_min, t_max)
             if len(r.polygon_mm) >= 3:
                 tdraw.polygon([map_pt(p) for p in r.polygon_mm], fill=(*tint, 44))
@@ -679,6 +718,8 @@ def _generate_pil_pdf(
             "sid": sid,
             "px0": px0,
             "py0": py0,
+            "pw": pw_cur,
+            "ph": ph_cur,
             "map_pt": map_pt,
             "clip_mm": (bx0 - 200.0, by0 - 200.0, bx1 + 200.0, by1 + 200.0),
             "rooms": s_rooms,
@@ -689,13 +730,13 @@ def _generate_pil_pdf(
 
     for vp in vp_data:
         sid = vp["sid"]
-        px0, py0 = vp["px0"], vp["py0"]
+        px0, py0, pw_cur, ph_cur = vp["px0"], vp["py0"], vp["pw"], vp["ph"]
         map_pt = vp["map_pt"]
         s_rooms: list[Any] = vp["rooms"]
 
-        d1.rectangle([(px0, py0), (px0 + panel_w, py0 + panel_h)], outline=(140, 152, 168), width=2)
-        d1.rectangle([(px0, py0), (px0 + panel_w, py0 + 44)], fill=(242, 246, 251), outline=(140, 152, 168), width=1)
-        d1.text((px0 + 18, py0 + 9), _safe_text(f"{sid} ブロック割・温度・換気風量分布 (1:{int(round((asm_stories.get(sid) or {}).get('scale') or 100))})"), fill=COLORS["black"], font=f_h2)
+        d1.rectangle([(px0, py0), (px0 + pw_cur, py0 + ph_cur)], outline=(140, 152, 168), width=2)
+        d1.rectangle([(px0, py0), (px0 + pw_cur, py0 + 42)], fill=(242, 246, 251), outline=(140, 152, 168), width=1)
+        d1.text((px0 + 18, py0 + 8), _safe_text(f"{sid} 区割図・温度・換気風量分布 (1:{int(round((asm_stories.get(sid) or {}).get('scale') or 100))})"), fill=COLORS["black"], font=f_h2)
 
         st_meta = asm_stories.get(sid) or {}
         src_base = os.path.basename(str(st_meta.get("sourceFile") or fname))
@@ -703,7 +744,6 @@ def _generate_pil_pdf(
         if backdrop and (backdrop.get("lines") or backdrop.get("arcs")):
             _draw_cad_backdrop_in_viewport(d1, backdrop, st_meta, map_pt, vp["clip_mm"], occ, f_cad)
         else:
-            # Architectural wall/polygon fallback when no JWW/JWC backdrop is provided
             for r in s_rooms:
                 if len(r.polygon_mm) >= 3:
                     d1.polygon([map_pt(p) for p in r.polygon_mm], outline=(52, 62, 76), width=3)
@@ -713,7 +753,6 @@ def _generate_pil_pdf(
                     wx, wy = map_pt(r.window_pt_mm)
                     d1.rectangle([(wx - 18, wy - 4), (wx + 18, wy + 4)], fill=(220, 244, 255), outline=(14, 124, 188), width=2)
 
-        # Draw Option A recommended Floor Grille markers (red dashed box + G-A)
         for r in s_rooms:
             rec = recs_by_ref.get(r.ref)
             if rec and rec.get("options"):
@@ -722,7 +761,6 @@ def _generate_pil_pdf(
                 d1.rectangle([(gx - 15, gy - 7), (gx + 15, gy + 7)], fill=(255, 232, 232), outline=COLORS["red"], width=2)
                 occ.rects.append((gx - 15, gy - 7, gx + 15, gy + 7))
 
-        # Draw 7-vertex BAQOOL filled block airflow arrows
         r_by_ref = {r.ref: r for r in s_rooms}
         flow_labels_pending: list[tuple[float, float, str, tuple[int, int, int]]] = []
         for fl in primary_sim.get("flows", []):
@@ -739,37 +777,34 @@ def _generate_pil_pdf(
                     continue
                 p0 = (pa[0] + 0.25 * dx, pa[1] + 0.25 * dy)
                 p1_pt = (pa[0] + 0.75 * dx, pa[1] + 0.75 * dy)
-                ta = float((sim_by_ref.get(ra.ref) or {}).get("coreLowerTempC", 20.0))
-                tb = float((sim_by_ref.get(rb.ref) or {}).get("coreLowerTempC", 20.0))
+                ta = float((sim_by_ref.get(ra.ref) or {}).get("macroTempC", 20.0))
+                tb = float((sim_by_ref.get(rb.ref) or {}).get("macroTempC", 20.0))
                 col = ARROW_FILL_COLORS["red"] if ta >= tb else ARROW_FILL_COLORS["blue"]
-                seg = _draw_office_block_arrow(d1, p0, p1_pt, col, shaft_px=4.0, head_len_px=15.0, head_w_px=11.0)
+                seg = _draw_office_block_arrow(d1, p0, p1_pt, col, shaft_px=3.5, head_len_px=13.0, head_w_px=9.5)
                 if seg:
                     occ.arrows.append(seg)
                     flow_labels_pending.append(((p0[0] + p1_pt[0]) * 0.5, (p0[1] + p1_pt[1]) * 0.5, f"{fl['m3h']:.0f}m³", col))
 
-        # Draw circled room numbers FIRST and reserve clearance
-        vp_bounds = (px0 + 12.0, py0 + 52.0, px0 + panel_w - 12.0, py0 + panel_h - 12.0)
+        vp_bounds = (px0 + 12.0, py0 + 50.0, px0 + pw_cur - 12.0, py0 + ph_cur - 12.0)
         for r in s_rooms:
             no = r_idx_map.get(r.ref, 1)
             cx, cy = map_pt(r.centroid_mm)
             m_rect = _draw_circled_room_marker(d1, cx, cy - 16.0, no, r.story, f_small, radius=13.5)
             occ.rects.append(m_rect)
 
-        # Draw room name & temperature badges strictly collision-free
         for r in s_rooms:
             sr = sim_by_ref.get(r.ref, {})
-            t_core = float(sr.get("coreLowerTempC", 20.0))
-            t_perim = float(sr.get("perimeterTempC", 20.0))
+            t_mac = float(sr.get("macroTempC", sr.get("coreLowerTempC", 20.0)))
+            t_perim = float(sr.get("perimeterTempC", t_mac))
             cx, cy = map_pt(r.centroid_mm)
-            cold_warn = r.zone_kind == "habitable" and primary_sim.get("mode") == "heating" and t_core < 20.0
+            cold_warn = r.zone_kind == "habitable" and primary_sim.get("mode") == "heating" and t_mac < 20.0
             t_col = COLORS["red"] if cold_warn else COLORS["black"]
             border_c = COLORS["red"] if cold_warn else None
-            label = f"{r.name} {t_core:.1f}℃"
+            label = f"{r.name} {t_mac:.1f}℃"
             tw, th = _text_size(d1, _safe_text(label), f_bold)
             lx, ly, _ = occ.place_clear(cx, cy + 16.0, tw + 12, th + 8, align="center", bounds=vp_bounds)
             b_rect = _draw_text_badge(d1, lx, ly, label, f_bold, t_col, align="center", border_rgb=border_c, pad_x=6, pad_y=3)
             occ.rects.append(b_rect)
-            # Small perimeter temp pill just below if space is clear
             sub_lbl = f"(最小 {t_perim:.1f}℃)"
             sw, sh = _text_size(d1, _safe_text(sub_lbl), f_cad)
             sx, sy, s_rect = occ.place_clear(lx, b_rect[3] + sh * 0.5 + 4.0, sw + 8, sh + 4, align="center", bounds=vp_bounds, radii=(0.0, 12.0, 22.0))
@@ -777,45 +812,155 @@ def _generate_pil_pdf(
                 _draw_text_badge(d1, sx, sy, sub_lbl, f_cad, COLORS["slate"], align="center", pad_x=4, pad_y=2)
                 occ.rects.append(s_rect)
 
-        # Draw airflow `m³` labels collision-free
         for fx, fy, ftxt, fcol in flow_labels_pending:
             tw, th = _text_size(d1, _safe_text(ftxt), f_small)
             px_l, py_l, _ = occ.place_clear(fx, fy, tw + 10, th + 6, align="center", bounds=vp_bounds)
             f_rect = _draw_text_badge(d1, px_l, py_l, ftxt, f_small, fcol, align="center", pad_x=4, pad_y=2)
             occ.rects.append(f_rect)
 
-    # Bottom Official BAQOOL Annotation Band (Conditions + Red Heat-Source Tag + Disclaimer + 【考察と注意事項】)
-    band_y = H - 292
-    # 1. Condition summary + Red-framed Underfloor Heat Source box
-    cond_x = 58
+    # Render dedicated `床下区割図` Panel (①=給気室 blue, ②=熱源室 red, ③..k=床下)
+    if has_crawl_panel and "B" in panel_rects:
+        bx0_p, by0_p, bpw, bph = panel_rects["B"]
+        d1.rectangle([(bx0_p, by0_p), (bx0_p + bpw, by0_p + bph)], outline=(140, 152, 168), width=2)
+        d1.rectangle([(bx0_p, by0_p), (bx0_p + bpw, by0_p + 42)], fill=(242, 246, 251), outline=(140, 152, 168), width=1)
+        d1.text((bx0_p + 18, by0_p + 8), _safe_text(f"床下区割図 (①給気室 / ②熱源室 / ③〜{len(crawl_blocks)}床下)"), fill=COLORS["black"], font=f_h2)
+
+        s1_rooms = [r for r in model.rooms if r.story == stories_order[0]]
+        all_bbs = [b["bbox"] for b in crawl_blocks if b.get("bbox")] + [r.bbox_mm for r in s1_rooms]
+        mx0 = min(bb[0] for bb in all_bbs) - 900.0
+        my0 = min(bb[1] for bb in all_bbs) - 900.0
+        mx1 = max(bb[2] for bb in all_bbs) + 900.0
+        my1 = max(bb[3] for bb in all_bbs) + 900.0
+        mcw, mch = bpw - 76, bph - 84
+        msc = min(mcw / max(mx1 - mx0, 1.0), mch / max(my1 - my0, 1.0))
+        mox = bx0_p + 38 + (mcw - (mx1 - mx0) * msc) * 0.5
+        moy = by0_p + 56 + (mch - (my1 - my0) * msc) * 0.5
+        map_b = lambda pt: (mox + (float(pt[0]) - mx0) * msc, moy + (my1 - float(pt[1])) * msc)
+
+        # Draw subtle 1F CAD underlay
+        st1_meta = asm_stories.get(stories_order[0]) or {}
+        src1 = os.path.basename(str(st1_meta.get("sourceFile") or fname))
+        bd1 = backdrops_by_file.get(src1) or (next(iter(backdrops_by_file.values()), None))
+        if bd1 and (bd1.get("lines") or bd1.get("arcs")):
+            _draw_cad_backdrop_in_viewport(d1, bd1, st1_meta, map_b, (mx0 - 200.0, my0 - 200.0, mx1 + 200.0, my1 + 200.0), occ, f_cad)
+
+        # Draw clipped foundation walls
+        fnd_meta = asm.get("foundation") or {}
+        f1_env = (min(r.bbox_mm[0] for r in s1_rooms) - 350.0, min(r.bbox_mm[1] for r in s1_rooms) - 350.0,
+                  max(r.bbox_mm[2] for r in s1_rooms) + 350.0, max(r.bbox_mm[3] for r in s1_rooms) + 350.0) if s1_rooms else None
+        for fw in (fnd_meta.get("footingWalls") or []):
+            fa, fb = fw["a"], fw["b"]
+            if f1_env and not (f1_env[0] <= fa[0] <= f1_env[2] and f1_env[1] <= fa[1] <= f1_env[3] and f1_env[0] <= fb[0] <= f1_env[2] and f1_env[1] <= fb[1] <= f1_env[3]):
+                continue
+            d1.line([map_b(fa), map_b(fb)], fill=(60, 140, 80), width=3)
+
+        # Shade excluded 玄関/浴室 zones lightly
+        for r1 in s1_rooms:
+            if r1.zone_kind == "bath" or any(k in r1.name for k in ("玄関", "ポーチ", "土間", "浴室")):
+                ptl = map_b((r1.bbox_mm[0], r1.bbox_mm[3]))
+                pbr = map_b((r1.bbox_mm[2], r1.bbox_mm[1]))
+                d1.rectangle([ptl, pbr], outline=(160, 165, 175), width=2)
+                d1.line([ptl, pbr], fill=(185, 190, 198), width=1)
+                d1.line([(ptl[0], pbr[1]), (pbr[0], ptl[1])], fill=(185, 190, 198), width=1)
+
+        # Draw each crawlspace block box + colored border (①=blue, ②=red, ③..k=green)
+        b_cen_px: dict[int, tuple[float, float]] = {}
+        for cb in crawl_blocks:
+            bno = int(cb["no"])
+            bb = cb.get("bbox")
+            if not bb:
+                continue
+            ptl = map_b((bb[0], bb[3]))
+            pbr = map_b((bb[2], bb[1]))
+            col = COLORS["blue"] if bno == 1 else (COLORS["red"] if bno == 2 else (40, 140, 75))
+            d1.rectangle([ptl, pbr], outline=col, width=4 if bno in (1, 2) else 2)
+            b_cen_px[bno] = ((ptl[0] + pbr[0]) * 0.5, (ptl[1] + pbr[1]) * 0.5)
+
+        # Draw crawlspace-to-crawlspace airflow arrows from baqoolRawResult
+        b_bounds = (bx0_p + 12.0, by0_p + 50.0, bx0_p + bpw - 12.0, by0_p + bph - 12.0)
+        b_flow_lbls: list[tuple[float, float, str, tuple[int, int, int]]] = []
+        for op in raw_openings:
+            fn, tn = int(op.get("from", 0)), int(op.get("to", 0))
+            mv = float(op.get("m3h", 0.0))
+            if mv < 1.0:
+                continue
+            if fn in b_cen_px and tn in b_cen_px:
+                pa, pb = b_cen_px[fn], b_cen_px[tn]
+                dx, dy = pb[0] - pa[0], pb[1] - pa[1]
+                L = math.hypot(dx, dy)
+                if L < 22.0:
+                    continue
+                p0 = (pa[0] + 0.22 * dx, pa[1] + 0.22 * dy)
+                p1_pt = (pa[0] + 0.78 * dx, pa[1] + 0.78 * dy)
+                acol = ARROW_FILL_COLORS["blue"] if fn == 1 else ARROW_FILL_COLORS["red"]
+                seg = _draw_office_block_arrow(d1, p0, p1_pt, acol, shaft_px=3.5, head_len_px=13.0, head_w_px=9.5)
+                if seg:
+                    occ.arrows.append(seg)
+                    b_flow_lbls.append(((p0[0] + p1_pt[0]) * 0.5, (p0[1] + p1_pt[1]) * 0.5, f"{mv:.0f}m³", acol))
+
+        for cb in crawl_blocks:
+            bno = int(cb["no"])
+            if bno not in b_cen_px:
+                continue
+            cx, cy = b_cen_px[bno]
+            bt = raw_temp_by_no.get(bno, float((winter_res or {}).get("heatSourceTempC", 32.0)) if bno == 2 else 20.0)
+            m_rect = _draw_circled_room_marker(d1, cx, cy - 14.0, bno, "B", f_small, radius=13.0)
+            occ.rects.append(m_rect)
+            blbl = f"{cb.get('name', f'床下{bno}')} {bt:.1f}℃"
+            tw, th = _text_size(d1, _safe_text(blbl), f_bold)
+            lx, ly, _ = occ.place_clear(cx, cy + 16.0, tw + 10, th + 6, align="center", bounds=b_bounds)
+            bcol = COLORS["blue"] if bno == 1 else (COLORS["red"] if bno == 2 else COLORS["black"])
+            b_rect = _draw_text_badge(d1, lx, ly, blbl, f_bold, bcol, align="center", border_rgb=(bcol if bno in (1, 2) else None), pad_x=5, pad_y=2)
+            occ.rects.append(b_rect)
+
+        for fx, fy, ftxt, fcol in b_flow_lbls:
+            tw, th = _text_size(d1, _safe_text(ftxt), f_small)
+            px_l, py_l, _ = occ.place_clear(fx, fy, tw + 10, th + 6, align="center", bounds=b_bounds)
+            f_rect = _draw_text_badge(d1, px_l, py_l, ftxt, f_small, fcol, align="center", pad_x=4, pad_y=2)
+            occ.rects.append(f_rect)
+
+    # Bottom Official BAQOOL Annotation Band (Conditions + Disclaimer + 【考察と注意事項】)
     t_out = float(primary_sim.get("outdoorTempC", -10.0))
     t_uf = primary_sim.get("underfloorTempC")
     load_kw = abs(float(primary_sim.get("totalLoadW", 0.0))) / 1000.0
     uf_str = f"{float(t_uf):.1f}℃" if t_uf is not None else "-"
     cond_lines = [
-        f"・外気温 {t_out:g}℃、熱源室(床下) {uf_str} (赤枠=熱源室) でSIM入力。",
+        f"・外気温 {t_out:g}℃、熱源室(床下②) {uf_str} (赤枠=熱源室 / 青枠=①給気室) でSIM入力。",
         f"・{'暖房負荷' if primary_sim.get('mode') == 'heating' else '冷房負荷'} {load_kw:.2f}kW/h (外皮UA={ua} W/m²K・{grade})",
-        f"・冬季最小居室温度: {(winter_res or {}).get('habitableMinCoreC', '-')}℃  |  居室間差: {(winter_res or {}).get('habitableSpreadC', '-')}℃  |  フェーズ: {stage}",
+        f"・冬季最小居室温度: {(winter_res or {}).get('habitableMinMacroC', (winter_res or {}).get('habitableMinCoreC', '-'))}℃  |  居室間差: {(winter_res or {}).get('habitableSpreadMacroC', (winter_res or {}).get('habitableSpreadC', '-'))}℃",
+        f"・フェーズ: {stage}  |  床下①〜{len(crawl_blocks)} → 1F/2F連番採番",
     ]
-    cy = band_y + 4
-    for ln in cond_lines:
-        d1.text((cond_x, cy), _safe_text(ln), fill=COLORS["black"], font=f_body)
-        cy += 34
-    if t_uf is not None:
-        _draw_text_badge(d1, cond_x + 120, band_y + 132, f"熱源室(床下) {float(t_uf):.1f}℃", f_bold, COLORS["red"], align="center", border_rgb=COLORS["red"], pad_x=10, pad_y=5)
-    d1.text(
-        (cond_x, band_y + 178),
-        _safe_text("凡例:  ①床下(赤)  ①1F(青)  ①2F(緑)   |   赤矢印=温風上昇   青矢印=冷気/リタン   |   □=推奨床ガラリA案"),
-        fill=COLORS["slate"],
-        font=f_small,
-    )
-
-    # 2. Blue-framed BAQOOL Disclaimer Box
-    _draw_disclaimer_box(d1, 1020, band_y + 4, f_small, w=560)
-
-    # 3. Red-framed 【考察と注意事項】 Box
     notes_lines = _auto_build_notes_lines(uvalue_res, winter_res, summer_res, recs, review_gate)
-    _draw_notes_box(d1, 1610, band_y + 4, W - 1610 - 58, 224, "【考察と注意事項】", notes_lines, f_h2, f_small, columns=1)
+
+    if has_crawl_panel and is_two_story_pdf:
+        # Place conditions + disclaimer + notes cleanly inside bottom-right quadrant beside `床下区割図`
+        rx0 = margin_x + panel_w + panel_gap
+        ry0 = panel_rects["B"][1]
+        rw = panel_w
+        cy = ry0 + 6
+        for ln in cond_lines:
+            d1.text((rx0 + 6, cy), _safe_text(ln), fill=COLORS["black"], font=f_body)
+            cy += 34
+        if t_uf is not None:
+            _draw_text_badge(d1, rx0 + 135, cy + 20, f"熱源室② {float(t_uf):.1f}℃", f_bold, COLORS["red"], align="center", border_rgb=COLORS["red"], pad_x=10, pad_y=5)
+        d1.text((rx0 + 270, cy + 10), _safe_text("凡例: ①床下(赤)  1F(青)  2F(緑)  |  赤矢印=温風  青矢印=冷気/給気"), fill=COLORS["slate"], font=f_small)
+        cy += 58
+        _draw_disclaimer_box(d1, rx0, cy, f_small, w=min(560, rw))
+        ny = cy + 122
+        nh = max(140, (ry0 + panel_rects["B"][3]) - ny)
+        _draw_notes_box(d1, rx0, ny, rw, nh, "【考察と注意事項】", notes_lines, f_h2, f_small, columns=1)
+    else:
+        band_y = H - 284
+        cond_x = 58
+        cy = band_y + 4
+        for ln in cond_lines[:3]:
+            d1.text((cond_x, cy), _safe_text(ln), fill=COLORS["black"], font=f_body)
+            cy += 34
+        if t_uf is not None:
+            _draw_text_badge(d1, cond_x + 120, band_y + 130, f"熱源室② {float(t_uf):.1f}℃", f_bold, COLORS["red"], align="center", border_rgb=COLORS["red"], pad_x=10, pad_y=5)
+        d1.text((cond_x, band_y + 174), _safe_text("凡例:  ①床下(赤)  1F(青)  2F(緑)   |   赤矢印=温風上昇   青矢印=冷気/リタン   |   □=推奨床ガラリA案"), fill=COLORS["slate"], font=f_small)
+        _draw_disclaimer_box(d1, 1020, band_y + 4, f_small, w=560)
+        _draw_notes_box(d1, 1610, band_y + 4, W - 1610 - 58, 224, "【考察と注意事項】", notes_lines, f_h2, f_small, columns=1)
 
     # =========================================================================
     # PAGE 2: Official Engineering & `室温確認` Appendix (Crisp White BAQOOL Tables)
@@ -868,19 +1013,43 @@ def _generate_pil_pdf(
     for cx, htxt in zip(cols_x, headers):
         d2.text((cx, y + 9), _safe_text(htxt), fill=COLORS["black"], font=f_small)
     y += 40
-    for idx, r in enumerate(model.rooms[:15], start=1):
+    for cb in crawl_blocks[:8]:
+        bno = int(cb["no"])
+        bt = raw_temp_by_no.get(bno, 0.0)
+        d2.rectangle([(58, y), (W - 58, y + 32)], fill=(250, 246, 246) if bno == 2 else (244, 248, 255) if bno == 1 else (255, 255, 255), outline=(208, 214, 222), width=1)
+        vals_b = [
+            str(bno),
+            f"{cb.get('name', f'床下{bno}')} (床下)",
+            f"{float(cb.get('area_m2', 0.0)):.1f}",
+            str(cb.get("zone_kind", "crawlspace")),
+            f"{bt:.1f}℃",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "熱源/給気" if bno in (1, 2) else "-",
+        ]
+        for ci, (cx, val) in enumerate(zip(cols_x, vals_b)):
+            rgb = COLORS["red"] if (bno == 2 and ci in (0, 1, 4)) else (COLORS["blue"] if (bno == 1 and ci in (0, 1, 4)) else COLORS["black"])
+            d2.text((cx, y + 6), _safe_text(str(val)), fill=rgb, font=f_small)
+        y += 32
+
+    for idx, r in enumerate(model.rooms[:16], start=1):
         wr = w_by_ref.get(r.ref, {})
         cr = c_by_ref.get(r.ref, {})
-        cold_row = wr and r.zone_kind == "habitable" and float(wr.get("coreLowerTempC", 99)) < 20.0
-        d2.rectangle([(58, y), (W - 58, y + 36)], fill=(255, 245, 245) if cold_row else (255, 255, 255), outline=(208, 214, 222), width=1)
+        cold_row = wr and r.zone_kind == "habitable" and float(wr.get("macroTempC", wr.get("coreLowerTempC", 99))) < 20.0
+        d2.rectangle([(58, y), (W - 58, y + 32)], fill=(255, 245, 245) if cold_row else (255, 255, 255), outline=(208, 214, 222), width=1)
         w_sup = wr.get("netSupplyW", wr.get("loadW", 0.0)) if wr else 0.0
         c_sup = cr.get("netSupplyW", cr.get("loadW", 0.0)) if cr else 0.0
+        g_no = global_no.get(r.ref, idx + len(crawl_blocks))
         vals = [
-            str(idx),
+            str(g_no),
             f"{r.name} ({r.story})",
             f"{r.area_m2:.1f}",
             r.zone_kind,
-            f"{wr.get('coreLowerTempC', 0):.1f}℃" if wr else "-",
+            f"{wr.get('macroTempC', wr.get('coreLowerTempC', 0)):.1f}℃" if wr else "-",
             f"{wr.get('perimeterTempC', 0):.1f}℃" if wr else "-",
             f"{wr.get('horizontalSpreadC', 0):.1f}℃" if wr else "-",
             f"{wr.get('shortCircuitPct', 0):.1f}%" if wr else "-",
@@ -891,8 +1060,8 @@ def _generate_pil_pdf(
         ]
         for ci, (cx, val) in enumerate(zip(cols_x, vals)):
             rgb = COLORS["red"] if (cold_row and ci in (1, 4, 5)) else COLORS["black"]
-            d2.text((cx, y + 7), _safe_text(str(val)), fill=rgb, font=f_small)
-        y += 36
+            d2.text((cx, y + 6), _safe_text(str(val)), fill=rgb, font=f_small)
+        y += 32
 
     # Block 3: Floor Grille A/B/C vs Near-Door Comparison
     y += 24

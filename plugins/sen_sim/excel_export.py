@@ -175,11 +175,32 @@ def export_sen_sim_xlsx(
         [],
         ["室番号", "階", "室名", "種別", "面積(m2)", "冬 マクロ(℃)", "冬 3分割平均(℃)", "冬 水平最小(℃)", "水平温度差(℃)", "ショートサーキット(%)", "夏 3分割平均(℃)", "夏 水平最大(℃)", "暖房供給熱量(W)"],
     ]
+    crawl_blocks = list((winter_res or {}).get("crawlspaceBlocks") or [])
+    global_no = {str(k): int(v) for k, v in ((winter_res or {}).get("globalNoByRef") or {}).items()}
+    raw_temp_by_no = {int(r["no"]): float(r["temp"]) for r in (((winter_res or {}).get("baqoolRawResult") or {}).get("rooms") or [])}
+    for cb in crawl_blocks:
+        bno = int(cb["no"])
+        s1_rows.append([
+            bno,
+            "B(床下)",
+            cb.get("name", f"床下{bno}"),
+            cb.get("zone_kind", "crawlspace"),
+            round(float(cb.get("area_m2", 0.0)), 2),
+            round(raw_temp_by_no.get(bno, 0.0), 2),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ])
     for idx, r in enumerate(model.rooms, start=1):
         wr = w_by_ref.get(r.ref, {})
         cr = c_by_ref.get(r.ref, {})
+        g_no = global_no.get(r.ref, idx + len(crawl_blocks))
         s1_rows.append([
-            idx,
+            g_no,
             r.story,
             r.name,
             r.zone_kind,

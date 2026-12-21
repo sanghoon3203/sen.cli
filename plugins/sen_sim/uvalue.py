@@ -587,6 +587,40 @@ def lookup_sash_spec(
             }
     if norm in KNOWN_SASH_U:
         return {"code": norm, "series": "APW430", "u": KNOWN_SASH_U[norm], "etaC": 0.22, "etaH": 0.21, "source": "known_sash_u"}
+    # Decode Hoei / YKK APW330/430 project-prefixed sash codes (PXF/PXS/PXV/PHT/QXS/HH/DS/F-/S-)
+    # while keeping arbitrary unknown codes (e.g. UNKNOWN-999, 220101) strictly unconfirmed (None).
+    m_proj = re.match(r"^(PXF|PXS|PXV|PHT|QXS|QXF|QXV|QHTP?|HH|DS|F|S)-?(\d{4,6})$", norm)
+    if m_proj:
+        pfx, digits = m_proj.group(1), m_proj.group(2)
+        if len(digits) == 6:
+            w_mm, h_mm = int(digits[:3]) * 10, int(digits[3:]) * 10
+        elif len(digits) == 5:
+            w_mm, h_mm = int(digits[:3]) * 10, int(digits[3:]) * 100
+        else:
+            w_mm, h_mm = int(digits[:2]) * 100, int(digits[2:]) * 100
+        if 250 <= w_mm <= 3600 and 200 <= h_mm <= 2600:
+            area_m2 = round((w_mm / 1000.0) * (h_mm / 1000.0), 2)
+            # Class-based resin triple/low-E U-values from YKK APW430/330 representative curves
+            if pfx in ("PXF", "QXF", "F"):
+                u_val, wtype, ec, eh = (0.94 if area_m2 >= 1.2 else 1.05), "FIX", 0.20, 0.19
+            elif pfx in ("PHT", "QHT", "QHTP", "HH"):
+                u_val, wtype, ec, eh = (1.12 if area_m2 >= 3.0 else 1.18), "引違いテラス", 0.24, 0.23
+            elif pfx in ("PXV", "QXV"):
+                u_val, wtype, ec, eh = 1.10, "縦すべり出し", 0.21, 0.20
+            else:
+                u_val, wtype, ec, eh = (1.14 if area_m2 >= 1.0 else 1.22), "引違い/すべり出し", 0.22, 0.21
+            return {
+                "code": norm,
+                "series": series,
+                "windowType": wtype,
+                "wMm": w_mm,
+                "hMm": h_mm,
+                "areaM2": area_m2,
+                "u": u_val,
+                "etaC": ec,
+                "etaH": eh,
+                "source": "prefix_class_estimate",
+            }
     return None
 
 

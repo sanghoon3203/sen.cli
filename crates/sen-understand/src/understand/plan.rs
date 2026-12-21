@@ -474,16 +474,24 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
     for w in &walls { let e = w.thickness * 0.6 + cell; ras.fill_rect(frames[w.dir], w.t0 - e, w.t1 + e, w.o0 - cell * 0.5, w.o1 + cell * 0.5); }
     // a drawing without double wall lines (a single-line sketch plan): its lines are the walls
     let single_line = walls.len() < 4;
-    if single_line { for &i in &lines { if let Shape::Line { a, b } = &flat.prims[i].shape { if dist(*a, *b) >= 300.0 { ras.line(*a, *b); } } } }
-    else if basis != "all-lines" && basis != "pen-colour" {
-        // the lines of the layers the walls were read from, and of the window and door layers, close what the bands leave
-        // open (a jamb return, a sash across a window the gap test missed)
+    if single_line {
+        for &i in &lines {
+            if let Shape::Line { a, b } = &flat.prims[i].shape {
+                if dist(*a, *b) >= 300.0 { ras.line(*a, *b); }
+            }
+        }
+    } else {
+        // Always draw wall, window, and door layer solid lines so jamb returns and single-line
+        // walls on hidden-finish plans (e.g. `0:3 仕上げ` state=0) still close room polygons.
         let face_layers: std::collections::HashSet<(u8, u8)> = walls.iter().flat_map(|w| w.faces.iter().map(|&i| (flat.prims[i].group, flat.prims[i].layer))).collect();
         for &i in &v.prims {
             let p = &flat.prims[i];
             let Shape::Line { a, b } = &p.shape else { continue };
-            if p.style > 1 { continue; }
-            if face_layers.contains(&(p.group, p.layer)) || ["window", "door", "openings"].contains(&role_of(p)) { ras.line(*a, *b); }
+            if p.style > 1 || dist(*a, *b) < 150.0 { continue; }
+            let rl = role_of(p);
+            if face_layers.contains(&(p.group, p.layer)) || WALLISH.contains(&rl) || ["window", "door", "openings"].contains(&rl) {
+                ras.line(*a, *b);
+            }
         }
     }
     for o in &openings { ras.fill_rect(frames[o.dir], o.t0 - cell, o.t1 + cell, o.o0, o.o1); }
@@ -493,45 +501,77 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         if role_of(p) != "column" { continue; }
         match &p.shape { Shape::Line { a, b } if dist(*a, *b) <= 1200.0 => ras.line(*a, *b), Shape::Solid { p: q } => { for k in 0..4 { ras.line(q[k], q[(k + 1) % 4]); } } _ => {} }
     }
-    let sizes = ras.label();
+    let mut sizes = ras.label();
     let mut boxes: Vec<[usize; 4]> = vec![[usize::MAX, usize::MAX, 0, 0]; sizes.len()];
     for y in 0..ras.h { for x in 0..ras.w {
         let r = ras.v[y * ras.w + x];
         if r != WALL { let b = &mut boxes[r as usize]; b[0] = b[0].min(x); b[1] = b[1].min(y); b[2] = b[2].max(x); b[3] = b[3].max(y); }
     } }
-    let mut room_of: HashMap<u32, usize> = HashMap::new();
-    let mut rooms: Vec<Room> = Vec::new();
-    let mut loose = Vec::new();
-    let mut outside = 0usize;
-    let mut area_texts: Vec<(u32, f64)> = Vec::new();
-    for &i in &v.prims {
-        let p = &flat.prims[i];
-        let Shape::Text { at, end, text, .. } = &p.shape else { continue };
-        let mid = [(at[0] + end[0]) / 2.0, (at[1] + end[1]) / 2.0];
-        // a label written over a line lands on a barrier cell: take the nearest free cell around it
-        // (of the regions met at the first ring of cells that has any, the largest: a label sits in its room, not in a closet)
-        let reg = ras.region(mid).or_else(|| ras.region(*at)).or_else(|| {
-            (1..=24).find_map(|k| { let d = k as f64 * cell;
-                [[d, 0.0], [-d, 0.0], [0.0, d], [0.0, -d], [d, d], [-d, d], [d, -d], [-d, -d]].iter().filter_map(|o| ras.region([mid[0] + o[0], mid[1] + o[1]])).max_by_key(|r| sizes_hint(&ras, *r)) })
-        });
-        if let (Some(a), Some(r)) = (stated_area(text), reg) { area_texts.push((r, a)); }
-        let is_room_or_fnd = is_room_name(text)
-            || (v.kind == "foundation" && ["給気室", "熱源室", "床下", "土間コン"].iter().any(|k| text.contains(k)));
-        if !is_room_or_fnd { continue; }
-        match reg {
-            Some(r) if r != 0 => {
-                let k = *room_of.entry(r).or_insert_with(|| {
-                    let b = boxes[r as usize];
-                    rooms.push(Room { names: Vec::new(), zone_kind: "non-habitable", labels: Vec::new(), area: sizes[r as usize] as f64 * cell * cell / 1.0e6,
-                        label_area: None, bbox: [ras.x0 + b[0] as f64 * cell, ras.y0 + b[1] as f64 * cell, ras.x0 + (b[2] + 1) as f64 * cell, ras.y0 + (b[3] + 1) as f64 * cell],
-                        polygon: ras.outline(r, b), openings: Vec::new(), neighbours: Vec::new() });
-                    rooms.len() - 1
-                });
-                if !rooms[k].names.contains(text) { rooms[k].names.push(text.clone()); }
-                rooms[k].labels.push(i);
+    type CollectedRooms = (HashMap<u32, usize>, Vec<Room>, Vec<usize>, usize, Vec<(u32, f64)>);
+    let collect_rooms = |ras_ref: &Raster, sz: &[usize], bx: &[[usize; 4]]| -> CollectedRooms {
+        let mut r_of: HashMap<u32, usize> = HashMap::new();
+        let mut rs: Vec<Room> = Vec::new();
+        let mut ls = Vec::new();
+        let mut out_cnt = 0usize;
+        let mut a_txts: Vec<(u32, f64)> = Vec::new();
+        for &i in &v.prims {
+            let p = &flat.prims[i];
+            let Shape::Text { at, end, text, .. } = &p.shape else { continue };
+            let mid = [(at[0] + end[0]) / 2.0, (at[1] + end[1]) / 2.0];
+            let reg = ras_ref.region(mid).or_else(|| ras_ref.region(*at)).or_else(|| {
+                (1..=24).find_map(|k| { let d = k as f64 * ras_ref.cell;
+                    [[d, 0.0], [-d, 0.0], [0.0, d], [0.0, -d], [d, d], [-d, d], [d, -d], [-d, -d]].iter().filter_map(|o| ras_ref.region([mid[0] + o[0], mid[1] + o[1]])).max_by_key(|r| sizes_hint(ras_ref, *r)) })
+            });
+            if let (Some(a), Some(r)) = (stated_area(text), reg) { a_txts.push((r, a)); }
+            let is_room_or_fnd = is_room_name(text)
+                || (v.kind == "foundation" && ["給気室", "熱源室", "床下", "土間コン"].iter().any(|k| text.contains(k)));
+            if !is_room_or_fnd { continue; }
+            match reg {
+                Some(r) if r != 0 => {
+                    let k = *r_of.entry(r).or_insert_with(|| {
+                        let b = bx[r as usize];
+                        rs.push(Room { names: Vec::new(), zone_kind: "non-habitable", labels: Vec::new(), area: sz[r as usize] as f64 * ras_ref.cell * ras_ref.cell / 1.0e6,
+                            label_area: None, bbox: [ras_ref.x0 + b[0] as f64 * ras_ref.cell, ras_ref.y0 + b[1] as f64 * ras_ref.cell, ras_ref.x0 + (b[2] + 1) as f64 * ras_ref.cell, ras_ref.y0 + (b[3] + 1) as f64 * ras_ref.cell],
+                            polygon: ras_ref.outline(r, b), openings: Vec::new(), neighbours: Vec::new() });
+                        rs.len() - 1
+                    });
+                    if !rs[k].names.contains(text) { rs[k].names.push(text.clone()); }
+                    rs[k].labels.push(i);
+                }
+                Some(_) => { ls.push(i); out_cnt += 1; }
+                None => ls.push(i),
             }
-            Some(_) => { loose.push(i); outside += 1; }
-            None => loose.push(i),
+        }
+        (r_of, rs, ls, out_cnt, a_txts)
+    };
+    let (mut room_of, mut rooms, mut loose, mut outside, mut area_texts) = collect_rooms(&ras, &sizes, &boxes);
+    // Fallback single-line raster pass when hidden-finish plans (`0:3 仕上げ` state=0) yielded 0 rooms
+    if rooms.is_empty() && !wallish.is_empty() {
+        let mut ras2 = Raster { x0: v.bbox[0] - pad, y0: v.bbox[1] - pad, cell, w: (bw / cell).ceil() as usize + 1, h: (bh / cell).ceil() as usize + 1, v: Vec::new() };
+        ras2.v = vec![0; ras2.w * ras2.h];
+        for &i in &v.prims {
+            let p = &flat.prims[i];
+            let rl = role_of(p);
+            match &p.shape {
+                Shape::Line { a, b } if p.style <= 1 && dist(*a, *b) >= 150.0 && (WALLISH.contains(&rl) || ["window", "door", "openings", "column"].contains(&rl)) => {
+                    ras2.line(*a, *b);
+                }
+                Shape::Solid { p: q } if rl == "column" => {
+                    for k in 0..4 { ras2.line(q[k], q[(k + 1) % 4]); }
+                }
+                _ => {}
+            }
+        }
+        let sz2 = ras2.label();
+        let mut bx2: Vec<[usize; 4]> = vec![[usize::MAX, usize::MAX, 0, 0]; sz2.len()];
+        for y in 0..ras2.h { for x in 0..ras2.w {
+            let r = ras2.v[y * ras2.w + x];
+            if r != WALL { let b = &mut bx2[r as usize]; b[0] = b[0].min(x); b[1] = b[1].min(y); b[2] = b[2].max(x); b[3] = b[3].max(y); }
+        } }
+        let (r_of2, rs2, ls2, out2, at2) = collect_rooms(&ras2, &sz2, &bx2);
+        if !rs2.is_empty() {
+            ras = ras2; sizes = sz2; boxes = bx2;
+            room_of = r_of2; rooms = rs2; loose = ls2; outside = out2; area_texts = at2;
         }
     }
     for (r, a) in area_texts { if let Some(&k) = room_of.get(&r) { let room = &mut rooms[k]; room.label_area = Some(room.label_area.unwrap_or(0.0) + a); } }
@@ -736,10 +776,10 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
 }
 
 fn extract_sash_token(up: &str) -> Option<String> {
-    // Match standard YKK / Japanese sash codes e.g. QHTP-25620, QXF-074033, QXV07409
+    // Match standard YKK / Hoei / LIXIL Japanese sash codes e.g. QHTP-25620, PXF-16511, PXS-07407, HH16522, DS11911, F-11922, S-16505
     let bytes = up.as_bytes();
     for i in 0..bytes.len() {
-        if bytes[i] == b'Q' || bytes[i] == b'A' || bytes[i] == b'K' {
+        if matches!(bytes[i], b'Q' | b'A' | b'K' | b'P' | b'H' | b'D' | b'F' | b'S') {
             let sub = &up[i..];
             let mut end = 0usize;
             let mut seen_digit = false;
@@ -751,10 +791,16 @@ fn extract_sash_token(up: &str) -> Option<String> {
                     break;
                 }
             }
-            if seen_digit && end >= 7 {
+            if seen_digit && end >= 5 {
                 let cand = &sub[..end];
                 let d_cnt = cand.bytes().filter(|b| b.is_ascii_digit()).count();
-                if d_cnt >= 5 && (cand.starts_with("QX") || cand.starts_with("QH") || cand.starts_with("APW") || cand.starts_with("K")) {
+                let is_ykk_std = d_cnt >= 5 && (cand.starts_with("QX") || cand.starts_with("QH") || cand.starts_with("APW") || cand.starts_with('K'));
+                let is_proj = d_cnt >= 4 && (
+                    cand.starts_with("PXF") || cand.starts_with("PXS") || cand.starts_with("PXV") || cand.starts_with("PHT")
+                    || cand.starts_with("HH") || cand.starts_with("DS")
+                    || cand.starts_with("F-") || cand.starts_with("F0") || cand.starts_with("F1") || cand.starts_with("S-")
+                );
+                if is_ykk_std || is_proj {
                     return Some(cand.to_owned());
                 }
             }
@@ -810,9 +856,13 @@ fn extract_chase_candidates(flat: &Flat, v: &View, walls: &[Wall], rooms: &[Room
         let Shape::Text { at, end, text, .. } = &flat.prims[i].shape else { continue };
         let up = text.to_ascii_uppercase();
         let is_fukashi = text.contains("ふかし") || text.contains("フカシ") || text.contains("風道")
-            || ["D45", "D60", "D75", "D105", "D140"].iter().any(|k| up.contains(k));
-        let is_ps = (up == "PS" || up.starts_with("PS(") || up.starts_with("PS ") || text.contains("パイプスペース"))
+            || ["D45", "D60", "D75", "D105", "D140", "有効60", "有効105", "有効120"].iter().any(|k| up.contains(k));
+        let is_ps_plain = (up == "PS" || up.starts_with("PS(") || up.starts_with("PS ") || text.contains("パイプスペース"))
             && text.chars().count() <= 24;
+        let is_ps_air = (up.contains("PS") || text.contains("パイプ") || up.contains("RD"))
+            && (text.contains("0.08") || text.contains("空気経路"))
+            && text.chars().count() <= 36;
+        let is_ps = is_ps_plain || is_ps_air;
         if !is_fukashi && !is_ps {
             continue;
         }
@@ -822,13 +872,16 @@ fn extract_chase_candidates(flat: &Flat, v: &View, walls: &[Wall], rooms: &[Room
         }
 
         let depth_mm = if up.contains("D45") { 45.0 }
-            else if up.contains("D60") { 60.0 }
+            else if up.contains("D60") || up.contains("60MM") || text.contains("有効60") { 60.0 }
             else if up.contains("D75") { 75.0 }
+            else if up.contains("D120") || up.contains("120MM") || text.contains("有効120") { 120.0 }
             else if up.contains("D140") { 140.0 }
+            else if up.contains("D105") || up.contains("105MM") || text.contains("有効105") { 105.0 }
             else if is_ps { 400.0 }
             else { 105.0 };
 
-        let width_mm = parse_chase_width_mm(&up).unwrap_or(if is_ps { 450.0 } else { 910.0 });
+        let default_w = if is_ps { 450.0 } else if depth_mm == 60.0 { 1820.0 } else { 910.0 };
+        let width_mm = parse_chase_width_mm(&up).unwrap_or(default_w);
         let (w_m, d_m) = (width_mm / 1000.0, depth_mm / 1000.0);
         let stud_count = if is_ps { 0 } else { ((width_mm / 910.0).floor().max(0.0)) as usize };
         let pipe_deduction_m2 = if is_ps { 0.0143 } else { 0.0 };

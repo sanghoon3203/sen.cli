@@ -14,6 +14,7 @@ Couples:
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -93,6 +94,8 @@ class RoomZone:
     ua_gnd_wk: float = 0.0
     solar_win_w_factor: float = 0.0
     internal_gain_w: float = 0.0
+    sub_polygons_mm: list[list[list[float]]] = field(default_factory=list)
+    sub_bboxes_mm: list[list[float]] = field(default_factory=list)
 
 
 @dataclass
@@ -153,22 +156,283 @@ def _room_overlap_edge(b1: list[float], b2: list[float], tol: float = 350.0) -> 
     return None
 
 
+def _strip_mid_dots(s: str) -> str:
+    return re.sub(r"[・･.\s　]+", "", str(s))
+
+
 def _pick_primary_room_name(names: list[Any], area_m2: float) -> str:
-    """Prefer habitable names (LDK, 洋室, 和室) over secondary storage labels (収納, クローゼット)."""
+    """Prefer lived-in names (LDK > 洋室/主寝室 > 洗面/UT > 浴室 > トイレ > 玄関・ホール) over storage labels."""
     cleaned = [str(n).strip() for n in names if str(n).strip() and not str(n).strip().startswith("(")]
     if not cleaned:
         return "Room"
-    storage_kw = ("収納", "クローゼット", "CL", "物入", "押入", "埋込", "床下")
-    hab_kw = ("LDK", "ＬＤＫ", "L・D・K", "リビング", "洋室", "和室", "主寝室", "寝室", "ダイニング", "キッチン")
-    hab_names = [n for n in cleaned if any(k in n for k in hab_kw)]
-    if hab_names:
-        if area_m2 >= 20.0 and any("LDK" in n or "ＬＤＫ" in n or "L・D・K" in n for n in hab_names):
-            return next(n for n in hab_names if "LDK" in n or "ＬＤＫ" in n or "L・D・K" in n)
-        if area_m2 >= 20.0 and "洋室A" in hab_names:
-            return "LDK・洋室A"
-        return hab_names[0]
-    non_stor = [n for n in cleaned if not any(k in n for k in storage_kw)]
-    return non_stor[0] if non_stor else cleaned[0]
+    priority_groups: list[tuple[tuple[str, ...], str | None]] = [
+        (("LDK", "ＬＤＫ", "リビングダイニングキッチン"), "LDK"),
+        (("LD", "ＬＤ", "DK", "ＤＫ", "リビング", "ダイニング", "キッチン", "台所"), None),
+        (("主寝室", "寝室", "洋室", "和室", "子供室", "子供部屋"), None),
+        (("書斎", "フリースペース", "ファミリールーム", "サンルーム"), None),
+        (("洗面脱衣", "洗面所", "洗面室", "洗面スペース", "洗面", "脱衣室", "脱衣所", "脱衣", "ユーティリティー", "ユーティリティ", "ランドリー", "UT"), None),
+        (("浴室", "UB"), None),
+        (("トイレ", "WC", "ＷＣ", "便所"), None),
+        (("玄関・ホール", "玄関ホール", "ホール", "廊下", "玄関"), None),
+        (("階段",), None),
+        (("WIC", "WCL", "FCL"), None),
+        (("パントリー", "食品庫", "クローゼット", "CL", "土間収納", "SCL", "SIC", "収納", "物入", "押入", "納戸"), None),
+    ]
+    for kws, canonical in priority_groups:
+        for n in cleaned:
+            comp = _strip_mid_dots(n).upper()
+            for kw in kws:
+                kw_u = kw.upper()
+                if kw_u == "UT":
+                    if comp == "UT" or comp.startswith("UT(") or comp.startswith("UT（"):
+                        return canonical or n
+                elif kw_u in comp or kw in n:
+                    if canonical == "LDK" and area_m2 >= 6.0:
+                        return "LDK"
+                    return canonical or n
+    return cleaned[0]
+
+
+def _is_small_absorbable_storage(name: str, area_m2: float) -> bool:
+    s = _strip_mid_dots(name)
+    up = s.upper()
+    if any(k in up for k in ("LDK", "リビング", "ダイニング", "洋室", "和室", "主寝室", "寝室", "書斎", "洗面", "脱衣", "ユーティリティ", "浴室", "UB", "トイレ", "WC", "玄関", "ホール", "廊下", "階段", "WIC", "WCL")):
+        if not any(k in s for k in ("玄関収納", "埋込収納", "階段下収納", "洗面収納", "トイレ収納")):
+            return False
+    if any(k in s for k in ("埋込収納", "階段下収納", "玄関収納")):
+        return area_m2 < 4.5
+    if any(k in s for k in ("パントリー", "食品庫")):
+        return area_m2 < 4.5
+    if any(k in s for k in ("土間収納",)) or any(k in up for k in ("SCL", "SIC")):
+        return area_m2 < 4.0
+    if any(k in s for k in ("収納", "物入", "押入", "納戸")):
+        return area_m2 < 4.0
+    if "クローゼット" in s or up == "CL":
+        return area_m2 < 3.5
+    return False
+
+
+def _shared_edge_len_bbox(b1: list[float], b2: list[float], tol: float = 380.0) -> float:
+    x_ov = min(b1[2], b2[2]) - max(b1[0], b2[0])
+    y_ov = min(b1[3], b2[3]) - max(b1[1], b2[1])
+    best = 0.0
+    if x_ov >= 250.0:
+        for ya in (b1[1], b1[3]):
+            for yb in (b2[1], b2[3]):
+                if abs(ya - yb) <= tol:
+                    best = max(best, x_ov)
+    if y_ov >= 250.0:
+        for xa in (b1[0], b1[2]):
+            for xb in (b2[0], b2[2]):
+                if abs(xa - xb) <= tol:
+                    best = max(best, y_ov)
+    return best
+
+
+def _consolidate_story_rooms(
+    raw_rooms: list[dict[str, Any]],
+    open_boundaries: list[dict[str, Any]],
+    story_texts: list[dict[str, Any]],
+    story_id: str,
+) -> list[dict[str, Any]]:
+    """Apply BAQOOL '1 lived-in space = 1 block number' rules without mutating non-overlapping synthetic tests."""
+    items: list[dict[str, Any]] = []
+    for r in raw_rooms:
+        zk = str(r.get("zoneKind", "habitable"))
+        if zk in ("void", "exterior"):
+            continue
+        bb = [float(x) for x in (r.get("bbox") or [0.0, 0.0, 3640.0, 3640.0])]
+        area = max(float(r.get("areaM2") or r.get("area") or 6.0), 0.3)
+        names = [str(n).strip() for n in (r.get("names") or ["Room"]) if str(n).strip()]
+        items.append({
+            **r,
+            "ref": str(r.get("ref", f"{story_id}:room:{len(items) + 1}")),
+            "names": names,
+            "primaryName": _pick_primary_room_name(names, area),
+            "zoneKind": zk,
+            "areaM2": area,
+            "bbox": bb,
+            "polygon": list(r.get("polygon") or []),
+            "subPolygons": [list(r.get("polygon") or [])] if len(r.get("polygon") or []) >= 3 else [],
+            "subBboxes": [list(bb)],
+            "openRefs": set(),
+        })
+    if not items:
+        return items
+
+    by_ref = {it["ref"]: it for it in items}
+    for ob in open_boundaries or []:
+        ra, rb = str(ob.get("roomARef") or ""), str(ob.get("roomBRef") or "")
+        if ra in by_ref and rb in by_ref and ra != rb:
+            by_ref[ra]["openRefs"].add(rb)
+            by_ref[rb]["openRefs"].add(ra)
+
+    # 1. Split multi-bedroom merged polygons (e.g. `['洋室B', '洋室C']` in 2F plans)
+    split_out: list[dict[str, Any]] = []
+    for it in items:
+        bed_labels: list[str] = []
+        seen_b: set[str] = set()
+        for nm in it["names"]:
+            if any(k in nm for k in ("洋室", "主寝室", "寝室", "和室")) and nm not in seen_b:
+                seen_b.add(nm)
+                bed_labels.append(nm)
+        if len(bed_labels) >= 2 and it["areaM2"] >= 9.0:
+            bb = it["bbox"]
+            # Locate label centroids inside bbox from story_texts
+            pts: list[tuple[str, float, float]] = []
+            for lbl in bed_labels[:2]:
+                hit_pt = None
+                for tv in story_texts:
+                    tt = str(tv.get("text") or "").strip()
+                    at = tv.get("at") or [0.0, 0.0]
+                    tx, ty = float(at[0]), float(at[1])
+                    if (lbl in tt or tt == lbl) and (bb[0] - 400.0 <= tx <= bb[2] + 400.0) and (bb[1] - 400.0 <= ty <= bb[3] + 400.0):
+                        hit_pt = (lbl, tx, ty)
+                        break
+                if hit_pt is not None:
+                    pts.append(hit_pt)
+            dx_b, dy_b = bb[2] - bb[0], bb[3] - bb[1]
+            split_axis = "X" if dx_b >= dy_b else "Y"
+            if len(pts) == 2 and math.hypot(pts[0][1] - pts[1][1], pts[0][2] - pts[1][2]) >= 1200.0:
+                if abs(pts[0][1] - pts[1][1]) >= abs(pts[0][2] - pts[1][2]):
+                    split_axis = "X"
+                    raw_mid = (pts[0][1] + pts[1][1]) * 0.5
+                    lo_first = pts[0][0] if pts[0][1] <= pts[1][1] else pts[1][0]
+                    hi_first = pts[1][0] if pts[0][1] <= pts[1][1] else pts[0][0]
+                else:
+                    split_axis = "Y"
+                    raw_mid = (pts[0][2] + pts[1][2]) * 0.5
+                    lo_first = pts[0][0] if pts[0][2] <= pts[1][2] else pts[1][0]
+                    hi_first = pts[1][0] if pts[0][2] <= pts[1][2] else pts[0][0]
+            else:
+                raw_mid = (bb[0] + bb[2]) * 0.5 if split_axis == "X" else (bb[1] + bb[3]) * 0.5
+                lo_first, hi_first = bed_labels[0], bed_labels[1]
+            if split_axis == "X":
+                cut = bb[0] + round((raw_mid - bb[0]) / 455.0) * 455.0
+                cut = max(bb[0] + 910.0, min(bb[2] - 910.0, cut))
+                frac = (cut - bb[0]) / max(dx_b, 1.0)
+                bb_a, bb_b = [bb[0], bb[1], cut, bb[3]], [cut, bb[1], bb[2], bb[3]]
+            else:
+                cut = bb[1] + round((raw_mid - bb[1]) / 455.0) * 455.0
+                cut = max(bb[1] + 910.0, min(bb[3] - 910.0, cut))
+                frac = (cut - bb[1]) / max(dy_b, 1.0)
+                bb_a, bb_b = [bb[0], bb[1], bb[2], cut], [bb[0], cut, bb[2], bb[3]]
+            if 0.25 <= frac <= 0.75:
+                split_out.append({
+                    **it,
+                    "ref": f"{it['ref']}_a",
+                    "names": [lo_first],
+                    "primaryName": lo_first,
+                    "zoneKind": "habitable",
+                    "areaM2": round(it["areaM2"] * frac, 2),
+                    "bbox": bb_a,
+                    "polygon": [[bb_a[0], bb_a[1]], [bb_a[2], bb_a[1]], [bb_a[2], bb_a[3]], [bb_a[0], bb_a[3]]],
+                    "subPolygons": [[[bb_a[0], bb_a[1]], [bb_a[2], bb_a[1]], [bb_a[2], bb_a[3]], [bb_a[0], bb_a[3]]]],
+                    "subBboxes": [list(bb_a)],
+                })
+                split_out.append({
+                    **it,
+                    "ref": f"{it['ref']}_b",
+                    "names": [hi_first],
+                    "primaryName": hi_first,
+                    "zoneKind": "habitable",
+                    "areaM2": round(it["areaM2"] * (1.0 - frac), 2),
+                    "bbox": bb_b,
+                    "polygon": [[bb_b[0], bb_b[1]], [bb_b[2], bb_b[1]], [bb_b[2], bb_b[3]], [bb_b[0], bb_b[3]]],
+                    "subPolygons": [[[bb_b[0], bb_b[1]], [bb_b[2], bb_b[1]], [bb_b[2], bb_b[3]], [bb_b[0], bb_b[3]]]],
+                    "subBboxes": [list(bb_b)],
+                })
+                continue
+        split_out.append(it)
+    items = split_out
+
+    # 2. Absorb small storage / closet / pantry alcoves into best adjacent lived-in room
+    def _merge_into(parent: dict[str, Any], child: dict[str, Any], new_name: str | None = None) -> None:
+        pb, cb = parent["bbox"], child["bbox"]
+        parent["bbox"] = [min(pb[0], cb[0]), min(pb[1], cb[1]), max(pb[2], cb[2]), max(pb[3], cb[3])]
+        parent["areaM2"] = round(parent["areaM2"] + child["areaM2"], 2)
+        parent["names"] = list(dict.fromkeys(parent["names"] + child["names"]))
+        parent["openRefs"] = (parent["openRefs"] | child["openRefs"]) - {parent["ref"], child["ref"]}
+        parent["subPolygons"] = list(parent.get("subPolygons") or []) + list(child.get("subPolygons") or [])
+        parent["subBboxes"] = list(parent.get("subBboxes") or [list(pb)]) + list(child.get("subBboxes") or [list(cb)])
+        # Drop stale concave polygon when merged with a rectangle so PDF tint stays clean & full
+        parent["polygon"] = []
+        if new_name:
+            parent["primaryName"] = new_name
+
+    changed = True
+    while changed and len(items) > 1:
+        changed = False
+        small_idx = next(
+            (i for i, it in enumerate(items) if _is_small_absorbable_storage(it["primaryName"], it["areaM2"])),
+            None,
+        )
+        if small_idx is None:
+            break
+        child = items[small_idx]
+        cn = child["primaryName"]
+        best_j = None
+        best_score = (-1, -1, -1.0)
+        for j, cand in enumerate(items):
+            if j == small_idx:
+                continue
+            elen = _shared_edge_len_bbox(child["bbox"], cand["bbox"])
+            is_open = cand["ref"] in child["openRefs"] or child["ref"] in cand["openRefs"]
+            if not is_open and elen < 250.0:
+                continue
+            # Never absorb into another tiny storage room if a lived-in room touches
+            cand_live = 0 if _is_small_absorbable_storage(cand["primaryName"], cand["areaM2"]) else 1
+            pref = 0
+            c_name = cand["primaryName"]
+            if any(k in cn for k in ("パントリー", "食品庫")) and "LDK" in c_name:
+                pref = 4
+            elif any(k in cn for k in ("土間収納", "SCL", "SIC", "玄関収納")) and ("玄関" in c_name or "ホール" in c_name):
+                pref = 4
+            elif ("クローゼット" in cn or cn.upper() == "CL") and cand["zoneKind"] == "habitable":
+                pref = 3
+            elif "階段下" in cn and ("ホール" in c_name or "階段" in c_name):
+                pref = 3
+            elif "埋込収納" in cn and any(k in c_name for k in ("トイレ", "WC", "洗面", "UT", "ユーティリティ")):
+                pref = 4
+            elif cand["zoneKind"] == "habitable":
+                pref = 2
+            score = (1 if is_open else 0, cand_live * 10 + pref, elen)
+            if score > best_score:
+                best_score = score
+                best_j = j
+        if best_j is not None:
+            _merge_into(items[best_j], child)
+            items.pop(small_idx)
+            changed = True
+        else:
+            break
+
+    # 3. Merge open 1F `玄関` + small `ホール` (< 5.0 m²) into `玄関・ホール`
+    if story_id == "1F" and len(items) > 1:
+        ent_i = next((i for i, it in enumerate(items) if it["primaryName"] == "玄関"), None)
+        hall_i = next(
+            (i for i, it in enumerate(items) if it["primaryName"] in ("ホール", "ホールA") and it["areaM2"] < 6.5),
+            None,
+        )
+        if ent_i is not None and hall_i is not None and ent_i != hall_i:
+            ent_r, hall_r = items[ent_i], items[hall_i]
+            elen = _shared_edge_len_bbox(ent_r["bbox"], hall_r["bbox"])
+            is_open = hall_r["ref"] in ent_r["openRefs"] or ent_r["ref"] in hall_r["openRefs"]
+            if is_open or elen >= 750.0:
+                _merge_into(ent_r, hall_r, new_name="玄関・ホール")
+                ent_r["zoneKind"] = "non-habitable"
+                items.pop(hall_i)
+
+    # Re-ensure primaryName -> zoneKind consistency (e.g. merged `L・D・K` becomes habitable!)
+    for it in items:
+        pn = it["primaryName"]
+        if any(k in pn for k in ("LDK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "主寝室", "寝室", "書斎", "フリースペース")):
+            it["zoneKind"] = "habitable"
+        elif any(k in pn for k in ("浴室", "UB")):
+            it["zoneKind"] = "bath"
+        elif "階段" in pn:
+            it["zoneKind"] = "stair"
+    return items
 
 
 def extract_building_model(
@@ -264,7 +528,36 @@ def extract_building_model(
         scy = (s_bbox[1] + s_bbox[3]) / 2.0
 
         s_list: list[RoomZone] = []
-        for r in st.get("rooms") or []:
+        raw_texts_ir = list(building_ir.get("texts") or [])
+        s_src_base = str(st.get("sourceFile") or "")
+        s_off = (st.get("registration") or {}).get("offset") or [0.0, 0.0]
+        s_texts_reg: list[dict[str, Any]] = []
+        for tv in raw_texts_ir:
+            if s_src_base and tv.get("sourceFile") and not str(tv["sourceFile"]).endswith(s_src_base.split("/")[-1]):
+                continue
+            at = tv.get("at") or [0.0, 0.0]
+            s_texts_reg.append({"text": tv.get("text") or "", "at": [float(at[0]) + float(s_off[0]), float(at[1]) + float(s_off[1])]})
+        consolidated_rooms = _consolidate_story_rooms(
+            list(st.get("rooms") or []),
+            list(st.get("openBoundaries") or []),
+            s_texts_reg,
+            sid,
+        )
+        # Keep consolidated lived-in rooms visible to downstream planner/PDF/XLSX when `building_ir` has assembly
+        if isinstance(st, dict) and consolidated_rooms and params.get("consolidateRooms", True):
+            st["consolidatedRooms"] = [
+                {
+                    "ref": cr["ref"],
+                    "names": [cr["primaryName"]],
+                    "rawNames": cr["names"],
+                    "zoneKind": cr["zoneKind"],
+                    "areaM2": cr["areaM2"],
+                    "bbox": cr["bbox"],
+                    "polygon": cr["polygon"],
+                }
+                for cr in consolidated_rooms
+            ]
+        for r in consolidated_rooms:
             zk = str(r.get("zoneKind", "habitable"))
             if zk in ("void", "exterior"):
                 continue
@@ -273,7 +566,7 @@ def extract_building_model(
             cx = (bb[0] + bb[2]) / 2.0
             cy = (bb[1] + bb[3]) / 2.0
             names = r.get("names") or ["Room"]
-            rname = _pick_primary_room_name(names, area)
+            rname = str(r.get("primaryName") or _pick_primary_room_name(names, area))
 
             ext_sides: dict[str, tuple[float, tuple[float, float]]] = {}
             tol_edge = 350.0
@@ -373,6 +666,8 @@ def extract_building_model(
                 ua_gnd_wk=0.0,
                 solar_win_w_factor=0.0,
                 internal_gain_w=gain_w,
+                sub_polygons_mm=list(r.get("subPolygons") or []),
+                sub_bboxes_mm=list(r.get("subBboxes") or [bb]),
             )
             rooms.append(rz)
             s_list.append(rz)

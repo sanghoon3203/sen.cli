@@ -650,6 +650,19 @@ fn merge_collinear_wall_lengths(segs: &[(f64, f64, f64)], perp_tol_mm: f64, gap_
     total
 }
 
+fn box_overlap_frac_min(a: B, b: B) -> f64 {
+    let iw = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let ih = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    let inter = iw * ih;
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let aa = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+    let ba = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    let min_a = aa.min(ba).max(1e-9);
+    inter / min_a
+}
+
 fn box_iou(a: B, b: B) -> f64 {
     let iw = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
     let ih = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
@@ -733,6 +746,14 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
         .collect();
     if !files_with_rooms.is_empty() {
         snaps.retain(|s| !s.plan.rooms.is_empty() || !files_with_rooms.contains(&s.source_file));
+    }
+    let floor_ids_with_rooms: std::collections::HashSet<String> = snaps
+        .iter()
+        .filter(|s| s.story_kind == "floor" && !s.plan.rooms.is_empty())
+        .map(|s| s.story_id.clone())
+        .collect();
+    if !floor_ids_with_rooms.is_empty() {
+        snaps.retain(|s| s.story_kind != "floor" || !s.plan.rooms.is_empty() || !floor_ids_with_rooms.contains(&s.story_id));
     }
 
     // Filter out off-paper copy-pasted scratch/reference houses when the same file has on-paper plan views
@@ -982,6 +1003,16 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             RegistrationInfo {
                 offset: datum_offset,
                 method: "datum",
+                confidence: 1.0,
+                residual_mm: 0.0,
+            }
+        } else if sn.source_file == snaps[datum_idx].source_file
+            && (sn.view.scale - snaps[datum_idx].view.scale).abs() <= 0.5
+            && box_overlap_frac_min(sn.view.bbox, snaps[datum_idx].view.bbox) >= 0.20
+        {
+            RegistrationInfo {
+                offset: datum_offset,
+                method: "same-file-origin",
                 confidence: 1.0,
                 residual_mm: 0.0,
             }
@@ -1485,6 +1516,78 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             floor_area_m2,
             bbox,
         });
+    }
+
+    // Clip embedded/off-building foundation walls & zones strictly to the 1F conditioned envelope
+    if let Some(f1_story) = stories
+        .iter()
+        .find(|s| s.story_id == "1F")
+        .or_else(|| stories.iter().find(|s| s.story_kind == "floor"))
+    {
+        let f1_room_box = super::prim::bbox(
+            f1_story
+                .rooms
+                .iter()
+                .filter(|r| r.zone_kind != "exterior")
+                .flat_map(|r| [[r.bbox[0], r.bbox[1]], [r.bbox[2], r.bbox[3]]]),
+        );
+        let f1_env_raw = f1_room_box.or_else(|| {
+            super::prim::bbox(f1_story.walls.iter().flat_map(|w| [w.a, w.b]))
+        });
+        if let Some(rb) = f1_env_raw {
+            let f1_env = [rb[0] - 350.0, rb[1] - 350.0, rb[2] + 350.0, rb[3] + 350.0];
+            let f1_wall_clip = [rb[0] - 450.0, rb[1] - 450.0, rb[2] + 450.0, rb[3] + 450.0];
+            let excl_1f_boxes: Vec<B> = f1_story
+                .rooms
+                .iter()
+                .filter(|r| {
+                    let j = r.names.join(" ");
+                    let up = j.to_ascii_uppercase();
+                    r.zone_kind == "exterior"
+                        || r.zone_kind == "bath"
+                        || ["玄関", "ポーチ", "土間", "浴室"].iter().any(|k| j.contains(k))
+                        || ["SCL", "SIC", "UB"].iter().any(|k| up.contains(k))
+                })
+                .map(|r| r.bbox)
+                .collect();
+            let in_box = |bx: B, p: P| p[0] >= bx[0] && p[0] <= bx[2] && p[1] >= bx[1] && p[1] <= bx[3];
+
+            if let Some(ref mut fnd) = foundation {
+                fnd.footing_walls.retain(|fw| {
+                    let mid = [(fw.a[0] + fw.b[0]) * 0.5, (fw.a[1] + fw.b[1]) * 0.5];
+                    dist(fw.a, fw.b) >= 200.0
+                        && in_box(f1_wall_clip, mid)
+                        && in_box(f1_wall_clip, fw.a)
+                        && in_box(f1_wall_clip, fw.b)
+                });
+                for z in &mut fnd.zones {
+                    let zc = [(z.bbox[0] + z.bbox[2]) * 0.5, (z.bbox[1] + z.bbox[3]) * 0.5];
+                    let outside_env = !in_box(f1_env, zc);
+                    let z_area = ((z.bbox[2] - z.bbox[0]).max(0.0) * (z.bbox[3] - z.bbox[1]).max(0.0)).max(1.0);
+                    let hits_excl = excl_1f_boxes.iter().any(|eb| {
+                        let iw = (z.bbox[2].min(eb[2]) - z.bbox[0].max(eb[0])).max(0.0);
+                        let ih = (z.bbox[3].min(eb[3]) - z.bbox[1].max(eb[1])).max(0.0);
+                        (iw * ih) / z_area >= 0.45
+                    });
+                    if outside_env || hits_excl {
+                        z.role = "entrance_excluded";
+                    }
+                }
+            }
+            if let Some(fnd_idx) = stories.iter().position(|s| s.story_kind == "foundation") {
+                stories[fnd_idx].walls.retain(|w| {
+                    let mid = [(w.a[0] + w.b[0]) * 0.5, (w.a[1] + w.b[1]) * 0.5];
+                    dist(w.a, w.b) >= 200.0
+                        && in_box(f1_wall_clip, mid)
+                        && in_box(f1_wall_clip, w.a)
+                        && in_box(f1_wall_clip, w.b)
+                });
+                stories[fnd_idx].rooms.retain(|r| {
+                    let rc = [(r.bbox[0] + r.bbox[2]) * 0.5, (r.bbox[1] + r.bbox[3]) * 0.5];
+                    in_box(f1_wall_clip, rc)
+                });
+            }
+        }
     }
 
     // Build unified raster across floor stories for 3D vertical links and thermal envelope

@@ -108,28 +108,44 @@ fn split_group(flat: &Flat, idx: &[usize], scale: f64) -> Vec<Vec<usize>> {
 
 pub const ROOM_WORDS: &[&str] = &[
     "LDK", "DK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "寝室", "主寝室", "子供室", "子供部屋", "書斎",
-    "ファミリールーム", "フリースペース", "玄関", "ホール", "廊下", "洗面", "脱衣", "浴室", "トイレ", "便所",
+    "ファミリールーム", "フリースペース", "玄関", "ホール", "廊下", "洗面", "洗面スペース", "脱衣", "脱衣所",
+    "ユーティリティー", "ユーティリティ", "浴室", "トイレ", "便所", "食品庫", "家事室", "サンルーム",
     "収納", "押入", "物入", "納戸", "SIC", "WIC", "FCL", "SCL", "クローゼット", "ファミリークローク", "シューズクローク",
     "ポーチ", "バルコニー", "ベランダ", "テラス", "パントリー", "ランドリー", "居間", "台所", "UB",
     "吹抜", "吹き抜け", "VOID", "階段", "階段室", "ロフト", "小屋裏", "土間",
 ];
 
+fn strip_mid_dots(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '・' | '･' | '.' | ' ' | '\u{3000}' | '\t'))
+        .collect()
+}
+
+fn has_standalone_ut(s: &str) -> bool {
+    let up = s.trim().to_ascii_uppercase();
+    up == "UT" || up.starts_with("UT(") || up.starts_with("UT ") || up.starts_with("UT（")
+}
+
 /// Functional thermal/spatial zone classification for room polygons.
 pub fn classify_room_zone(names: &[String]) -> &'static str {
     let joined = names.join(" ");
+    let compact = strip_mid_dots(&joined);
     let upper = joined.to_ascii_uppercase();
-    if joined.contains("吹抜") || joined.contains("吹き抜け") || upper.contains("VOID") {
-        "void"
-    } else if joined.contains("階段") {
-        "stair"
-    } else if joined.contains("バルコニー") || joined.contains("ベランダ") || joined.contains("テラス") || joined.contains("ポーチ") {
-        "exterior"
-    } else if joined.contains("浴室") || upper.contains("UB") {
-        "bath"
-    } else if ["LDK", "DK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "寝室", "主寝室", "子供", "書斎", "居間", "台所", "ファミリールーム", "フリースペース"]
+    let compact_upper = compact.to_ascii_uppercase();
+    let no_upper_void = joined.replace("上部吹き抜け", "").replace("上部吹抜", "");
+    let has_void_word = no_upper_void.contains("吹抜") || no_upper_void.contains("吹き抜け") || upper.contains("VOID");
+    let is_habitable = ["LDK", "DK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "寝室", "主寝室", "子供", "書斎", "居間", "台所", "ファミリールーム", "フリースペース", "サンルーム"]
         .iter()
-        .any(|w| joined.contains(w) || upper.contains(w))
-    {
+        .any(|w| joined.contains(w) || upper.contains(w) || compact.contains(w) || compact_upper.contains(w));
+    if has_void_word && !is_habitable {
+        "void"
+    } else if joined.contains("階段") && !is_habitable {
+        "stair"
+    } else if (joined.contains("バルコニー") || joined.contains("ベランダ") || joined.contains("テラス") || joined.contains("ポーチ")) && !is_habitable {
+        "exterior"
+    } else if (joined.contains("浴室") || upper.contains("UB")) && !is_habitable {
+        "bath"
+    } else if is_habitable {
         "habitable"
     } else {
         "non-habitable"
@@ -139,13 +155,18 @@ pub fn is_room_name(t: &str) -> bool {
     let n = t.chars().count();
     // "UB1616" is the size code of a unit bath, written inside the 浴室
     if t.starts_with("UB") && t[2..].starts_with(|c: char| c.is_ascii_digit()) { return false; }
+    let compact = strip_mid_dots(t);
+    let compact_up = compact.to_ascii_uppercase();
     let skip = [
-        "台", "機", "器", "庫", "ボックス", "図", "参照", "詳細",
+        "台", "機", "器", "冷蔵庫", "冷凍庫", "車庫", "金庫", "ボックス", "図", "参照", "詳細",
         "ホールダウン", "パネル", "推奨", "サイズ", "ナリ", "地中梁",
         "コンクリート", "コン", "ナシ", "なし", "無し", "範囲", "下地",
         "上端", "見切", "取付", "配管", "ダクト", "ガラリ", "点検口", "人通口", "ニッチ",
     ];
-    (2..=12).contains(&n) && (t.ends_with('室') || ROOM_WORDS.iter().any(|w| t.contains(w))) && !skip.iter().any(|w| t.contains(w))
+    let hit = t.ends_with('室')
+        || has_standalone_ut(t)
+        || ROOM_WORDS.iter().any(|w| t.contains(w) || compact.contains(w) || compact_up.contains(w));
+    (2..=15).contains(&n) && hit && !skip.iter().any(|w| t.contains(w))
 }
 /// "GL+545", "1FL", "設計GL", "軒高", "最高の高さ", "CH=2,430": a height reference, which only sections and elevations carry.
 pub fn is_level_text(t: &str) -> bool {
@@ -156,6 +177,7 @@ pub fn is_level_text(t: &str) -> bool {
 }
 
 const TITLES: &[(&str, &str, f64)] = &[
+    ("平面凡例", "schedule", 5.0), ("凡例", "schedule", 4.5), ("建物概要", "schedule", 4.5), ("案内図", "site", 3.5),
     ("平面詳細図", "plan", 4.0), ("平面図", "plan", 4.0), ("断面詳細図", "section", 4.0), ("断面図", "section", 4.0), ("矩計", "section", 4.0),
     ("立面図", "elevation", 4.0), ("基礎伏図", "foundation", 4.0), ("基礎図", "foundation", 3.0), ("床下区画図", "foundation", 4.0), ("床下平面図", "foundation", 4.0), ("床下区割図", "foundation", 4.0), ("配置図", "site", 4.0), ("展開図", "interior-elevation", 4.0),
     ("床伏図", "framing", 4.0), ("小屋伏図", "framing", 4.0), ("梁伏図", "framing", 4.0), ("屋根伏図", "framing", 4.0), ("天井伏図", "framing", 4.0), ("土台伏図", "framing", 4.0),
@@ -168,6 +190,7 @@ const ELEVATION_WORDS: &[&str] = &["東立面", "西立面", "南立面", "北�
 /// The drawing type of a file name (a weak hint only: one file often holds several drawings).
 pub fn type_of_name(file: &str) -> Option<&'static str> {
     let f = super::prim::fold(file);
+    if f.contains("凡例") || f.contains("概要") { return Some("schedule"); }
     TITLES.iter().find(|t| f.contains(t.0)).map(|t| t.1).or_else(|| if f.contains("基礎") { Some("foundation") } else if f.contains("配置") { Some("site") } else { None })
 }
 
@@ -189,7 +212,8 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
                 texts += 1;
                 let t = text.as_str();
                 let n = t.chars().count();
-                if n <= 20 {
+                let is_ref_note = t.contains("参照") || t.starts_with('※') || t.contains("による");
+                if n <= 20 && !is_ref_note {
                     if let Some(hit) = TITLES.iter().find(|x| t.contains(x.0)) {
                         // a drawing title is a short text; taller letters make it more surely the title
                         let paper_h = h / scale;
@@ -222,6 +246,7 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
         }
     }
     if rooms >= 3 { add("plan", 2.0, format!("{rooms} room names"), &mut evidence); }
+    if rooms >= 6 { add("plan", 2.5, format!("{rooms} room names (dense plan)"), &mut evidence); }
     if rooms >= 2 && areas >= 2 { add("plan", 1.0, format!("{areas} area labels"), &mut evidence); }
     if swings >= 3 { add("plan", 2.0, format!("{swings} door swing arcs"), &mut evidence); }
     if levels >= 2 {
@@ -368,22 +393,26 @@ pub fn views(flat: &Flat, file_name: Option<&str>, group_name: &dyn Fn(u8) -> St
     fn root(p: &mut [usize], mut i: usize) -> usize { while p[i] != i { p[i] = p[p[i]]; i = p[i]; } i }
     for i in 0..pieces.len() { for j in i + 1..pieces.len() {
         let (a, b) = (&pieces[i], &pieces[j]);
-        if a.group != b.group
-            && piece_is_fnd[i] == piece_is_fnd[j]
+        let same_scale_and_kind = piece_is_fnd[i] == piece_is_fnd[j]
             && (a.scale / b.scale - 1.0).abs() < 0.01
-            && piece_on_paper(a.paper, frame) == piece_on_paper(b.paper, frame)
-            && overlap_share(a.paper, b.paper) >= 0.6
-        {
-            let iw = (a.paper[2].min(b.paper[2]) - a.paper[0].max(b.paper[0])).max(0.0);
-            let ih = (a.paper[3].min(b.paper[3]) - a.paper[1].max(b.paper[1])).max(0.0);
-            let inter = iw * ih;
-            let area_a = (a.paper[2] - a.paper[0]).max(0.0) * (a.paper[3] - a.paper[1]).max(0.0);
-            let area_b = (b.paper[2] - b.paper[0]).max(0.0) * (b.paper[3] - b.paper[1]).max(0.0);
-            let iou = inter / (area_a + area_b - inter).max(1e-9);
-            if iou >= 0.25 || area_a.max(area_b) <= area_a.min(area_b) * 4.5 {
-                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
-                if ri != rj { parent[rj] = ri; }
-            }
+            && piece_on_paper(a.paper, frame) == piece_on_paper(b.paper, frame);
+        if !same_scale_and_kind { continue; }
+        let ov = overlap_share(a.paper, b.paper);
+        if ov < 0.6 { continue; }
+        let iw = (a.paper[2].min(b.paper[2]) - a.paper[0].max(b.paper[0])).max(0.0);
+        let ih = (a.paper[3].min(b.paper[3]) - a.paper[1].max(b.paper[1])).max(0.0);
+        let inter = iw * ih;
+        let area_a = (a.paper[2] - a.paper[0]).max(0.0) * (a.paper[3] - a.paper[1]).max(0.0);
+        let area_b = (b.paper[2] - b.paper[0]).max(0.0) * (b.paper[3] - b.paper[1]).max(0.0);
+        let iou = inter / (area_a + area_b - inter).max(1e-9);
+        let should_merge = if a.group != b.group {
+            iou >= 0.25 || area_a.max(area_b) <= area_a.min(area_b) * 4.5
+        } else {
+            piece_on_paper(a.paper, frame) && ov >= 0.80 && iou >= 0.50
+        };
+        if should_merge {
+            let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+            if ri != rj { parent[rj] = ri; }
         }
     } }
     if std::env::var_os("SEN_TRACE").is_some() { eprintln!("pieces {}", pieces.len()); }
