@@ -135,12 +135,33 @@ def _is_excluded_room(room: dict[str, Any]) -> bool:
     return any(tok in lbl or tok in up for tok in _EXCLUDED_ROOM_TOKENS)
 
 
+def _is_toilet_room(room: dict[str, Any]) -> bool:
+    lbl = _room_label(room)
+    up = lbl.upper()
+    return "トイレ" in lbl or up == "WC" or " WC" in up or "WC " in up
+
+
 def _is_entrance_or_exterior(room: dict[str, Any]) -> bool:
+    lbl = _room_label(room)
+    up = lbl.upper()
+    # Guard indoor wet/habitable rooms against mislabeled `zoneKind == "exterior"`
+    if any(tok in lbl or tok in up for tok in ("洗面", "脱衣", "ユーティリティ", "ランドリー", "トイレ", "WC", "LDK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "寝室")):
+        return False
     zk = str(room.get("zoneKind") or "")
     if zk == "exterior":
         return True
+    return any(tok in lbl for tok in ("玄関", "土間", "ポーチ", "バルコニー", "ベランダ", "テラス", "外部"))
+
+
+def _is_pure_exterior_1f(room: dict[str, Any]) -> bool:
     lbl = _room_label(room)
-    return any(tok in lbl for tok in ("玄関", "土間", "ポーチ", "バルコニー", "ベランダ", "テラス"))
+    up = lbl.upper()
+    if any(tok in lbl or tok in up for tok in ("洗面", "脱衣", "ユーティリティ", "ランドリー", "トイレ", "WC", "LDK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "寝室", "玄関", "土間")):
+        return False
+    zk = str(room.get("zoneKind") or "")
+    if zk == "exterior":
+        return True
+    return any(tok in lbl for tok in ("ポーチ", "バルコニー", "ベランダ", "テラス", "外部"))
 
 
 def _is_stair_room(room: dict[str, Any]) -> bool:
@@ -601,53 +622,85 @@ def _detect_profile(stories: list[dict[str, Any]], params: dict[str, Any]) -> st
 def _compute_exterior_floor_zones(
     rooms_1f: list[dict[str, Any]],
     rooms_2f: list[dict[str, Any]],
+    heated_footing_bbox: tuple[float, float, float, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Compute 2F `外気に接する床 (床ガラリ設置不可範囲)` over 1F `玄関/土間/ポーチ` or overhang."""
+    """Compute 2F `外気に接する床 (床ガラリ設置不可範囲)` over 1F exterior/porch/uninsulated overhang.
+
+    Does NOT over-hatch indoor `玄関ホール` inside the insulated foundation envelope unless
+    it is a modest entrance recess or no explicit `ポーチ`/`テラス` room is extracted.
+    """
     zones: list[dict[str, Any]] = []
     if not rooms_2f:
         return zones
-    ent_1f = [r for r in rooms_1f if _is_entrance_or_exterior(r)]
-    cond_1f_bbs = [_room_bbox(r) for r in rooms_1f if not _is_entrance_or_exterior(r)]
-    if cond_1f_bbs:
+    pure_ext_1f = [r for r in rooms_1f if _is_pure_exterior_1f(r)]
+    ent_1f = [r for r in rooms_1f if _is_entrance_or_exterior(r) and not _is_pure_exterior_1f(r)]
+    # Enclosed 1F footprint includes all non-pure-exterior rooms
+    enc_1f_bbs = [_room_bbox(r) for r in rooms_1f if not _is_pure_exterior_1f(r)]
+    if enc_1f_bbs:
         u1 = (
-            min(b[0] for b in cond_1f_bbs),
-            min(b[1] for b in cond_1f_bbs),
-            max(b[2] for b in cond_1f_bbs),
-            max(b[3] for b in cond_1f_bbs),
+            min(b[0] for b in enc_1f_bbs),
+            min(b[1] for b in enc_1f_bbs),
+            max(b[2] for b in enc_1f_bbs),
+            max(b[3] for b in enc_1f_bbs),
         )
     else:
         u1 = None
 
+    has_pure_ext_overlap = False
     for r2 in rooms_2f:
         if _is_entrance_or_exterior(r2) or str(r2.get("zoneKind")) == "void":
             continue
         bb2 = _room_bbox(r2)
-        for er in ent_1f:
+        for er in pure_ext_1f:
             inter = _bbox_intersection(bb2, _room_bbox(er))
-            if inter and _bbox_area_m2(inter) >= 0.45:
+            if inter and _bbox_area_m2(inter) >= 0.35:
+                has_pure_ext_overlap = True
                 zones.append({
                     "bbox": [round(v) for v in inter],
                     "reason": f"1F {_primary_room_title(er)} 直上",
                     "room2F": _primary_room_title(r2),
                 })
         if u1 is not None:
-            # Check significant overhang bands beyond 1F conditioned envelope
-            if bb2[1] < u1[1] - 400.0:
-                ov = (bb2[0], bb2[1], bb2[2], u1[1])
-                if _bbox_area_m2(ov) >= 0.45:
+            # Check significant overhang bands beyond 1F enclosed envelope on ALL 4 sides
+            ov_cands = [
+                (bb2[0], bb2[1], bb2[2], u1[1]) if bb2[1] < u1[1] - 400.0 else None,
+                (bb2[0], u1[3], bb2[2], bb2[3]) if bb2[3] > u1[3] + 400.0 else None,
+                (bb2[0], bb2[1], u1[0], bb2[3]) if bb2[0] < u1[0] - 400.0 else None,
+                (u1[2], bb2[1], bb2[2], bb2[3]) if bb2[2] > u1[2] + 400.0 else None,
+            ]
+            for ov in ov_cands:
+                if ov and _bbox_area_m2(ov) >= 0.40:
+                    has_pure_ext_overlap = True
                     zones.append({
                         "bbox": [round(v) for v in ov],
                         "reason": "1F外部オーバーハング",
                         "room2F": _primary_room_title(r2),
                     })
-            if bb2[3] > u1[3] + 400.0:
-                ov = (bb2[0], u1[3], bb2[2], bb2[3])
-                if _bbox_area_m2(ov) >= 0.45:
-                    zones.append({
-                        "bbox": [round(v) for v in ov],
-                        "reason": "1F外部オーバーハング",
-                        "room2F": _primary_room_title(r2),
-                    })
+
+    # Include uninsulated `玄関`/`土間` edge band when no porch overlap covered it
+    if not has_pure_ext_overlap:
+        for r2 in rooms_2f:
+            if _is_entrance_or_exterior(r2) or str(r2.get("zoneKind")) == "void":
+                continue
+            bb2 = _room_bbox(r2)
+            for er in ent_1f:
+                erb = _room_bbox(er)
+                inter = _bbox_intersection(bb2, erb)
+                if not inter or _bbox_area_m2(inter) < 0.45:
+                    continue
+                # If large indoor entrance sits inside heated footing, narrow to its outer perimeter strip
+                if heated_footing_bbox is not None and _bbox_area_m2(inter) > 2.8:
+                    # Take the outer 1,100 mm band closest to the 1F envelope edge
+                    strip = (inter[0], inter[1], inter[2], min(inter[3], inter[1] + 1100.0))
+                    if u1 is not None and abs(inter[3] - u1[3]) < abs(inter[1] - u1[1]):
+                        strip = (inter[0], max(inter[1], inter[3] - 1100.0), inter[2], inter[3])
+                    inter = strip
+                zones.append({
+                    "bbox": [round(v) for v in inter],
+                    "reason": f"1F {_primary_room_title(er)} 直上",
+                    "room2F": _primary_room_title(r2),
+                })
+
     # Deduplicate overlapping boxes
     dedup: list[dict[str, Any]] = []
     for z in zones:
@@ -807,8 +860,48 @@ def plan_baqool_plot(
                 max(p[0] for p in kept_pts),
                 max(p[1] for p in kept_pts),
             )
-    ext_floor_zones_2f = _compute_exterior_floor_zones(rooms_1f, rooms_2f)
+    ext_floor_zones_2f = _compute_exterior_floor_zones(rooms_1f, rooms_2f, heated_footing_bbox)
     ext_floor_bbs_2f = [tuple(float(v) for v in z["bbox"]) for z in ext_floor_zones_2f]
+
+    # Scan drawing texts for explicit AC hints & parapet/eave notes
+    def _scan_story_texts(story_meta: dict[str, Any] | None, tokens: tuple[str, ...]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if not story_meta:
+            return out
+        src = os.path.basename(str(story_meta.get("sourceFile") or ""))
+        off = (story_meta.get("registration") or {}).get("offset") or [0.0, 0.0]
+        for tv in building_ir.get("texts") or []:
+            if not tv.get("onPaper", True):
+                continue
+            if src and tv.get("sourceFile") and os.path.basename(str(tv["sourceFile"])) != src:
+                continue
+            raw_t = str(tv.get("text") or "").strip()
+            if not raw_t or not any(tok in raw_t for tok in tokens):
+                continue
+            at_raw = tv.get("at") or [0.0, 0.0]
+            out.append({
+                "text": raw_t,
+                "xy": [round(float(at_raw[0]) + float(off[0])), round(float(at_raw[1]) + float(off[1]))],
+            })
+        return out
+
+    ac_hints_1f = _scan_story_texts(floor_1f, ("1Fエアコン", "冷暖房用AC", "エアコン"))
+    ac_hints_2f = _scan_story_texts(floor_2f, ("2Fエアコン", "冷房AC", "エアコン"))
+    parapet_notes: list[str] = []
+    seen_pn: set[str] = set()
+    for st_m in (floor_2f, floor_1f):
+        for hit in _scan_story_texts(st_m, ("パラペット", "軒の出")):
+            t = hit["text"]
+            if len(t) <= 22 and t not in seen_pn:
+                seen_pn.add(t)
+                parapet_notes.append(t)
+                if len(parapet_notes) >= 4:
+                    break
+        if len(parapet_notes) >= 4:
+            break
+    sec_sum = asm.get("sectionSummary") or {}
+    if not parapet_notes and sec_sum.get("eaveOverhangMm"):
+        parapet_notes.append(f"軒の出 {round(float(sec_sum['eaveOverhangMm']))}mm")
 
     total_area_m2 = float((asm.get("envelope") or {}).get("totalConditionedFloorAreaM2") or uval.get("totalFloorAreaM2") or 100.0)
     scale_40 = float(stds["hvacRules"]["largeHouseScaleFactor"]) if total_area_m2 >= float(stds["hvacRules"]["largeHouseThresholdM2"]) else 1.0
@@ -941,18 +1034,20 @@ def plan_baqool_plot(
         if _is_excluded_room(r) or _is_stair_room(r) or _is_storage_like(r):
             continue
         area = float(r.get("areaM2") or 0.0)
-        if area < 2.2:
-            continue
-        rb = _room_bbox(r)
+        is_toilet = _is_toilet_room(r)
         is_ldk = _is_ldk_room(r)
         is_hab = _is_habitable_room(r)
         is_wet = _is_wet_room(r)
-        if not (is_ldk or is_hab or is_wet):
+        # Slide 75: `1F トイレ` (often 1.2〜1.8 m²) MUST have at least 1 floor grille!
+        if area < (0.8 if is_toilet else 2.2):
             continue
-        count = 2 if (is_ldk and area >= 22.0) else (2 if scale_40 > 1.2 and is_ldk else 1)
+        if not (is_ldk or is_hab or is_wet or is_toilet):
+            continue
+        # Treat very large habitable 1F rooms (>= 22 m²) as LDK-class so south window bay + second bay are warmed
+        count = 2 if ((is_ldk or is_hab) and area >= 22.0) else (2 if scale_40 > 1.2 and is_ldk else 1)
         if is_ldk and area >= 30.0 * (1.0 / scale_40):
             count = max(count, 2)
-        if is_ldk and scale_40 > 1.2:
+        if (is_ldk or area >= 28.0) and scale_40 > 1.2:
             count = max(count, 3)
 
         faces = snapper_1f.room_wall_faces(r)
@@ -963,7 +1058,7 @@ def plan_baqool_plot(
             return (ext_r, side_r, float(f["hi"]) - float(f["lo"]))
 
         faces.sort(key=_face_rank, reverse=True)
-        model_code = "YV-15079" if (is_ldk or is_hab) else "YV-7560"
+        model_code = "YV-15079" if (is_ldk or is_hab) and not is_toilet else "YV-7560"
         gw, gd = _ALLOWED_GRILLE_DIMS_MM[model_code]
         placed_here = 0
         for f in faces:
@@ -975,7 +1070,7 @@ def plan_baqool_plot(
                 item_d=gd,
                 clearance_mm=clearance_g,
                 avoid_pts=used_1f_pts,
-                room_bbox=rb,
+                room_bbox=_room_bbox(r),
             )
             if res is None and model_code == "YV-15079":
                 # Fallback to smaller allowed YV-7560 if column bay is narrow (never YV-7530!)
@@ -986,7 +1081,7 @@ def plan_baqool_plot(
                     item_d=gd2,
                     clearance_mm=clearance_g,
                     avoid_pts=used_1f_pts,
-                    room_bbox=rb,
+                    room_bbox=_room_bbox(r),
                 )
                 use_code, uw, ud = "YV-7560", gw2, gd2
             else:
@@ -1049,6 +1144,45 @@ def plan_baqool_plot(
                 "targetClearanceMm": clearance_g,
                 "baySpanMm": res["baySpanMm"],
             })
+
+    # --- 3b. 1F Toilet fallback if no dedicated toilet room bbox passed filters ---
+    has_1f_toilet_grille = any("トイレ" in str(g.get("roomName") or "") for g in floor_grilles)
+    if not has_1f_toilet_grille:
+        for t_room in rooms_1f:
+            if not _is_toilet_room(t_room) or _is_excluded_room(t_room):
+                continue
+            trb = _room_bbox(t_room)
+            gw_t, gd_t = _ALLOWED_GRILLE_DIMS_MM["YV-7560"]
+            res_t = snapper_1f.snap_to_wall_face(
+                ((trb[0] + trb[2]) * 0.5, (trb[1] + trb[3]) * 0.5),
+                item_w=gw_t,
+                item_d=gd_t,
+                clearance_mm=clearance_g,
+                room=t_room,
+                avoid_pts=used_1f_pts,
+            )
+            if res_t is not None:
+                xy_t = (float(res_t["xy"][0]), float(res_t["xy"][1]))
+                if not any(_bbox_contains(ex, xy_t, pad=10.0) for ex in excluded_1f_bbs):
+                    used_1f_pts.append(xy_t)
+                    floor_grilles.append({
+                        "story": "1F",
+                        "roomRef": str(t_room.get("ref") or ""),
+                        "roomName": _primary_room_title(t_room),
+                        "model": "YV-7560",
+                        "symbol": stds["floorGrilles"]["allowed"]["YV-7560"]["symbol"],
+                        "widthMm": gw_t,
+                        "depthMm": gd_t,
+                        "xy": res_t["xy"],
+                        "angleDeg": res_t["angleDeg"],
+                        "wallRef": res_t["wallRef"],
+                        "wallSide": res_t["wallSide"],
+                        "wallFaceCoord": res_t["wallFaceCoord"],
+                        "clearanceMm": res_t["clearanceMm"],
+                        "targetClearanceMm": clearance_g,
+                        "baySpanMm": res_t["baySpanMm"],
+                    })
+                    break
 
     # --- 4. Vertical air chases (`ふかし壁` / triangular `PS兼用`, >= 0.08 m²) ---
     chases: list[dict[str, Any]] = []
@@ -1127,7 +1261,7 @@ def plan_baqool_plot(
             )
             used_chase_pts: list[tuple[float, float]] = []
             for cr in cands_1f:
-                if len(chases) >= 2:
+                if len(chases) >= 3:
                     break
                 rb = _room_bbox(cr)
                 lbl = _room_label(cr)
@@ -1144,7 +1278,6 @@ def plan_baqool_plot(
                     avoid_pts=used_chase_pts + used_1f_pts,
                 )
                 if res is None:
-                    # Try smaller D105 x 820 (0.086 m²)
                     cw, cd = 820.0, 105.0
                     res = snapper_1f.snap_to_wall_face(
                         ((rb[0] + rb[2]) * 0.5, (rb[1] + rb[3]) * 0.5),
@@ -1156,10 +1289,14 @@ def plan_baqool_plot(
                     )
                 if res is None:
                     continue
+                is_ext_ch = bool(res.get("isExteriorWall"))
+                if (not is_ps) and is_ext_ch:
+                    # PPTX Slide 74: exterior-wall foundation insulation (t50) narrows D105 -> 45mm; widen to D120 (60mm throat)
+                    cd = float(stds["verticalChases"].get("exteriorWallFukashiDepthMm", 120))
                 net_a = round((cw * cd * 0.5 / 1e6 - 0.0143) if is_ps else (cw * cd / 1e6), 4)
                 if net_a < 0.08:
                     cw = 900.0 if not is_ps else 620.0
-                    cd = 105.0 if not is_ps else 620.0
+                    cd = (120.0 if is_ext_ch else 105.0) if not is_ps else 620.0
                     net_a = round((cw * cd * 0.5 / 1e6 - 0.0143) if is_ps else (cw * cd / 1e6), 4)
                 used_chase_pts.append((float(res["xy"][0]), float(res["xy"][1])))
                 chases.append({
@@ -1174,66 +1311,228 @@ def plan_baqool_plot(
                     "wallFaceCoord": res["wallFaceCoord"],
                     "clearanceMm": res["clearanceMm"],
                     "targetClearanceMm": 0.0,
+                    "isExteriorWall": is_ext_ch,
                     "netAreaM2": net_a,
                     "pass008": net_a >= 0.08,
                     "hiddenZoneKind": "ps" if is_ps else "closet",
-                    "note": stds["verticalChases"]["pipeSpaceNote"] if is_ps else f"ふかし壁 D105×W{round(cw)} (有効{net_a:.3f}㎡)\n床・天井貼りなし",
+                    "note": stds["verticalChases"]["pipeSpaceNote"] if is_ps else f"ふかし壁 D{round(cd)}×W{round(cw)} (有効{net_a:.3f}㎡)\n床・天井貼りなし",
+                })
+        # Also detect exterior-wall proximity on already-added Rust chases
+        for ch in chases:
+            if ch.get("kind") == "fukashi" and "isExteriorWall" not in ch:
+                cxy = (float(ch["xy"][0]), float(ch["xy"][1]))
+                near_ext = any(
+                    bool(w.get("exterior")) and _point_to_seg_dist(cxy, (float(w["a"][0]), float(w["a"][1])), (float(w["b"][0]), float(w["b"][1])))[0] <= 260.0
+                    for w in walls_1f
+                )
+                ch["isExteriorWall"] = near_ext
+                if near_ext and float(ch["depthMm"]) < 120.0:
+                    ch["depthMm"] = 120
+                    ch["note"] = f"ふかし壁 D120×W{round(float(ch['widthMm']))} (外壁内断熱干渉回避/Slide74)"
+
+    # --- 4b. 1F Exterior Supply Ducts (`給気口 150Φ×2`) & Connected `FP板` + `(仮)床下ダクト経路` ---
+    # PPTX Slides 37, 66, 68-70: `給気口` sits on `1F` exterior wall (>= 2m from kitchen/bath),
+    # routed via underfloor blue duct straight into the `FP板 t=100mm` `給気室` enclosing `リタンガラリ 600角`.
+    supply_ducts: list[dict[str, Any]] = []
+    kit_bath_pts: list[tuple[float, float]] = []
+    for r in rooms_1f:
+        lbl_r = _room_label(r)
+        if any(k in lbl_r for k in ("浴室", "UB", "キッチン", "コンロ", "レンジ")):
+            rb_k = _room_bbox(r)
+            kit_bath_pts.append(((rb_k[0] + rb_k[2]) * 0.5, (rb_k[1] + rb_k[3]) * 0.5))
+
+    rg_anchor = (float(return_grille["xy"][0]), float(return_grille["xy"][1])) if return_grille else None
+    sup_1f_faces: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for rr in rooms_1f:
+        if _is_pure_exterior_1f(rr) or _is_toilet_room(rr) or str(rr.get("zoneKind")) == "bath":
+            continue
+        if "玄関" in _room_label(rr) and "収納" not in _room_label(rr) and not _is_hall_room(rr):
+            continue
+        for f in snapper_1f.room_wall_faces(rr):
+            if f.get("isExterior") and (f["hi"] - f["lo"]) >= 450.0:
+                sup_1f_faces.append((rr, f))
+
+    def _sup_face_score(pair: tuple[dict[str, Any], dict[str, Any]]) -> float:
+        rr, f = pair
+        fmid = (((f["lo"] + f["hi"]) * 0.5, f["coord"]) if f["isH"] else (f["coord"], (f["lo"] + f["hi"]) * 0.5))
+        d_rg = _dist(fmid, rg_anchor) if rg_anchor else 0.0
+        min_kb = min((_dist(fmid, kp) for kp in kit_bath_pts), default=5000.0)
+        kb_pen = 4500.0 if min_kb < 2000.0 else 0.0
+        hall_bonus = -1200.0 if (_is_hall_room(rr) or _is_storage_like(rr) or "土間収納" in _room_label(rr)) else 0.0
+        return d_rg + kb_pen + hall_bonus
+
+    sup_1f_faces.sort(key=_sup_face_score)
+    sup_avoid = list(used_1f_pts)
+    if sup_1f_faces:
+        # Place the paired `給気口 150Φ×2` side-by-side (320 mm apart) on the best 1F exterior wall near return grille
+        rr_s, f_s = sup_1f_faces[0]
+        res_pair = snapper_1f.find_clear_bay(
+            f_s,
+            item_w=520.0,
+            item_d=200.0,
+            clearance_mm=0.0,
+            avoid_pts=sup_avoid,
+            prefer_target_xy=rg_anchor,
+            room_bbox=_room_bbox(rr_s),
+        )
+        if res_pair is not None:
+            px0, py0 = float(res_pair["xy"][0]), float(res_pair["xy"][1])
+            ang_p = float(res_pair["angleDeg"])
+            tx, ty = (1.0, 0.0) if abs(ang_p) < 45.0 else (0.0, 1.0)
+            for idx_s, off_s in enumerate((-140.0, 140.0)):
+                sx, sy = round(px0 + tx * off_s), round(py0 + ty * off_s)
+                supply_ducts.append({
+                    "story": "1F",
+                    "roomName": _primary_room_title(rr_s),
+                    "xy": [sx, sy],
+                    "diameterMm": 150,
+                    "model": "KS-8680AWG",
+                    "wallRef": res_pair["wallRef"],
+                    "wallSide": res_pair["wallSide"],
+                    "wallFaceCoord": res_pair["wallFaceCoord"],
+                    "clearanceMm": res_pair["clearanceMm"],
+                    "targetClearanceMm": 0.0,
+                    "pairIndex": idx_s,
+                    "label": "給気口 150Φ (保温t25mm)",
+                })
+        if not supply_ducts:
+            for rr_s, f_s in sup_1f_faces:
+                if len(supply_ducts) >= 2:
+                    break
+                res_s = snapper_1f.find_clear_bay(
+                    f_s, item_w=200.0, item_d=200.0, clearance_mm=0.0, avoid_pts=sup_avoid, prefer_target_xy=rg_anchor, room_bbox=_room_bbox(rr_s)
+                )
+                if res_s is None:
+                    continue
+                sup_avoid.append((float(res_s["xy"][0]), float(res_s["xy"][1])))
+                supply_ducts.append({
+                    "story": "1F",
+                    "roomName": _primary_room_title(rr_s),
+                    "xy": res_s["xy"],
+                    "diameterMm": 150,
+                    "model": "KS-8680AWG",
+                    "wallRef": res_s["wallRef"],
+                    "wallSide": res_s["wallSide"],
+                    "wallFaceCoord": res_s["wallFaceCoord"],
+                    "clearanceMm": res_s["clearanceMm"],
+                    "targetClearanceMm": 0.0,
+                    "label": "給気口 150Φ (保温t25mm)",
                 })
 
-    # --- 5. Foundation openings (`基礎開口希望部`) strictly straddling real footing walls ---
+    # --- 5. Foundation openings (`基礎開口希望部`) spanning EVERY interior footing-wall bay divider ---
     footing_openings: list[dict[str, Any]] = []
     duct_path: list[list[float]] = []
-    if underfloor_ac or return_grille:
-        anchor_xy = (
-            tuple(float(v) for v in underfloor_ac["xy"])
-            if underfloor_ac
-            else tuple(float(v) for v in return_grille["xy"])
-        )
-        # Snap openings onto interior footing walls adjacent to anchor and room zones
-        used_fo_pts: list[tuple[float, float]] = []
-        # Target centroids: return grille + other 1F non-excluded room centroids
-        targets: list[tuple[float, float]] = []
-        if return_grille:
-            targets.append((float(return_grille["xy"][0]), float(return_grille["xy"][1])))
-        for r in rooms_1f:
-            if not _is_excluded_room(r):
-                rb = _room_bbox(r)
-                targets.append(((rb[0] + rb[2]) * 0.5, (rb[1] + rb[3]) * 0.5))
-        for tgt in targets:
-            if len(footing_openings) >= 6:
-                break
-            mid = ((anchor_xy[0] + tgt[0]) * 0.5, (anchor_xy[1] + tgt[1]) * 0.5)
-            fo = snapper_1f.snap_footing_opening(
-                mid,
-                opening_w=600.0,
-                min_corner_clearance=455.0,
-                exclude_bboxes=excluded_1f_bbs,
-                avoid_pts=used_fo_pts,
-                interior_only=True,
-            )
-            if fo is not None:
-                used_fo_pts.append((float(fo["xy"][0]), float(fo["xy"][1])))
-                footing_openings.append(fo)
+    fp_board_bboxes: list[list[float]] = []
+    if fp_board_bbox:
+        fp_board_bboxes.append(fp_board_bbox)
 
-        # `(仮)床下ダクト経路`: blue parallel arrows linking `給気室 (FP板)` -> `リタンガラリ`
-        if return_grille and chases:
+    if underfloor_ac or return_grille:
+        used_fo_pts: list[tuple[float, float]] = []
+        uac_pt = (float(underfloor_ac["xy"][0]), float(underfloor_ac["xy"][1])) if underfloor_ac else None
+        # Collect interior footing walls (`isExterior == False`) and place 1–2 openings per bay divider
+        int_fwalls = [
+            w for w in eff_footing_walls
+            if not bool(w.get("isExterior", w.get("exterior", False)))
+            and _dist(w["a"], w["b"]) >= 720.0
+        ]
+        # Longer dividers first so every major crawlspace compartment links continuously
+        int_fwalls.sort(key=lambda w: _dist(w["a"], w["b"]), reverse=True)
+        # Enclosed 1F building envelope keeps footing openings strictly under interior floor
+        enc_pts_1f = [_room_bbox(r) for r in rooms_1f if not _is_pure_exterior_1f(r)]
+        enc_env_1f = (
+            (min(b[0] for b in enc_pts_1f), min(b[1] for b in enc_pts_1f), max(b[2] for b in enc_pts_1f), max(b[3] for b in enc_pts_1f))
+            if enc_pts_1f
+            else None
+        )
+        for fw in int_fwalls:
+            if len(footing_openings) >= 24:
+                break
+            a = (float(fw["a"][0]), float(fw["a"][1]))
+            b = (float(fw["b"][0]), float(fw["b"][1]))
+            wlen = _dist(a, b)
+            # Place 1 opening on short/medium walls, 2 on long dividers (>= 3,400 mm), 3 on very long (>= 6,000 mm)
+            fracs = [0.22, 0.50, 0.78] if wlen >= 6000.0 else ([0.28, 0.72] if wlen >= 3400.0 else [0.50])
+            th = float(fw.get("thicknessMm") or fw.get("thickness") or 150.0)
+            ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+            for fr in fracs:
+                if len(footing_openings) >= 24:
+                    break
+                # Keep corner clearance >= 360 mm along footing wall when length allows
+                eff_clr = min(455.0, max(120.0, (wlen - 600.0) * 0.45))
+                t_min = (eff_clr + 300.0) / wlen
+                t_max = 1.0 - t_min
+                t_snap = 0.5 if t_max < t_min else max(t_min, min(t_max, fr))
+                cx = a[0] + (b[0] - a[0]) * t_snap
+                cy = a[1] + (b[1] - a[1]) * t_snap
+                if enc_env_1f is not None and not _bbox_contains(enc_env_1f, (cx, cy), pad=-180.0):
+                    continue
+                if any(_bbox_contains(ex, (cx, cy), pad=-10.0) for ex in excluded_1f_bbs):
+                    continue
+                if uac_pt and _dist((cx, cy), uac_pt) < 400.0:
+                    continue
+                if any(_dist((cx, cy), ap) < 750.0 for ap in used_fo_pts):
+                    continue
+                c_clr = min(t_snap * wlen, (1.0 - t_snap) * wlen) - 300.0
+                used_fo_pts.append((cx, cy))
+                footing_openings.append({
+                    "xy": [round(cx), round(cy)],
+                    "widthMm": 600,
+                    "thicknessMm": round(th),
+                    "angleDeg": round(ang, 1),
+                    "wallLayerId": str(fw.get("layerId") or ""),
+                    "wallA": [round(a[0]), round(a[1])],
+                    "wallB": [round(b[0]), round(b[1])],
+                    "offWallMm": 0.0,
+                    "cornerClearanceMm": round(max(0.0, c_clr), 1),
+                    "isExterior": False,
+                })
+
+        # Orthogonal blue `(仮)床下ダクト経路` from `1F` exterior `給気口` -> `リタンガラリ 600角` (FP板 channel)
+        if return_grille and supply_ducts:
+            sx_m = sum(float(sd["xy"][0]) for sd in supply_ducts) / len(supply_ducts)
+            sy_m = sum(float(sd["xy"][1]) for sd in supply_ducts) / len(supply_ducts)
+            rg_xy = return_grille["xy"]
+            bend = [round(sx_m), round(float(rg_xy[1]))] if abs(sx_m - rg_xy[0]) < abs(sy_m - rg_xy[1]) else [round(float(rg_xy[0])), round(sy_m)]
+            duct_path = [
+                [round(sx_m), round(sy_m)],
+                bend,
+                [round(float(rg_xy[0])), round(float(rg_xy[1]))],
+            ]
+            # Add a connected cyan-teal `FP板` channel box along the return-to-supply run
+            ch_half = 240.0
+            cx0 = min(duct_path[0][0], duct_path[1][0], duct_path[2][0]) - ch_half
+            cy0 = min(duct_path[0][1], duct_path[1][1], duct_path[2][1]) - ch_half
+            cx1 = max(duct_path[0][0], duct_path[1][0], duct_path[2][0]) + ch_half
+            cy1 = max(duct_path[0][1], duct_path[1][1], duct_path[2][1]) + ch_half
+            # Split into compact leg along the duct instead of giant bounding square
+            for i in range(len(duct_path) - 1):
+                p0, p1 = duct_path[i], duct_path[i + 1]
+                if _dist(p0, p1) < 250.0:
+                    continue
+                fp_board_bboxes.append([
+                    round(min(p0[0], p1[0]) - ch_half),
+                    round(min(p0[1], p1[1]) - ch_half),
+                    round(max(p0[0], p1[0]) + ch_half),
+                    round(max(p0[1], p1[1]) + ch_half),
+                ])
+        elif return_grille and chases:
             c0 = chases[0]["xy"]
-            rg = return_grille["xy"]
+            rg_xy = return_grille["xy"]
             duct_path = [
                 [round(float(c0[0])), round(float(c0[1]))],
-                [round(float(c0[0])), round(float(rg[1]))],
-                [round(float(rg[0])), round(float(rg[1]))],
+                [round(float(c0[0])), round(float(rg_xy[1]))],
+                [round(float(rg_xy[0])), round(float(rg_xy[1]))],
             ]
         elif return_grille and underfloor_ac:
             ac = underfloor_ac["xy"]
-            rg = return_grille["xy"]
+            rg_xy = return_grille["xy"]
             duct_path = [
                 [round(float(ac[0])), round(float(ac[1]))],
-                [round(float(rg[0])), round(float(ac[1]))],
-                [round(float(rg[0])), round(float(rg[1]))],
+                [round(float(rg_xy[0])), round(float(ac[1]))],
+                [round(float(rg_xy[0])), round(float(rg_xy[1]))],
             ]
 
-    # --- 6. 2F cooling AC (`冷房メイン用エアコン`) + `VB-GE150P × 2` + `給気口 150Φ × 2` ---
+    # --- 6. 2F cooling AC (`冷房メイン用エアコン`) + `VB-GE150P × 2` + exterior exhaust ducts ---
     cooling_story = "2F" if is_two_story and rooms_2f else "1F"
     c_rooms = rooms_2f if cooling_story == "2F" else rooms_1f
     c_snapper = snapper_2f if cooling_story == "2F" else snapper_1f
@@ -1246,14 +1545,14 @@ def plan_baqool_plot(
 
     cooling_ac: dict[str, Any] | None = None
     exhaust_grilles: list[dict[str, Any]] = []
-    supply_ducts: list[dict[str, Any]] = []
     if ac_room_pool:
         acr = max(ac_room_pool, key=lambda r: float(r.get("areaM2") or 1.0))
         arb = _room_bbox(acr)
         region = int(uval.get("region") or 6)
         min_kw = float(stds["hvacRules"]["coolingAc2FMinKwColdRegion"] if region <= 3 else stds["hvacRules"]["coolingAc2FMinKwOther"])
+        hint_2f_xy = tuple(float(v) for v in ac_hints_2f[0]["xy"]) if (cooling_story == "2F" and ac_hints_2f) else ((arb[0] + arb[2]) * 0.5, arb[3] - 200.0)
         res_ac = c_snapper.snap_to_wall_face(
-            ((arb[0] + arb[2]) * 0.5, arb[3] - 200.0),
+            hint_2f_xy,
             item_w=800.0,
             item_d=250.0,
             clearance_mm=0.0,
@@ -1267,9 +1566,9 @@ def plan_baqool_plot(
             inward_map = {"N": (0.0, -1.0), "S": (0.0, 1.0), "E": (-1.0, 0.0), "W": (1.0, 0.0)}
             ix, iy = inward_map.get(side, (0.0, -1.0))
             tang = (-iy, ix)
-            # Determine if horizontal parallel fits or must stack vertically (central snow duct interference)
+            # PPTX rule: vertical stack when corridor width < 1,850 mm (snow-duct clearance)
             hall_span = (arb[2] - arb[0]) if abs(tang[0]) > 0.5 else (arb[3] - arb[1])
-            layout = "vertical" if hall_span < 1650.0 else "horizontal"
+            layout = "vertical" if hall_span < 1850.0 else "horizontal"
             cooling_ac = {
                 "story": cooling_story,
                 "roomName": _primary_room_title(acr),
@@ -1286,6 +1585,8 @@ def plan_baqool_plot(
                 "exhaustLayout": layout,
                 "label": f"冷房メイン用エアコン ({min_kw:.1f}kW以上)",
             }
+            # Determine exterior exit direction from story bbox so green exhaust arrows exit cleanly outside
+            c_bbox = (floor_2f if cooling_story == "2F" else floor_1f or {}).get("bbox") or [arb[0], arb[1], arb[2], arb[3]]
             for idx_e in range(2):
                 if layout == "horizontal":
                     off_t = -320.0 if idx_e == 0 else 320.0
@@ -1295,56 +1596,190 @@ def plan_baqool_plot(
                     off_n = 420.0 if idx_e == 0 else 860.0
                     ex = ax + ix * off_n
                     ey = ay + iy * off_n
+                # Pick nearest exterior wall side along the outward ray (prefer perpendicular to AC)
+                d_s = abs(ey - float(c_bbox[1]))
+                d_n = abs(float(c_bbox[3]) - ey)
+                d_w = abs(ex - float(c_bbox[0]))
+                d_e = abs(float(c_bbox[2]) - ex)
+                ext_side, exit_pt = min(
+                    [
+                        ("S", [round(ex), round(float(c_bbox[1]) - 360.0)]),
+                        ("N", [round(ex), round(float(c_bbox[3]) + 360.0)]),
+                        ("W", [round(float(c_bbox[0]) - 360.0), round(ey)]),
+                        ("E", [round(float(c_bbox[2]) + 360.0), round(ey)]),
+                    ],
+                    key=lambda kv: {"S": d_s, "N": d_n, "W": d_w, "E": d_e}[kv[0]],
+                )
                 exhaust_grilles.append({
                     "story": cooling_story,
                     "xy": [round(ex), round(ey)],
                     "diameterMm": 150,
                     "model": "VB-GE150P",
                     "layout": layout,
+                    "exhaustExitSide": ext_side,
+                    "exhaustDuctExit": exit_pt,
                     "label": "排気グリル VB-GE150P (150Φ)",
                 })
 
-        # Two exterior supply ducts (`給気口 150Φ×2`) on non-entrance exterior walls
-        sup_faces: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for rr in c_rooms:
-            if _is_excluded_room(rr) or _is_stair_room(rr):
+    # --- 6b. `2F 床ガラリ` (`YV-15079` / `YV-7560`) directly above 1F chases / inside habitable 2F rooms ---
+    if is_two_story and rooms_2f:
+        used_2f_pts = list(c_avoid)
+        for eg in exhaust_grilles:
+            used_2f_pts.append((float(eg["xy"][0]), float(eg["xy"][1])))
+        for r2 in rooms_2f:
+            if _is_excluded_room(r2) or _is_stair_room(r2) or _is_storage_like(r2) or _is_wet_room(r2):
                 continue
-            for f in c_snapper.room_wall_faces(rr):
-                if f.get("isExterior") and (f["hi"] - f["lo"]) >= 600.0:
-                    sup_faces.append((rr, f))
-        sup_faces.sort(key=lambda pair: ({"N": 3, "W": 2, "E": 2, "S": 1}.get(str(pair[1]["side"]), 0), pair[1]["hi"] - pair[1]["lo"]), reverse=True)
-        for rr, f in sup_faces:
-            if len(supply_ducts) >= 2:
-                break
-            res_s = c_snapper.find_clear_bay(
-                f,
-                item_w=200.0,
-                item_d=200.0,
-                clearance_mm=0.0,
-                avoid_pts=c_avoid,
-                room_bbox=_room_bbox(rr),
-            )
-            if res_s is None:
+            if not _is_habitable_room(r2):
                 continue
-            c_avoid.append((float(res_s["xy"][0]), float(res_s["xy"][1])))
-            supply_ducts.append({
-                "story": cooling_story,
-                "roomName": _primary_room_title(rr),
-                "xy": res_s["xy"],
-                "diameterMm": 150,
-                "model": "KS-8680AWG",
-                "wallRef": res_s["wallRef"],
-                "wallSide": res_s["wallSide"],
-                "wallFaceCoord": res_s["wallFaceCoord"],
-                "clearanceMm": res_s["clearanceMm"],
-                "targetClearanceMm": 0.0,
-                "label": "給気口 150Φ (保温t25mm)",
-            })
+            a2 = float(r2.get("areaM2") or 0.0)
+            if a2 < 3.0:
+                continue
+            rb2 = _room_bbox(r2)
+            # Prefer wall face nearest to any 1F chase (vertical straight-up alignment)
+            chase_target = None
+            if chases:
+                ch_near = min(chases, key=lambda c: _dist(((rb2[0] + rb2[2]) * 0.5, (rb2[1] + rb2[3]) * 0.5), c["xy"]))
+                chase_target = (float(ch_near["xy"][0]), float(ch_near["xy"][1]))
+            faces2 = snapper_2f.room_wall_faces(r2)
+            faces2.sort(key=lambda f: (1 if f.get("isExterior") else 0, float(f["hi"]) - float(f["lo"])), reverse=True)
+            placed2 = False
+            for model2 in ("YV-15079", "YV-7560"):
+                if placed2:
+                    break
+                gw2, gd2 = _ALLOWED_GRILLE_DIMS_MM[model2]
+                for f2 in faces2:
+                    res2 = snapper_2f.find_clear_bay(
+                        f2,
+                        item_w=gw2,
+                        item_d=gd2,
+                        clearance_mm=clearance_g,
+                        avoid_pts=used_2f_pts,
+                        prefer_target_xy=chase_target,
+                        room_bbox=rb2,
+                    )
+                    if res2 is None:
+                        continue
+                    xy2 = (float(res2["xy"][0]), float(res2["xy"][1]))
+                    if any(_bbox_contains(ez, xy2, pad=20.0) for ez in ext_floor_bbs_2f):
+                        continue
+                    used_2f_pts.append(xy2)
+                    floor_grilles.append({
+                        "story": "2F",
+                        "roomRef": str(r2.get("ref") or ""),
+                        "roomName": _primary_room_title(r2),
+                        "model": model2,
+                        "symbol": stds["floorGrilles"]["allowed"][model2]["symbol"],
+                        "widthMm": gw2,
+                        "depthMm": gd2,
+                        "xy": res2["xy"],
+                        "angleDeg": res2["angleDeg"],
+                        "wallRef": res2["wallRef"],
+                        "wallSide": res2["wallSide"],
+                        "wallFaceCoord": res2["wallFaceCoord"],
+                        "clearanceMm": res2["clearanceMm"],
+                        "targetClearanceMm": clearance_g,
+                        "baySpanMm": res2["baySpanMm"],
+                    })
+                    placed2 = True
+                    break
 
-    # Optional 1F aux cooling AC advisory for large/void LDK
+    # --- 6c. `1F補助冷房AC` (`2.0kW以上`) trigger check (PPTX Slides 45–50) ---
     aux_cooling_note = None
+    aux_cooling_ac_1f: dict[str, Any] | None = None
     if is_two_story and is_floor_ac:
         aux_cooling_note = profile.get("auxCoolingAc")
+        ldks_1f = [r for r in rooms_1f if _is_ldk_room(r) and not _is_excluded_room(r)]
+        if not ldks_1f:
+            ldks_1f = [r for r in rooms_1f if _is_habitable_room(r) and float(r.get("areaM2") or 0.0) >= 22.0]
+        if ldks_1f:
+            ldk_r = max(ldks_1f, key=lambda r: float(r.get("areaM2") or 1.0))
+            triggers: list[str] = []
+            if stair_1f_boxes:
+                triggers.append("ホール階段LDK")
+            if float(ldk_r.get("areaM2") or 0.0) >= 25.0:
+                triggers.append("LDK25㎡以上")
+            if total_area_m2 >= float(stds["hvacRules"]["largeHouseThresholdM2"]):
+                triggers.append("延床132㎡(40坪)以上")
+            if ac_hints_1f:
+                triggers.append("図面記載あり")
+            if triggers:
+                hint_1f_xy = tuple(float(v) for v in ac_hints_1f[0]["xy"]) if ac_hints_1f else (float(_room_bbox(ldk_r)[0]) + 250.0, float((_room_bbox(ldk_r)[1] + _room_bbox(ldk_r)[3]) * 0.5))
+                res_aux = snapper_1f.snap_to_wall_face(
+                    hint_1f_xy,
+                    item_w=800.0,
+                    item_d=240.0,
+                    clearance_mm=0.0,
+                    room=ldk_r,
+                    avoid_pts=used_1f_pts,
+                )
+                if res_aux:
+                    aux_cooling_ac_1f = {
+                        "story": "1F",
+                        "roomName": _primary_room_title(ldk_r),
+                        "xy": res_aux["xy"],
+                        "widthMm": 800,
+                        "depthMm": 240,
+                        "angleDeg": res_aux["angleDeg"],
+                        "wallRef": res_aux["wallRef"],
+                        "wallSide": res_aux["wallSide"],
+                        "wallFaceCoord": res_aux["wallFaceCoord"],
+                        "clearanceMm": res_aux["clearanceMm"],
+                        "targetClearanceMm": 0.0,
+                        "minKw": float(stds["hvacRules"].get("coolingAc1FAuxMinKw", 2.0)),
+                        "triggers": triggers,
+                        "label": stds.get("pptxDesignRules", {}).get("auxCooling1FCallout", "冷房AC追加お願いします\n定格冷房能力2.0kW以上\nメーカー任意"),
+                    }
+
+    # --- 6d. `高気密パイプファン` (PPTX Slides 84–87: min 1 per floor, NEVER `トイレ`/`UB`) ---
+    pipe_fans: list[dict[str, Any]] = []
+    for st_id, r_list, s_obj, avoid_pf in [
+        ("1F", rooms_1f, snapper_1f, list(used_1f_pts)),
+        ("2F", rooms_2f, snapper_2f, list(c_avoid)),
+    ]:
+        if not r_list:
+            continue
+        pf_pool = [
+            r for r in r_list
+            if not _is_excluded_room(r)
+            and not _is_toilet_room(r)
+            and not _is_stair_room(r)
+            and str(r.get("zoneKind")) != "bath"
+            and "浴室" not in _room_label(r)
+            and "UB" not in _room_label(r).upper()
+            and float(r.get("areaM2") or 0.0) >= 3.0
+        ]
+        # Prefer study/habitable far from cooling AC / return grille
+        pf_anchor = (float(return_grille["xy"][0]), float(return_grille["xy"][1])) if (st_id == "1F" and return_grille) else (
+            (float(cooling_ac["xy"][0]), float(cooling_ac["xy"][1])) if (st_id == "2F" and cooling_ac) else (0.0, 0.0)
+        )
+        pf_pool.sort(
+            key=lambda r: (
+                1 if ("書斎" in _room_label(r) or "洋室" in _room_label(r) or "寝室" in _room_label(r)) else 0,
+                _dist(((_room_bbox(r)[0] + _room_bbox(r)[2]) * 0.5, (_room_bbox(r)[1] + _room_bbox(r)[3]) * 0.5), pf_anchor),
+            ),
+            reverse=True,
+        )
+        for pfr in pf_pool:
+            pfb = _room_bbox(pfr)
+            res_pf = s_obj.snap_to_wall_face(
+                ((pfb[0] + pfb[2]) * 0.5, pfb[3] - 120.0),
+                item_w=180.0,
+                item_d=180.0,
+                clearance_mm=30.0,
+                room=pfr,
+                prefer_exterior=True,
+                avoid_pts=avoid_pf,
+            )
+            if res_pf is not None:
+                pipe_fans.append({
+                    "story": st_id,
+                    "roomName": _primary_room_title(pfr),
+                    "xy": res_pf["xy"],
+                    "diameterMm": 100,
+                    "wallRef": res_pf["wallRef"],
+                    "label": "高気密パイプファン",
+                })
+                break
 
     # Stair 2F open marker
     stair_2f_bb = None
@@ -1395,17 +1830,21 @@ def plan_baqool_plot(
             "method": fnd.get("method") or "unknown",
             "footingWallCount": len(footing_walls),
             "fpBoardBbox": fp_board_bbox,
+            "fpBoardBboxes": fp_board_bboxes,
             "footingOpenings": footing_openings,
             "ductPath": duct_path,
         },
         "floorGrilles": floor_grilles,
         "returnGrille": return_grille,
         "underfloorAc": underfloor_ac,
+        "auxCoolingAc1F": aux_cooling_ac_1f,
         "underfloorRadiators": underfloor_radiators,
         "chases": chases,
         "coolingAc": cooling_ac,
         "exhaustGrilles": exhaust_grilles,
         "supplyDucts": supply_ducts,
+        "pipeFans": pipe_fans,
+        "parapetNotes": parapet_notes,
         "exteriorFloorZones2F": ext_floor_zones_2f,
         "stair2FBbox": stair_2f_bb,
         "excluded1FBboxes": [[round(v) for v in b] for b in excluded_1f_bbs],
@@ -1468,9 +1907,11 @@ def validate_plot_plan(
         actual_clr = max(0.0, d_center - th * 0.5 - item_d * 0.5)
         return abs(actual_clr - target_clr)
 
-    # Floor grilles
+    # Floor grilles (check 1F AND 2F against their own story's columns, walls, and exclusion zones)
     exc_1f = [tuple(float(v) for v in b) for b in (plot_plan.get("excluded1FBboxes") or [])]
+    ext_2f = [tuple(float(v) for v in b) for b in (plot_plan.get("exteriorFloorBboxes2F") or [])]
     r1_bbs = [_room_bbox(r) for r in (rooms_by_story or {}).get("1F") or [] if not _is_excluded_room(r)]
+    r2_bbs = [_room_bbox(r) for r in (rooms_by_story or {}).get("2F") or [] if not _is_excluded_room(r)]
     for i, g in enumerate(plot_plan.get("floorGrilles") or []):
         m = str(g.get("model") or "").upper()
         if m in forbidden or "7530" in m or "9027" in m:
@@ -1479,14 +1920,20 @@ def validate_plot_plan(
         xy = (float(g["xy"][0]), float(g["xy"][1]))
         ib = _rotated_item_bbox(xy[0], xy[1], float(g["widthMm"]), float(g["depthMm"]), float(g.get("angleDeg") or 0.0))
         if any(_bboxes_overlap(ib, cb, shrink=3.0) for cb in _col_bbs(st)):
-            col_collisions.append(f"floorGrille:{i}:{g.get('roomName')}")
+            col_collisions.append(f"floorGrille:{st}:{i}:{g.get('roomName')}")
         if "clearanceMm" in g and "targetClearanceMm" in g and g.get("clearanceMm") is not None:
             ind_err = _indep_wall_clearance_err(st, xy, float(g["depthMm"]), float(g["targetClearanceMm"]), g.get("wallRef"))
             wall_snap_errs.append(ind_err if ind_err is not None else abs(float(g["clearanceMm"]) - float(g["targetClearanceMm"])))
-        if any(_bbox_contains(ex, xy, pad=-5.0) for ex in exc_1f):
-            out_of_heated += 1
-        elif r1_bbs and not any(_bbox_contains(rb, xy, pad=120.0) for rb in r1_bbs):
-            out_of_heated += 1
+        if st == "1F":
+            if any(_bbox_contains(ex, xy, pad=-5.0) for ex in exc_1f):
+                out_of_heated += 1
+            elif r1_bbs and not any(_bbox_contains(rb, xy, pad=120.0) for rb in r1_bbs):
+                out_of_heated += 1
+        else:
+            if any(_bbox_contains(ez, xy, pad=-5.0) for ez in ext_2f):
+                out_of_heated += 1
+            elif r2_bbs and not any(_bbox_contains(rb, xy, pad=120.0) for rb in r2_bbs):
+                out_of_heated += 1
 
     # Return grille column check
     rg = plot_plan.get("returnGrille")
@@ -1542,12 +1989,27 @@ def validate_plot_plan(
 
     # Supply ducts column check
     for i, sd in enumerate(plot_plan.get("supplyDucts") or []):
-        st = str(sd.get("story") or "2F")
+        st = str(sd.get("story") or "1F")
         xy = (float(sd["xy"][0]), float(sd["xy"][1]))
         d_mm = float(sd.get("diameterMm") or 150.0)
         ib = _rotated_item_bbox(xy[0], xy[1], d_mm, d_mm, 0.0)
         if any(_bboxes_overlap(ib, cb, shrink=3.0) for cb in _col_bbs(st)):
             col_collisions.append(f"supplyDuct:{i}")
+
+    # Aux 1F Cooling AC & Pipe fans column check
+    aux_ac = plot_plan.get("auxCoolingAc1F")
+    if aux_ac:
+        xy = (float(aux_ac["xy"][0]), float(aux_ac["xy"][1]))
+        ib = _rotated_item_bbox(xy[0], xy[1], float(aux_ac["widthMm"]), float(aux_ac["depthMm"]), float(aux_ac.get("angleDeg") or 0.0))
+        if any(_bboxes_overlap(ib, cb, shrink=3.0) for cb in _col_bbs("1F")):
+            col_collisions.append("auxCoolingAc1F")
+    for i, pf in enumerate(plot_plan.get("pipeFans") or []):
+        st = str(pf.get("story") or "1F")
+        xy = (float(pf["xy"][0]), float(pf["xy"][1]))
+        d_mm = float(pf.get("diameterMm") or 100.0)
+        ib = _rotated_item_bbox(xy[0], xy[1], d_mm, d_mm, 0.0)
+        if any(_bboxes_overlap(ib, cb, shrink=3.0) for cb in _col_bbs(st)):
+            col_collisions.append(f"pipeFan:{st}:{i}")
 
     # Footing openings must straddle an actual footing wall centerline (read from foundation.footingOpenings!)
     footing_openings = (plot_plan.get("foundation") or {}).get("footingOpenings") or plot_plan.get("footingOpenings") or []

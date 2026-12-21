@@ -61,15 +61,41 @@
   },
   "verticalChases": {
     "axisFrameNetDepthMm": 105,
+    "exteriorWallFukashiDepthMm": 120,
     "minAxisFrameDepthMm": 60,
     "twoByFourNetDepthMm": 89,
     "minNetAreaM2": 0.08,
     "pipeSpaceDualUseAllowed": true,
     "pipeSpaceNote": "PSを空気経路と兼用\n配管・木下地を除いて\n内法有効面積0.08㎡確保\n床・天井貼りなし",
-    "noFirestopNote": "こちらにファイヤーストップ材を入れないでください",
-    "beamClearanceNote": "梁下空間は天井下地を除いて100mm以上確保をお願いします",
+    "noFirestopNote": "こちらにファイヤーストップ材を\n入れないでください",
+    "beamClearanceNote": "梁下空間は天井下地を除いて\n100mm以上確保をお願いします",
     "exteriorFloorNote": "外気に接する床\n(床ガラリ設置不可範囲)",
     "hiddenPriority": ["cupboard", "ps", "closet", "exposed"]
+  },
+  "pptxDesignRules": {
+    "sourceRef": "BAQOOL設計・施工基準PPTX (122 slides)",
+    "supplyDuctStory": "1F",
+    "supplyDuctMinSepFromExhaustM": 2.0,
+    "mandatoryFloorGrilleZones": ["LDK", "1F居室", "2F居室", "1Fトイレ"],
+    "exteriorWallFukashiDepthMm": 120,
+    "exteriorWallFukashiNote": "外壁側基礎内断熱t50干渉回避のため、D105→D120(有効60mm以上)を推奨 (Slide 74)",
+    "pipeFanPerFloorMin": 1,
+    "pipeFanExcludedZones": ["トイレ", "WC", "浴室", "UB", "レンジフード"],
+    "interRoomOpening": {
+      "size": "W750×H50",
+      "undercut": true,
+      "excludedZones": ["トイレ", "WC", "浴室", "UB"]
+    },
+    "auxCooling1FTriggers": [
+      "ホール階段LDK",
+      "床下20坪(66㎡)以上",
+      "延床40坪(132㎡)以上",
+      "L/コの字/H型平面",
+      "大開口南面"
+    ],
+    "auxCooling1FCallout": "冷房AC追加お願いします\n定格冷房能力2.0kW以上\nメーカー任意",
+    "exhaustDuctRule": "2F冷房AC前方にVB-GE150P×2ヶ所配置し外壁側へ排気ダクト排出(廊下幅<1850mmは縦並列)",
+    "filterCloggingWarning": "給排気口フィルターは気流抵抗・結露リスクのため引渡し時に取り外し施主保管"
   },
   "hvacRules": {
     "underfloorAcMinHeatingKw": 6.0,

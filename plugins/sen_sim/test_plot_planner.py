@@ -63,6 +63,7 @@ def _sample_two_story_ir(with_ps: bool = True, narrow_hall: bool = False) -> dic
                         {"ref": "1F:r3", "names": ["階段"], "zoneKind": "stair", "areaM2": 3.8, "bbox": [3640, 2730, 5460, 4550]},
                         {"ref": "1F:r4", "names": ["洗面"], "zoneKind": "non-habitable", "areaM2": 3.3, "bbox": [0, 2730, 1820, 5460]},
                         {"ref": "1F:r5", "names": ["浴室"], "zoneKind": "bath", "areaM2": 3.3, "bbox": [1820, 2730, 3640, 5460]},
+                        {"ref": "1F:r6", "names": ["トイレ"], "zoneKind": "non-habitable", "areaM2": 1.65, "bbox": [5460, 2730, 7280, 3640]},
                     ],
                     "stairs": [{"steps": 13, "pitchMm": 210, "widthMm": 910, "bbox": [3640, 2730, 5460, 4550]}],
                     "openings": [],
@@ -140,6 +141,24 @@ class TestPlotPlanner(unittest.TestCase):
         # Footing openings & wall snaps were ACTUALLY checked (no silent bypass!)
         self.assertGreater(plan["qa"]["footingOpeningCheckedCount"], 0)
         self.assertGreater(plan["qa"]["wallSnapCheckedCount"], 0)
+        # PPTX rule: supply ducts MUST sit on 1F exterior wall, zero on 2F
+        self.assertGreaterEqual(len(plan["supplyDucts"]), 1)
+        self.assertTrue(all(sd["story"] == "1F" for sd in plan["supplyDucts"]))
+        # PPTX rule: 2F habitable rooms MUST get floor grilles
+        grilles_2f = [g for g in plan["floorGrilles"] if g["story"] == "2F"]
+        self.assertGreaterEqual(len(grilles_2f), 1)
+        # PPTX Slide 75: 1F トイレ MUST get a YV-7560 grille
+        toilet_grilles = [g for g in plan["floorGrilles"] if g["story"] == "1F" and "トイレ" in g["roomName"]]
+        self.assertGreaterEqual(len(toilet_grilles), 1)
+        self.assertEqual(toilet_grilles[0]["model"], "YV-7560")
+        # Exhaust grilles carry exterior exit arrows
+        self.assertTrue(all("exhaustDuctExit" in eg for eg in plan["exhaustGrilles"]))
+        # PPTX Slides 84-87: high-airtight pipe fan >= 1/floor, never in toilet or bath
+        pf_stories = {pf["story"] for pf in plan["pipeFans"]}
+        self.assertEqual(pf_stories, {"1F", "2F"})
+        self.assertTrue(all("トイレ" not in pf["roomName"] and "浴室" not in pf["roomName"] for pf in plan["pipeFans"]))
+        # Expanded footing openings span interior footing dividers
+        self.assertGreaterEqual(len(plan["foundation"]["footingOpenings"]), 4)
         # JWW companion ops are valid Patch v2 `op: "add"` entities
         ops = build_plot_jww_ops(plan, overlay_target={"ventilationLayer": "D:1"})
         self.assertGreater(len(ops), 0)
