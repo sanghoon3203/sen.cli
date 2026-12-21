@@ -92,6 +92,14 @@ pub struct RegisteredChase {
 }
 
 #[derive(Clone, Debug)]
+pub struct RegisteredColumn {
+    pub at: P,
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    pub is_through: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct RegisteredStair {
     pub steps: usize,
     pub pitch_mm: f64,
@@ -132,6 +140,7 @@ pub struct StoryAssembly {
     pub openings: Vec<RegisteredOpening>,
     pub open_boundaries: Vec<RegisteredOpenBoundary>,
     pub chases: Vec<RegisteredChase>,
+    pub columns: Vec<RegisteredColumn>,
     pub stairs: Vec<RegisteredStair>,
     pub rooms: Vec<RegisteredRoom>,
     pub stair_boxes: Vec<B>,
@@ -414,6 +423,99 @@ fn covered_len_on_wall(w: &RegisteredWall, refs: &[&RegisteredWall], tol_perp: f
     merged.into_iter().map(|(s, e)| e - s).sum()
 }
 
+type AxisLabelList = Vec<(String, f64)>;
+
+fn collect_on_paper_grid_labels(model: &Model, target_scale: f64) -> (AxisLabelList, AxisLabelList) {
+    let flat = &model.flat;
+    let p_frame = flat.paper.map(|(_, b)| {
+        let (pw, ph) = ((b[2] - b[0]) * 0.06, (b[3] - b[1]) * 0.06);
+        [b[0] - pw, b[1] - ph, b[2] + pw, b[3] + ph]
+    });
+    let is_axis_lbl = |t: &str| -> bool {
+        let s = t.trim();
+        if s.is_empty() || s.chars().count() > 3 || is_opening_tag_label(s) {
+            return false;
+        }
+        const IROHA: &[char] = &[
+            'い', 'ろ', 'は', 'に', 'ほ', 'へ', 'と', 'ち', 'り', 'ぬ', 'る', 'を',
+            'イ', 'ロ', 'ハ', 'ニ', 'ホ', 'ヘ', 'ト', 'チ', 'リ', 'ヌ',
+        ];
+        if s.chars().count() == 1 && IROHA.contains(&s.chars().next().unwrap()) {
+            return true;
+        }
+        if s.chars().all(|c| c.is_ascii_digit()) && s.len() <= 2 {
+            return true;
+        }
+        let b = s.as_bytes();
+        (b[0].eq_ignore_ascii_case(&b'X') || b[0].eq_ignore_ascii_case(&b'Y'))
+            && s.len() >= 2
+            && s[1..].chars().all(|c| c.is_ascii_digit())
+    };
+    let mut circles: Vec<(P, f64)> = Vec::new();
+    let mut texts: Vec<(P, String)> = Vec::new();
+    for p in &flat.prims {
+        let g = p.group as usize;
+        if g >= 16 {
+            continue;
+        }
+        let sc = flat.scales[g];
+        if !sc.is_finite() || (sc / target_scale.max(1.0) - 1.0).abs() > 0.02 {
+            continue;
+        }
+        let mid = p.mid();
+        if let Some(f) = p_frame {
+            if !super::prim::inside(f, [mid[0] / sc, mid[1] / sc]) {
+                continue;
+            }
+        }
+        match &p.shape {
+            Shape::Arc { c, r, full: true, .. } if *r >= 1.0 * sc && *r <= 14.0 * sc => {
+                circles.push((*c, *r));
+            }
+            Shape::Text { text, .. } if is_axis_lbl(text) => {
+                texts.push((mid, text.trim().to_ascii_uppercase()));
+            }
+            _ => {}
+        }
+    }
+    if circles.is_empty() || texts.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    // Pair each circle bubble with its closest label, then classify X vs Y axis by outlier band
+    let mut paired: Vec<(P, String)> = Vec::new();
+    for (c, r) in &circles {
+        if let Some((pt, lbl)) = texts
+            .iter()
+            .filter(|(p, _)| dist(*p, *c) <= r * 1.2)
+            .min_by(|a, b| dist(a.0, *c).total_cmp(&dist(b.0, *c)))
+        {
+            let _ = pt;
+            paired.push((*c, lbl.clone()));
+        }
+    }
+    if paired.len() < 4 {
+        return (Vec::new(), Vec::new());
+    }
+    let min_x = paired.iter().map(|p| p.0[0]).fold(f64::INFINITY, f64::min);
+    let max_x = paired.iter().map(|p| p.0[0]).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = paired.iter().map(|p| p.0[1]).fold(f64::INFINITY, f64::min);
+    let max_y = paired.iter().map(|p| p.0[1]).fold(f64::NEG_INFINITY, f64::max);
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for (c, lbl) in paired {
+        let on_top_bot = (c[1] - min_y).abs() < span_y * 0.08 || (c[1] - max_y).abs() < span_y * 0.08;
+        let on_left_right = (c[0] - min_x).abs() < span_x * 0.08 || (c[0] - max_x).abs() < span_x * 0.08;
+        if on_top_bot && !on_left_right && !xs.iter().any(|(l, _)| l == &lbl) {
+            xs.push((lbl, c[0]));
+        } else if on_left_right && !on_top_bot && !ys.iter().any(|(l, _)| l == &lbl) {
+            ys.push((lbl, c[1]));
+        }
+    }
+    (xs, ys)
+}
+
 fn shift_box(b: B, dx: f64, dy: f64) -> B {
     [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]
 }
@@ -550,7 +652,7 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                     }
                     if v.kind == "foundation" {
                         let fnd_area: f64 = pl.rooms.iter().map(|r| r.area).sum();
-                        if fnd_area < 12.0 && !fname_is_fnd {
+                        if fnd_area < 12.0 && !fname_is_fnd && pl.walls.len() < 8 {
                             continue;
                         }
                     }
@@ -860,7 +962,35 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                 _ => None,
             };
 
-            if let Some((dx, dy, residual_mm)) = grid_consensus {
+            // Also check cross-group on-paper 通り芯 labels (for files whose grid bubbles live outside the plan view group)
+            let cross_grid_consensus = if grid_consensus.is_none() {
+                let d_labels = collect_on_paper_grid_labels(snaps[datum_idx].model, snaps[datum_idx].view.scale);
+                let c_labels = collect_on_paper_grid_labels(sn.model, sn.view.scale);
+                let mut x_ds = Vec::new();
+                let mut y_ds = Vec::new();
+                for (lbl, pos) in &d_labels.0 {
+                    if let Some((_, cpos)) = c_labels.0.iter().find(|(cl, _)| cl == lbl) {
+                        x_ds.push((pos + datum_offset[0]) - cpos);
+                    }
+                }
+                for (lbl, pos) in &d_labels.1 {
+                    if let Some((_, cpos)) = c_labels.1.iter().find(|(cl, _)| cl == lbl) {
+                        y_ds.push((pos + datum_offset[1]) - cpos);
+                    }
+                }
+                match (consensus_offset(&x_ds, 50.0), consensus_offset(&y_ds, 50.0)) {
+                    (Some((dx, rx, ix)), Some((dy, ry, iy)))
+                        if ix >= 2 && iy >= 2 && rx.hypot(ry) <= 50.0 =>
+                    {
+                        Some((dx, dy, r2(rx.hypot(ry))))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some((dx, dy, residual_mm)) = grid_consensus.or(cross_grid_consensus) {
                 RegistrationInfo {
                     offset: [dx, dy],
                     method: "grid-labels",
@@ -868,13 +998,50 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                     residual_mm,
                 }
             } else {
-                // Tier 2: stairwell / void shaft anchor snapped to half-module
+                // Evaluate shared-origin candidate (`rel_offset = (0, 0)`) directly against walls & stairs
+                let score_offset = |dx: f64, dy: f64, cur_stairs: &[B]| -> (f64, f64, f64) {
+                    let mut score = 0.0;
+                    let mut ext_ov = 0.0;
+                    let mut ext_tot = 0.0;
+                    for w in &sn.plan.walls {
+                        let wa = [w.a[0] + dx, w.a[1] + dy];
+                        let wb = [w.b[0] + dx, w.b[1] + dy];
+                        let w_ext = w.exterior == Some(true);
+                        if w_ext {
+                            ext_tot += dist(wa, wb);
+                        }
+                        for (da, db, d_ext) in &datum_walls_shifted {
+                            let ov = seg_overlap_len(wa, wb, *da, *db, 65.0);
+                            if ov > 0.0 {
+                                let mult = if w_ext && *d_ext { 2.0 } else { 1.0 };
+                                score += ov * mult;
+                                if w_ext && *d_ext {
+                                    ext_ov += ov;
+                                }
+                            }
+                        }
+                    }
+                    for ds in &datum_stairs {
+                        for cs in cur_stairs {
+                            score += 3000.0 * box_iou(*ds, shift_box(*cs, dx, dy));
+                        }
+                    }
+                    (score, ext_ov, ext_tot)
+                };
+
                 let cur_stairs = stair_boxes_of(&sn.plan);
                 let half = datum_mg.half_module_mm;
                 let base_dx = -sn.plan.module_grid.origin[0];
                 let base_dy = -sn.plan.module_grid.origin[1];
+                let shared_dx = datum_offset[0];
+                let shared_dy = datum_offset[1];
+                let (shared_score, shared_ext_ov, shared_ext_tot) = score_offset(shared_dx, shared_dy, &cur_stairs);
+                let shared_strong = sn.source_file != snaps[datum_idx].source_file
+                    && shared_ext_tot > 2000.0
+                    && shared_ext_ov >= shared_ext_tot * 0.45;
 
-                if !datum_stairs.is_empty() && !cur_stairs.is_empty() {
+                // Tier 2: stairwell / void shaft anchor snapped to half-module
+                if !datum_stairs.is_empty() && !cur_stairs.is_empty() && !shared_strong {
                     let ds = datum_stairs[0];
                     let cs = cur_stairs[0];
                     let raw_dx = (ds[0] + ds[2]) / 2.0 - (cs[0] + cs[2]) / 2.0;
@@ -921,34 +1088,26 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                         for &cc in &c_corners {
                             let dx = snap_to_half(dc[0] - cc[0], base_dx, half);
                             let dy = snap_to_half(dc[1] - cc[1], base_dy, half);
-                            let mut score = 0.0;
-                            for w in &sn.plan.walls {
-                                let wa = [w.a[0] + dx, w.a[1] + dy];
-                                let wb = [w.b[0] + dx, w.b[1] + dy];
-                                let w_ext = w.exterior == Some(true);
-                                for (da, db, d_ext) in &datum_walls_shifted {
-                                    let ov = seg_overlap_len(wa, wb, *da, *db, 65.0);
-                                    if ov > 0.0 {
-                                        let mult = if w_ext && *d_ext { 2.0 } else { 1.0 };
-                                        score += ov * mult;
-                                    }
-                                }
-                            }
-                            for ds in &datum_stairs {
-                                for cs in &cur_stairs {
-                                    score += 3000.0 * box_iou(*ds, shift_box(*cs, dx, dy));
-                                }
-                            }
+                            let (score, _, _) = score_offset(dx, dy, &cur_stairs);
                             if score > best.0 {
                                 best = (score, [dx, dy]);
                             }
                         }
                     }
-                    RegistrationInfo {
-                        offset: best.1,
-                        method: "exterior-corner-module",
-                        confidence: 0.72,
-                        residual_mm: 0.0,
+                    if shared_strong && shared_score >= best.0 * 0.90 {
+                        RegistrationInfo {
+                            offset: [shared_dx, shared_dy],
+                            method: "shared-origin",
+                            confidence: 0.95,
+                            residual_mm: 0.0,
+                        }
+                    } else {
+                        RegistrationInfo {
+                            offset: best.1,
+                            method: "exterior-corner-module",
+                            confidence: 0.72,
+                            residual_mm: 0.0,
+                        }
                     }
                 }
             }
@@ -1097,6 +1256,18 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             })
             .collect();
 
+        let columns: Vec<RegisteredColumn> = sn
+            .plan
+            .columns
+            .iter()
+            .map(|c| RegisteredColumn {
+                at: [c.at[0] + dx, c.at[1] + dy],
+                width_mm: r0(c.width_mm),
+                depth_mm: r0(c.depth_mm),
+                is_through: c.is_through,
+            })
+            .collect();
+
         let stairs: Vec<RegisteredStair> = sn
             .plan
             .stairs
@@ -1213,6 +1384,7 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             openings,
             open_boundaries,
             chases,
+            columns,
             stairs,
             rooms,
             stair_boxes,
@@ -1797,6 +1969,18 @@ impl BuildingAssembly {
                             .into()
                     })
                     .collect();
+                let columns_v: Vec<Value> = s
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        Obj::new()
+                            .with("at", pt(c.at))
+                            .with("widthMm", r0(c.width_mm))
+                            .with("depthMm", r0(c.depth_mm))
+                            .with("isThrough", c.is_through)
+                            .into()
+                    })
+                    .collect();
                 let stairs_v: Vec<Value> = s
                     .stairs
                     .iter()
@@ -1841,6 +2025,7 @@ impl BuildingAssembly {
                     .with("openings", openings_v)
                     .with("openBoundaries", open_b_v)
                     .with("chases", chases_v)
+                    .with("columns", columns_v)
                     .with("stairs", stairs_v)
                     .into()
             })

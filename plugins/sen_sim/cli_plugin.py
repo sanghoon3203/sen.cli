@@ -23,6 +23,8 @@ from sen_sim.manifest import evaluate_input_manifest
 from sen_sim.model_builder import optimize_baqool_v2
 from sen_sim.pdf_report import generate_pdf_report
 from sen_sim.physics import extract_building_model, solve_scenario
+from sen_sim.plot_pdf import build_plot_jww_ops, generate_plot_pdf
+from sen_sim.plot_planner import plan_baqool_plot
 from sen_sim.proof_pdf import generate_extraction_proof_pdf
 from sen_sim.recommender import build_stage1_companion_ops, build_stage2_draft_ops, recommend_grilles
 from sen_sim.uvalue import compute_envelope
@@ -232,6 +234,28 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     if review_gate["requiresDesignerReview"]:
         diagnostics.append({"level": "warning", "code": "DESIGN_REVIEW_GATE", "message": "; ".join(review_gate["reasons"])})
 
+    plot_plan = plan_baqool_plot(building_ir, uval, model, winter_final, summer_final, recs, params)
+    plot_qa = plot_plan.get("qa") or {}
+    if not plot_qa.get("passed"):
+        diagnostics.append({
+            "level": "warning",
+            "code": "PLOT_PLAN_QA",
+            "message": "; ".join(plot_qa.get("reasons") or []),
+        })
+    if params.get("plotJwwCompanion") and converged:
+        companion_sheets.append({
+            "name": "baqool_plot_overlay.jww",
+            "mode": "overlay" if len(stories_meta) > 1 else "blank",
+            "extractBase": len(stories_meta) <= 1,
+            "title": "BAQOOL換気暖房プロット",
+            "ops": build_plot_jww_ops(plot_plan, story_offsets, overlay_target=overlay_target),
+        })
+
+    plot_pdf_written = None
+    plot_pdf_out = params.get("plotPdfOut")
+    if plot_pdf_out and converged:
+        plot_pdf_written = generate_plot_pdf(str(plot_pdf_out), building_ir, uval, plot_plan)
+
     proof_written = None
     proof_out = params.get("proofPdfOut")
     if proof_out and converged:
@@ -295,6 +319,8 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             "chaseAudit": (winter_final or {}).get("chaseAudit"),
             "heatSourceGuidance": (winter_final or {}).get("heatSourceGuidance"),
             "reviewGate": review_gate,
+            "plotPlan": plot_plan,
+            "plotPdfReport": plot_pdf_written,
             "proofPdfReport": proof_written,
             "pdfReport": pdf_written,
             "xlsxReport": xlsx_written,

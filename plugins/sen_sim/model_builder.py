@@ -368,6 +368,54 @@ def build_baqool_spec_from_ir(
                     "suggested": True,
                 })
 
+        # Ensure full transitive crawlspace connectivity via BFS (auto-bridge disconnected multi-zone pockets)
+        adj_fnd: dict[int, set[int]] = {int(b["no"]): set() for b in crawl_blocks}
+        all_edges = [sup_room_op] + fnd_openings_spec
+        for ed in all_edges:
+            u, v = int(ed["from"]), int(ed["to"])
+            if u in adj_fnd and v in adj_fnd and u != v:
+                adj_fnd[u].add(v)
+                adj_fnd[v].add(u)
+        visited: set[int] = {1}
+        queue = [1]
+        while queue:
+            cur = queue.pop(0)
+            for nb in adj_fnd.get(cur, ()):
+                if nb not in visited:
+                    visited.add(nb)
+                    queue.append(nb)
+        b_by_no = {int(b["no"]): b for b in crawl_blocks}
+        auto_bridged_cnt = 0
+        while len(visited) < len(crawl_blocks):
+            unvis = [no for no in b_by_no if no not in visited]
+            def _bcen(no: int) -> tuple[float, float]:
+                bb = b_by_no[no]["bbox"]
+                return ((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5)
+            best_pair = min(
+                (( _dist(_bcen(u), _bcen(v)), u, v) for u in visited for v in unvis),
+                key=lambda x: x[0],
+            )
+            _, u_conn, v_iso = best_pair
+            fnd_openings_spec.append({
+                "from": u_conn,
+                "to": v_iso,
+                "width": 0.75,
+                "height": 0.2,
+                "ratio": 0.7,
+                "autoBridged": True,
+            })
+            adj_fnd[u_conn].add(v_iso)
+            adj_fnd[v_iso].add(u_conn)
+            q2 = [v_iso]
+            visited.add(v_iso)
+            while q2:
+                cur = q2.pop(0)
+                for nb in adj_fnd.get(cur, ()):
+                    if nb not in visited:
+                        visited.add(nb)
+                        q2.append(nb)
+            auto_bridged_cnt += 1
+
         foundation_audit = {
             "source": "param_foundation_spec" if fnd_src is fnd_param else "cad_foundation",
             "method": fnd_src.get("method", "nuno"),
@@ -375,6 +423,7 @@ def build_baqool_spec_from_ir(
             "connectivity": conn,
             "zoneCount": len(crawl_blocks),
             "openingCount": len(fnd_openings_spec),
+            "autoBridgedOpenings": auto_bridged_cnt,
         }
     else:
         # Preview fallback: create closed-loop multi-block crawlspace anchored to return & LDK
@@ -492,6 +541,20 @@ def build_baqool_spec_from_ir(
         block_for_1f[rz.ref] = int(best_b["no"])
         warm_block_for_1f[rz.ref] = int(best_warm["no"])
         heat_pairs.append({"a": int(best_b["no"]), "b": rno, "e": round(rz.area_m2, 2), "g": 1.0, "u": 2.0})
+    mapped_crawl_nos = set(block_for_1f.values())
+    for b in crawl_blocks:
+        bno = int(b["no"])
+        if bno in mapped_crawl_nos:
+            continue
+        bcen = ((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5)
+        ovs = [(rz, _bbox_overlap_m2(b["bbox"], rz.bbox_mm)) for rz in r1_rooms]
+        ovs = [(rz, oa) for rz, oa in ovs if oa >= 0.3]
+        if ovs:
+            for rz, oa in ovs:
+                heat_pairs.append({"a": bno, "b": room_no_by_ref[rz.ref], "e": round(oa, 2), "g": 1.0, "u": 2.0})
+        elif r1_rooms:
+            rz_near = min(r1_rooms, key=lambda rz: _dist(bcen, rz.centroid_mm))
+            heat_pairs.append({"a": bno, "b": room_no_by_ref[rz_near.ref], "e": round(max(0.5, float(b["area_m2"]) * 0.5), 2), "g": 1.0, "u": 2.0})
 
     for rz in r1_rooms + r2_rooms:
         rno = room_no_by_ref[rz.ref]

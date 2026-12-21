@@ -103,10 +103,41 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
     };
 
     let mut lines: Vec<(f64, [f64; 4], u16, u8)> = Vec::new();
+    let mut foundation_lines: Vec<(f64, [f64; 4], u16, u8, String)> = Vec::new();
     let mut arcs: Vec<[f64; 6]> = Vec::new();
     let mut texts: Vec<(f64, f64, f64, f64, u16, String)> = Vec::new();
 
+    let fnd_groups: std::collections::HashSet<u8> = model
+        .views
+        .iter()
+        .filter(|v| v.kind == "foundation")
+        .map(|v| v.group)
+        .collect();
+
     for p in &flat.prims {
+        let g = p.group as usize;
+        let is_fnd_grp = g < 16
+            && (doc.header.group_name(g).contains("基礎") || fnd_groups.contains(&p.group));
+        if is_fnd_grp && p.color != 9 {
+            let s = flat.scales[g];
+            if s.is_finite() && s >= 10.0 {
+                if let Shape::Line { a, b } = &p.shape {
+                    let (ax, ay, bx, by) = (a[0] / s, a[1] / s, b[0] / s, b[1] / s);
+                    if in_frame(ax, ay) || in_frame(bx, by) {
+                        let len_mm = (bx - ax).hypot(by - ay);
+                        if len_mm >= 0.08 {
+                            foundation_lines.push((
+                                len_mm,
+                                [r1(ax), r1(ay), r1(bx), r1(by)],
+                                p.color,
+                                p.style,
+                                p.layer_id(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         if !is_visible_prim(p) {
             continue;
         }
@@ -200,6 +231,10 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
         lines.sort_by(|a, b| b.0.total_cmp(&a.0));
         lines.truncate(18_000);
     }
+    if foundation_lines.len() > 5_000 {
+        foundation_lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        foundation_lines.truncate(5_000);
+    }
 
     let lines_v: Vec<Value> = lines
         .into_iter()
@@ -211,6 +246,20 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
                 coords[3].into(),
                 (col as usize).into(),
                 (sty as usize).into(),
+            ])
+        })
+        .collect();
+    let foundation_lines_v: Vec<Value> = foundation_lines
+        .into_iter()
+        .map(|(_, coords, col, sty, lid)| {
+            Value::Arr(vec![
+                coords[0].into(),
+                coords[1].into(),
+                coords[2].into(),
+                coords[3].into(),
+                (col as usize).into(),
+                (sty as usize).into(),
+                lid.into(),
             ])
         })
         .collect();
@@ -244,6 +293,7 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
             Value::Arr(vec![r1(pbox[0]).into(), r1(pbox[1]).into(), r1(pbox[2]).into(), r1(pbox[3]).into()]),
         )
         .with("lines", lines_v)
+        .with("foundationLines", foundation_lines_v)
         .with("arcs", arcs_v)
         .with("texts", texts_v)
         .into())

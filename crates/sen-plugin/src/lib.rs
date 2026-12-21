@@ -102,7 +102,7 @@ pub fn run_loop(cfg: &LoopConfig<'_>) -> R<Value> {
         .map(|(n, b)| (b.as_slice(), Some(n.as_str())))
         .collect();
 
-    let want_pdf = ["pdfOut", "proofPdfOut"].iter().any(|k| {
+    let want_pdf = ["pdfOut", "proofPdfOut", "plotPdfOut"].iter().any(|k| {
         cfg.params
             .get(k)
             .and_then(Value::as_str)

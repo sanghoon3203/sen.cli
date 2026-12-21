@@ -32,7 +32,8 @@ pub struct Model { pub flat: prim::Flat, pub views: Vec<view::View>, pub off_she
 pub fn build(doc: &sen_codec::Doc, file_name: Option<&str>) -> Model {
     let flat = prim::flatten(doc);
     if std::env::var_os("SEN_TRACE").is_some() { eprintln!("flat {}", flat.prims.len()); }
-    let view::Views { views, off_sheet, groups } = view::views(&flat, file_name);
+    let gname = |g: u8| doc.header.group_name(g as usize).to_owned();
+    let view::Views { views, off_sheet, groups } = view::views(&flat, file_name, &gname);
     let name = |g: u8, l: u8| doc.header.layer_name(g as usize, l as usize).to_owned();
     if std::env::var_os("SEN_TRACE").is_some() { eprintln!("views {}", views.len()); }
     let roles = views.iter().map(|v| layers::roles(&flat, v, &name)).collect();
@@ -59,6 +60,8 @@ fn plan_elements(flat: &prim::Flat, p: &plan::Plan) -> Value {
         .with("openings", refs("opening", &r.openings)).with("neighbours", refs("room", &r.neighbours)).with("labels", ids(flat, &r.labels)).into()).collect();
     let stairs: Vec<Value> = p.stairs.iter().enumerate().map(|(i, s)| Obj::new().with("ref", format!("stair:{}", i + 1)).with("steps", s.steps).with("pitch", r0(s.pitch))
         .with("width", r0(s.width)).with("bbox", boxv(s.bbox)).with("lines", ids(flat, &s.lines)).into()).collect();
+    let columns: Vec<Value> = p.columns.iter().enumerate().map(|(i, c)| Obj::new().with("ref", format!("column:{}", i + 1)).with("at", pt(c.at))
+        .with("widthMm", r0(c.width_mm)).with("depthMm", r0(c.depth_mm)).with("isThrough", c.is_through).with("evidence", ids(flat, &c.evidence)).into()).collect();
     let grid: Vec<Value> = p.grid.iter().enumerate().map(|(i, g)| Obj::new().with("ref", format!("grid:{}", i + 1)).with("axis", g.axis.to_string()).with("pos", r0(g.pos))
         .with("label", g.label.clone()).with("a", pt(g.a)).with("b", pt(g.b)).with("entity", flat.prims[g.prim].id.as_str()).into()).collect();
     let mismatch: Vec<Value> = p.dim_mismatch.iter().take(50).map(|d| Obj::new().with("entity", flat.prims[d.prim].id.as_str()).with("text", d.text.as_str()).with("measured", r0(d.measured)).into()).collect();
@@ -72,7 +75,7 @@ fn plan_elements(flat: &prim::Flat, p: &plan::Plan) -> Value {
     if !p.loose_labels.is_empty() { find("room-unclosed", format!("{} room labels are in no closed room ({} open to the outside)", p.loose_labels.len(), p.labels_outside), p.loose_labels.iter().map(|&i| flat.prims[i].id.clone()).collect()); }
     for d in p.dim_mismatch.iter().take(20) { find("dimension", format!("dimension reads {} but measures {:.0}", d.text, d.measured), vec![flat.prims[d.prim].id.clone()]); }
     if p.basis != "layers" { find("basis", format!("walls read from {} (the wall layers did not hold them): check the result", p.basis), vec![]); }
-    Obj::new().with("basis", p.basis).with("findings", findings).with("walls", walls).with("openings", openings).with("rooms", rooms).with("stairs", stairs).with("grid", grid)
+    Obj::new().with("basis", p.basis).with("findings", findings).with("walls", walls).with("openings", openings).with("rooms", rooms).with("stairs", stairs).with("columns", columns).with("grid", grid)
         .with("moduleGrid", assembly::module_grid_json(&p.module_grid))
         .with("dimensions", Obj::new().with("count", p.dims).with("mismatch", p.dim_mismatch.len()).with("mismatchItems", mismatch))
         .with("unplacedRoomLabels", ids(flat, &p.loose_labels)).with("labelsOutside", p.labels_outside).into()

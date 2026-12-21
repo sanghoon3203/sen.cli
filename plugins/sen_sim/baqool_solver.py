@@ -673,6 +673,11 @@ def solve_airflow(a: AirInput, temps: list[float]) -> tuple[list[list[float]], l
                     b[i][j] -= g
             else:
                 q[l] = 0.0
+                # Laminar zero-dP regularization keeps dead-end crawlspace nodes non-singular with zero flow
+                g_reg = _f32(3600.0 * 4.0 * ar[l] * 0.05)
+                b[i][i] += g_reg
+                if j <= n and j != i:
+                    b[i][j] -= g_reg
         again = any(
             (abs(qx[i]) > 0.3 and count < 10)
             or (abs(qx[i]) > 0.5 and count < 15)

@@ -643,6 +643,13 @@ def _solve_energy(
     hvac_cfg: dict[str, Any],
 ) -> tuple[list[float], dict[int, float], float]:
     """Solve linear steady energy balance with heating/cooling capacity clamp & BAQOOL guards."""
+    # Support both flat `hvac_cfg` and nested `hvac_cfg["hvac"]` keys seamlessly
+    if isinstance(hvac_cfg.get("hvac"), dict):
+        merged_cfg = dict(hvac_cfg["hvac"])
+        for k, v in hvac_cfg.items():
+            if k != "hvac":
+                merged_cfg[k] = v
+        hvac_cfg = merged_cfg
     n = model.total_nodes
     T_out = model.winter_outdoor_c if mode == "heating" else model.summer_outdoor_c
     T_g = float(hvac_cfg.get("groundTempC", 13.0 if mode == "heating" else 22.0))
@@ -729,11 +736,14 @@ def _solve_energy(
         shf = float(hvac_cfg.get("coolingSHF", 0.78))
         sign_limit = -(cool_total_w * shf)
         aux_1f_w = float(hvac_cfg.get("auxCooling1FW", 0.0) or 0.0)
+        aux_node: int | None = None
+        aux_cap_w = 0.0
         if aux_1f_w > 0.0:
             hab_1f = [r for r in model.rooms if r.story == "1F" and r.zone_kind == "habitable"]
             if hab_1f:
                 ldk_aux = max(hab_1f, key=lambda r: r.area_m2)
-                b_base[ldk_aux.idx - 1] += aux_1f_w * shf
+                aux_node = ldk_aux.idx
+                aux_cap_w = aux_1f_w * shf
         guard_blocked = model.has_underfloor and str(hvac_cfg.get("coolingZone", "")).lower() == "underfloor"
         # Summer circulation + downward cold-air sinking across 吹抜 / open doorways
         for r in model.rooms:
@@ -757,6 +767,44 @@ def _solve_energy(
         A_sp.append(set_row)
         b_sp = list(b_base) + [c_temp - T_out]
         return _solve_linear(A_sp, b_sp)
+
+    # For cooling with 1F auxiliary AC: apply proportional/clamped thermostat control toward `setpoint_c`
+    q_aux_final = 0.0
+    aux_proportional_active = False
+    g_tstat = 450.0  # W/K proportional thermostat gain for 1F LDK aux AC
+    t_set_th = setpoint_c - T_out
+    if mode == "cooling" and not guard_blocked and aux_node is not None and aux_cap_w > 0.0:
+        # First check baseline LDK temp with aux AC off
+        sol_no_aux = solve_controlled(ctrl_node, target_set)
+        q_main_0 = max(sign_limit, min(0.0, sol_no_aux[n]))
+        b_test = list(b_base)
+        b_test[src_node - 1] -= q_main_0
+        th_no_aux = _solve_linear(K, b_test)
+        t_ldk_0 = T_out + th_no_aux[aux_node - 1]
+        if t_ldk_0 > setpoint_c:
+            # Solve coupled with proportional thermostat `Q_aux = g_tstat * (T_ldk - setpoint_c)`
+            K_save = K[aux_node - 1][aux_node - 1]
+            b_save = b_base[aux_node - 1]
+            K[aux_node - 1][aux_node - 1] -= g_tstat
+            b_base[aux_node - 1] -= g_tstat * t_set_th
+            sol_p = solve_controlled(ctrl_node, target_set)
+            q_m_p = max(sign_limit, min(0.0, sol_p[n]))
+            b_p = list(b_base)
+            b_p[src_node - 1] -= q_m_p
+            th_p = _solve_linear(K, b_p)
+            q_aux_p = g_tstat * (th_p[aux_node - 1] - t_set_th)
+            if q_aux_p > aux_cap_w:
+                # Saturated at rated aux capacity
+                K[aux_node - 1][aux_node - 1] = K_save
+                b_base[aux_node - 1] = b_save + aux_cap_w
+                q_aux_final = aux_cap_w
+            elif q_aux_p <= 0.0:
+                K[aux_node - 1][aux_node - 1] = K_save
+                b_base[aux_node - 1] = b_save
+                q_aux_final = 0.0
+            else:
+                q_aux_final = q_aux_p
+                aux_proportional_active = True
 
     sol = solve_controlled(ctrl_node, target_set)
     q_ac = sol[n]
@@ -792,8 +840,14 @@ def _solve_energy(
     else:
         theta = sol[:n]
 
+    if aux_proportional_active and aux_node is not None:
+        q_aux_final = max(0.0, g_tstat * (theta[aux_node - 1] - t_set_th))
+
     temps = [T_out] + [T_out + th for th in theta]
-    return temps, {src_node: round(q_ac, 1)}, round(q_ac, 1)
+    ac_map = {src_node: round(q_ac, 1)}
+    if mode == "cooling" and aux_node is not None and q_aux_final > 0.0:
+        ac_map[aux_node] = round(-q_aux_final, 1)
+    return temps, ac_map, round(q_ac - q_aux_final, 1)
 
 
 def solve_room_subzones(
@@ -915,6 +969,13 @@ def solve_scenario(
     """Run full coupled macro airflow <-> thermal balance + 2.5D per-room sub-zone solve."""
     hvac_cfg = hvac_cfg or {}
     grilles_xy = grilles_xy or {}
+    # Support both flat `hvac_cfg` and nested `hvac_cfg["hvac"]` keys seamlessly
+    if isinstance(hvac_cfg.get("hvac"), dict):
+        merged_cfg = dict(hvac_cfg["hvac"])
+        for k, v in hvac_cfg.items():
+            if k != "hvac":
+                merged_cfg[k] = v
+        hvac_cfg = merged_cfg
     n = model.total_nodes
     T_out = model.winter_outdoor_c if mode == "heating" else model.summer_outdoor_c
 

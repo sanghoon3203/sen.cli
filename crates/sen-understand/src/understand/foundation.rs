@@ -77,12 +77,22 @@ pub struct ConnectivityReport {
 }
 
 #[derive(Clone, Debug)]
+pub struct FootingWall {
+    pub a: P,
+    pub b: P,
+    pub thickness_mm: f64,
+    pub is_exterior: bool,
+    pub layer_id: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct FoundationAnalysis {
     /// `"beta" | "nuno" | "mixed"`
     pub method: &'static str,
     pub method_evidence: Vec<String>,
     pub outer_perimeter_m: f64,
     pub column_posts: Vec<ColumnPost>,
+    pub footing_walls: Vec<FootingWall>,
     pub zones: Vec<CrawlspaceZone>,
     pub openings: Vec<FoundationOpening>,
     pub ac_placement: Option<AcPlacement>,
@@ -566,11 +576,33 @@ pub fn analyze_foundation(
         suggested_jintsuko,
     };
 
+    let footing_walls: Vec<FootingWall> = plan_res
+        .walls
+        .iter()
+        .filter(|w| dist(w.a, w.b) >= 250.0)
+        .map(|w| {
+            let layer_id = w
+                .faces
+                .first()
+                .and_then(|&fi| flat.prims.get(fi))
+                .map(|p| p.layer_id())
+                .unwrap_or_default();
+            FootingWall {
+                a: w.a,
+                b: w.b,
+                thickness_mm: r0(w.thickness),
+                is_exterior: w.exterior == Some(true),
+                layer_id,
+            }
+        })
+        .collect();
+
     FoundationAnalysis {
         method,
         method_evidence,
         outer_perimeter_m: r2(total_ext_perim),
         column_posts,
+        footing_walls,
         zones,
         openings,
         ac_placement,
@@ -589,6 +621,12 @@ impl FoundationAnalysis {
         for cp in &mut self.column_posts {
             cp.at[0] += dx;
             cp.at[1] += dy;
+        }
+        for fw in &mut self.footing_walls {
+            fw.a[0] += dx;
+            fw.a[1] += dy;
+            fw.b[0] += dx;
+            fw.b[1] += dy;
         }
         for z in &mut self.zones {
             sb(&mut z.bbox);
@@ -699,6 +737,20 @@ impl FoundationAnalysis {
             .with("allConnected", self.connectivity.all_connected)
             .with("suggestedJintsuko", sug_v);
 
+        let footing_v: Vec<Value> = self
+            .footing_walls
+            .iter()
+            .map(|fw| {
+                Obj::new()
+                    .with("a", pt(fw.a))
+                    .with("b", pt(fw.b))
+                    .with("thicknessMm", r0(fw.thickness_mm))
+                    .with("isExterior", fw.is_exterior)
+                    .with("layerId", fw.layer_id.as_str())
+                    .into()
+            })
+            .collect();
+
         Obj::new()
             .with("method", self.method)
             .with(
@@ -707,6 +759,7 @@ impl FoundationAnalysis {
             )
             .with("outerPerimeterM", self.outer_perimeter_m)
             .with("columnPosts", posts_v)
+            .with("footingWalls", footing_v)
             .with("zones", zones_v)
             .with("openings", ops_v)
             .with("acPlacement", ac_v)

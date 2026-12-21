@@ -276,11 +276,12 @@ pub struct Views { pub views: Vec<View>, /// primitives far outside the sheet, i
     pub off_sheet: Vec<usize>, pub groups: Vec<GroupStat> }
 
 /// All views of the drawing, sheet (frame and title block) first when there is one.
-pub fn views(flat: &Flat, file_name: Option<&str>) -> Views {
+pub fn views(flat: &Flat, file_name: Option<&str>, group_name: &dyn Fn(u8) -> String) -> Views {
     let mut by_group: HashMap<u8, Vec<usize>> = HashMap::new();
     for (i, p) in flat.prims.iter().enumerate() { by_group.entry(p.group).or_default().push(i); }
     let mut groups: Vec<u8> = by_group.keys().copied().collect();
     groups.sort_unstable();
+    let is_fnd_group = |g: u8| -> bool { group_name(g).contains("基礎") };
     let hint = file_name.and_then(type_of_name);
     let boxed = |prims: &[usize]| bbox(prims.iter().flat_map(|&i| flat.prims[i].points())).unwrap_or([0.0; 4]);
     let mut out = Vec::new();
@@ -354,11 +355,21 @@ pub fn views(flat: &Flat, file_name: Option<&str>) -> Views {
         }
     }
     // pieces of different groups over the same paper area, at the same scale, are one view
+    // Keep foundation pieces separate from floor-plan pieces even when the template group name is misleading.
+    let piece_is_fnd: Vec<bool> = pieces
+        .iter()
+        .map(|pc| {
+            is_fnd_group(pc.group)
+                || (pc.prims.len() >= 150
+                    && classify(flat, &pc.prims, pc.scale, None).kind == "foundation")
+        })
+        .collect();
     let mut parent: Vec<usize> = (0..pieces.len()).collect();
     fn root(p: &mut [usize], mut i: usize) -> usize { while p[i] != i { p[i] = p[p[i]]; i = p[i]; } i }
     for i in 0..pieces.len() { for j in i + 1..pieces.len() {
         let (a, b) = (&pieces[i], &pieces[j]);
         if a.group != b.group
+            && piece_is_fnd[i] == piece_is_fnd[j]
             && (a.scale / b.scale - 1.0).abs() < 0.01
             && piece_on_paper(a.paper, frame) == piece_on_paper(b.paper, frame)
             && overlap_share(a.paper, b.paper) >= 0.6
@@ -387,6 +398,11 @@ pub fn views(flat: &Flat, file_name: Option<&str>) -> Views {
         let mut prims: Vec<usize> = ps.iter().flat_map(|p| p.prims.iter().copied()).collect();
         prims.sort_unstable();
         let mut v = classify(flat, &prims, scale, hint);
+        if is_fnd_group(group) && v.kind != "foundation" {
+            v.kind = "foundation";
+            v.confidence = v.confidence.max(0.92);
+            v.evidence.push(format!("foundation: layer group {:X} name \"{}\"", group, group_name(group)));
+        }
         if Some(group) == sheet_group && v.kind == "unknown" && prims.len() < 400 { v.kind = "sheet"; v.confidence = 0.5; v.evidence.push("sheet: 1/1 group, a second page frame or notes beside the paper".into()); }
         let parts = ps.into_iter().map(|p| { let c = classify(flat, &p.prims, scale, None); Part { group: p.group, prims: p.prims, kind: c.kind, confidence: c.confidence } }).collect();
         let bb = boxed(&prims);

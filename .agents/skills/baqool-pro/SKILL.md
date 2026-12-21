@@ -19,30 +19,50 @@ Read `plugins/sen_sim/data/baqool_standards.json` before drafting or simulating.
 8. 2F cooling and exhaust: place `冷房メイン用エアコン` in `2Fホール` (`>= 2.8 kW` Hokkaido/Tohoku, `>= 4.0 kW` elsewhere). Place two `VB-GE150P` exhaust grilles in front of it. Stack them vertically when a central snow duct blocks horizontal alignment. Mark 2F floor over `玄関`, `土間`, or exterior air with blue-hatched `外気に接する床 (床ガラリ設置不可範囲)`. Add optional `1F冷房AC (2.0 kW以上)` for hall-stair LDKs or wide south glazing.
 9. No slop on plots: omit fake zone badges (`①給気室`, `②熱源室`), omit arbitrary code tags (`G1-1`), and omit explanatory prose boxes. Use the official legend sheet symbols directly.
 
-## Plot deliverable (3 sheets, A3 landscape 1:50)
+## Plot deliverable (3 sheets, A3 landscape 1:50; 2 sheets for `平屋`)
 
-1. `床下換気暖房図` (1F plan + Group 2 foundation overlay): highlight actual Layer `2:1` `布基礎` footing walls in neon green (`#39E650`), draw cyan-teal `FP板 t=100mm` (`#00B5AD`) enclosing only `ホール`/`階段` start around `リタンガラリ 600角` (excluding `階段下収納`), place red-X `基礎開口希望部` straddling actual `布基礎` wall centerlines (zero floating boxes and zero openings into `玄関・土間`), draw blue `(仮)床下ダクト経路`, red-hatched `床下暖房用エアコン`, and green-X `床下点検口 600角` directly in front of the AC.
-2. `1階換気暖房図` (1F plan): draw `YV-15079` / `YV-7560` grilles inside walls, `リタンガラリ 600角` under the stair start, `ふかし壁 105` and triangular `PS` with exact notes, firestop warning, `給気口 150Φ×2`, and optional `1F冷房AC (2.0kW以上)`.
-3. `2階換気暖房図` (2F plan): draw `YV-15079` / `YV-7560` grilles over chases, `冷房メイン用エアコン` in `ホール`, two `VB-GE150P` exhaust grilles, `高気密パイプファン`, blue-hatched `外気に接する床`, beam-clearance warning, and parapet/eave header (`下屋パラペット`, `本屋パラペット`, `軒の出`).
+Never write one-off coordinate scripts. Always generate plots through the universal `sen loop` plugin (`plugins/sen_sim/plot_planner.py` + `plugins/sen_sim/plot_pdf.py`), which aligns every symbol to extracted `柱` bays, inner `壁` faces, and real `布基礎` footing-wall centerlines.
+
+```bash
+./target/release/sen loop 1f.jwc --extra 2f.jwc --extra elev.jwc \
+  --plugin "python3 plugins/sen_sim/cli_plugin.py" \
+  --out out_sim.jww --companion-dir companions --report report.json \
+  --params '{"city":"札幌","mode":"both","heatSource":"floor_ac","plotJwwCompanion":true,"plotPdfOut":"01_BAQOOL_換気暖房プロット図.pdf","proofPdfOut":"02_外皮抽出エビデンス_Proof.pdf","pdfOut":"03_BAQOOL_SIM結果.pdf","xlsxOut":"03_BAQOOL_SIM結果.xlsx"}'
+```
+
+1. `床下換気暖房図` (1F plan + extracted foundation overlay): highlight actual `布基礎` footing walls (`foundationLines` / `foundation.footingWalls`) in neon green (`#39E650`), draw cyan-teal `FP板 t=100mm` (`#00B5AD`) enclosing only the return-grille supply chamber (excluding `階段下収納`), place red-X `基礎開口希望部` straddling real `布基礎` wall centerlines (zero floating boxes and zero openings into `玄関・土間`), draw blue `(仮)床下ダクト経路`, red-hatched `床下暖房用エアコン`, and green-X `床下点検口 600角` directly in front of the AC.
+2. `1階換気暖房図` (1F plan): draw subtle extracted `柱` squares (`105×105`), `YV-15079` (solid red) / `YV-7560` (hollow red) grilles `50 mm` inside real wall faces between left/right `柱`, `リタンガラリ 600角` under the stair start (`300×1200` for `平屋`), `ふかし壁 105` and triangular `PS` with exact `0.08㎡` notes, firestop warning, and `床下点検口 600角` in front of AC only.
+3. `2階換気暖房図` (2F plan, 2-story only): draw extracted `2F 柱` squares, `冷房メイン用エアコン` in `ホール`, two `VB-GE150P` exhaust grilles (vertical stack when narrow hall blocks horizontal spacing), `給気口 150Φ×2`, vertical chase alignment markers, and blue-hatched `外気に接する床 (床ガラリ設置不可範囲)` over `1F 玄関・土間` or overhangs.
+
+## Universal `plotPlan.qa` gate
+
+Require `results.plotPlan.qa.passed == true` in `report.json` before shipping any plot:
+
+- `columnCollisions == 0` (no floor grille, AC, return grille, or supply duct overlapping `105×105` `柱`).
+- `wallSnapMaxErrMm <= 5.0` (independently recomputed against `walls_by_story` for every grounded item).
+- `footingOpeningOffWallCount == 0` (`footingOpeningCheckedCount > 0` whenever footing walls exist; every red-X straddles a real footing centerline).
+- `forbiddenGrilleCount == 0` (`YV-7530`, `YV-9027`, `90x274` banned).
+- `outOfHeatedFloorCount == 0` (no grille inside `玄関`, `土間`, `ポーチ`, `浴室`, `UB`, `バルコニー`, or outside heated footing envelope).
+- `chasePass008All == true`, `hasInspectionHatchFrontOfAc == true`, `noUtilityFloorHatch == true`, `noCeilingInspectionHatch == true`.
 
 ## Simulation and harsh-condition verification
 
-Run `./target/release/sen loop` with `--plugin "python3 plugins/sen_sim/cli_plugin.py"`. Require `inputGate.status == "VERIFIED_COMPLETE"` (all 6 inputs confirmed, 0 unconfirmed windows) before delivering `SIM結果.pdf`.
+Run `./target/release/sen loop` with `--plugin "python3 plugins/sen_sim/cli_plugin.py"`. Require `inputGate.status == "VERIFIED_COMPLETE"` (all 6 inputs confirmed, 0 unconfirmed windows) before delivering final `SIM結果.pdf` (use `"preview": true` only for draft verification).
 
 Verify these cases on every real project:
 
 1. Regional design winter (`heatSourceTempC: 26.0` baseline). Record `heatSourceGuidance` if habitable rooms fall below `23.0℃`.
 2. Recommended winter heat-source run (confirm habitable `>= 23.0℃` and non-habitable `>= 20.0℃`).
 3. Extreme cold stress (`-15.0℃` or design `-5℃` with `grilleFilter: true`, verifying `×0.47` resistance, zero NaN, and residual `0.0 W`).
-4. Peak summer (`+35.0℃`): compare 2F-only cooling vs `2F + 1F補助 (auxCooling1FW: 2000)`. Verify underfloor cooling remains blocked.
+4. Peak summer (`+35.0℃`): compare 2F-only cooling vs `2F + 1F補助 (auxCooling1FW: 2000)`. Verify `1F` thermostat clamping holds `LDK` near `coolingSetpointC` (`26.0℃`) and underfloor cooling remains blocked.
 
 ## Visual QA gate
 
-Open every rendered PDF page with `read_file` before replying. Check:
+Render every page of `01_BAQOOL_換気暖房プロット図.pdf` to PNG (on macOS via `PDFKit`) and open each PNG with `read_file` before replying. Check:
 
-1. Zero Japanese tofu glyphs and zero overlapping labels.
-2. Every symbol matches `baqool_standards.json` legend color and shape.
-3. No floor grille sits outside heated walls, on `玄関`/`土間`, on `バルコニー`, or on `外気に接する床`.
-4. `床下点検口 600角` sits directly in front of the `床下暖房用エアコン`, with no utility `床点` and no `天井点検口`. Every red-X `基礎開口希望部` straddles a real neon-green `布基礎` wall centerline.
-5. `リタンガラリ 600角` sits under the stair start inside the `FP板 t=100mm` enclosure.
-6. Simulation tables display real habitable room names (`LDK`, `洋室C`) rather than `収納`/`クローゼット`.
+1. Real CAD architectural linework is visible on every page (never blank white backdrop).
+2. Zero Japanese tofu glyphs, zero clipped pill labels, and zero overlapping symbols.
+3. Every `YV-15079` / `YV-7560` sits cleanly between real left/right `柱`, `50 mm` inside the wall face, and never overlaps `床下暖房用AC` or `床下点検口 600角`.
+4. Every symbol matches `baqool_standards.json` legend color and shape, with green `幾何検証 PASS` badge in the right panel.
+5. Every red-X `基礎開口希望部` straddles a real neon-green `布基礎` wall centerline; `FP板 t=100mm` encloses only the return-grille supply chamber.
+6. Zero customer PII (`名前`, `住所`, project-specific coordinates) in any tracked file.

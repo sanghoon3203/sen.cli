@@ -37,6 +37,13 @@ pub struct Room {
     pub names: Vec<String>, pub zone_kind: &'static str, pub labels: Vec<usize>, pub area: f64, pub label_area: Option<f64>,
     pub bbox: B, pub polygon: Vec<P>, pub openings: Vec<usize>, pub neighbours: Vec<usize>,
 }
+pub struct Column {
+    pub at: P,
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    pub is_through: bool,
+    pub evidence: Vec<usize>,
+}
 pub struct Stair { pub steps: usize, pub pitch: f64, pub width: f64, pub bbox: B, pub lines: Vec<usize> }
 pub struct GridLine { pub axis: char, pub pos: f64, pub a: P, pub b: P, pub label: Option<String>, pub prim: usize }
 pub struct DimCheck { pub prim: usize, pub text: String, pub measured: f64 }
@@ -44,6 +51,7 @@ pub struct Plan {
     /// "layers": faces taken from the wall layers; "geometry": from every layer that is not hatch, text, dimension...
     pub basis: &'static str,
     pub walls: Vec<Wall>, pub openings: Vec<Opening>, pub open_boundaries: Vec<OpenBoundary>, pub chases: Vec<ChaseCandidate>,
+    pub columns: Vec<Column>,
     pub rooms: Vec<Room>, pub stairs: Vec<Stair>, pub grid: Vec<GridLine>,
     pub north_angle_deg: Option<f64>,
     pub module_grid: super::grid::ModuleGrid,
@@ -705,6 +713,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
 
     // grid lines & Japanese residential module inference (`通り芯`, 910/1000mm)
     let walls_box = super::prim::bbox(walls.iter().flat_map(|w| [w.a, w.b])).unwrap_or(v.bbox);
+    let columns = extract_columns(flat, v, walls_box);
     let (grid, module_grid, wall_snaps) = super::grid::analyze_plan_grid(flat, v, roles, &walls, walls_box);
     for (w, snap) in walls.iter_mut().zip(wall_snaps) {
         w.grid_axis = snap.axis;
@@ -723,7 +732,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         if let Ok(val) = digits.parse::<f64>() { let m = dist(*a, *b); if (val - m).abs() > (m * 0.005).max(2.0) { dim_mismatch.push(DimCheck { prim: i, text: text.clone(), measured: m }); } }
     }
     let basis = if single_line { "single-line" } else { basis };
-    Plan { basis, walls, openings, open_boundaries, chases, rooms, stairs, grid, north_angle_deg, module_grid, dims, dim_mismatch, loose_labels: loose, cell, labels_outside: outside }
+    Plan { basis, walls, openings, open_boundaries, chases, columns, rooms, stairs, grid, north_angle_deg, module_grid, dims, dim_mismatch, loose_labels: loose, cell, labels_outside: outside }
 }
 
 fn extract_sash_token(up: &str) -> Option<String> {
@@ -878,6 +887,158 @@ fn point_to_seg_dist(p: P, a: P, b: P) -> f64 {
     dist(p, [a[0] + t * vx, a[1] + t * vy])
 }
 
+/// Layer-agnostic geometric column (`柱` / `通柱`) detector across ALL primitives overlapping
+/// `walls_box` at the plan scale (catches columns drawn in companion detail groups like `1:1`).
+fn extract_columns(flat: &Flat, v: &View, walls_box: B) -> Vec<Column> {
+    let pad = 600.0;
+    let search = [
+        walls_box[0] - pad,
+        walls_box[1] - pad,
+        walls_box[2] + pad,
+        walls_box[3] + pad,
+    ];
+    let target_scale = v.scale.max(1.0);
+    let mut h_segs: Vec<(f64, f64, f64, usize)> = Vec::new(); // (y, x0, x1, prim_idx)
+    let mut v_segs: Vec<(f64, f64, f64, usize)> = Vec::new(); // (x, y0, y1, prim_idx)
+    let mut d_segs: Vec<(P, f64, f64, usize)> = Vec::new();   // (mid, len, sign, prim_idx)
+    let mut raw: Vec<Column> = Vec::new();
+
+    for (i, p) in flat.prims.iter().enumerate() {
+        let g = p.group as usize;
+        if g >= 16 {
+            continue;
+        }
+        let sc = flat.scales[g];
+        if !sc.is_finite() || (sc / target_scale - 1.0).abs() > 0.02 {
+            continue;
+        }
+        // Skip foundation-only overlays when reading a floor plan so anchor squares don't pollute columns
+        if v.kind != "foundation" && p.style >= 4 {
+            continue;
+        }
+        match &p.shape {
+            Shape::Solid { p: quad } => {
+                if let Some(qb) = super::prim::bbox(*quad) {
+                    let c = [(qb[0] + qb[2]) * 0.5, (qb[1] + qb[3]) * 0.5];
+                    if !super::prim::inside(search, c) {
+                        continue;
+                    }
+                    let qw = qb[2] - qb[0];
+                    let qh = qb[3] - qb[1];
+                    if (85.0..=165.0).contains(&qw)
+                        && (85.0..=165.0).contains(&qh)
+                        && (qw - qh).abs() <= 20.0
+                    {
+                        raw.push(Column {
+                            at: c,
+                            width_mm: qw.round(),
+                            depth_mm: qh.round(),
+                            is_through: false,
+                            evidence: vec![i],
+                        });
+                    }
+                }
+            }
+            Shape::Line { a, b } => {
+                let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                if !super::prim::inside(search, mid) {
+                    continue;
+                }
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let len = dx.hypot(dy);
+                if dy.abs() <= 2.5 && (85.0..=165.0).contains(&len) {
+                    h_segs.push((mid[1], a[0].min(b[0]), a[0].max(b[0]), i));
+                } else if dx.abs() <= 2.5 && (85.0..=165.0).contains(&len) {
+                    v_segs.push((mid[0], a[1].min(b[1]), a[1].max(b[1]), i));
+                } else if (115.0..=235.0).contains(&len) && dx.abs() > 1.0 {
+                    let slope = (dy / dx).abs();
+                    if (0.75..=1.33).contains(&slope) {
+                        d_segs.push((mid, len, (dx * dy).signum(), i));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // X-diagonal 通柱 pairs (opposite slopes meeting at midpoint)
+    d_segs.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    for (i, &(mi, li, si, pi)) in d_segs.iter().enumerate() {
+        for &(mj, lj, sj, pj) in d_segs.iter().skip(i + 1) {
+            if mj[0] - mi[0] > 14.0 {
+                break;
+            }
+            if si * sj < 0.0 && dist(mi, mj) <= 12.0 && (li - lj).abs() <= 18.0 {
+                let side = ((li + lj) * 0.5 / std::f64::consts::SQRT_2).round();
+                raw.push(Column {
+                    at: [(mi[0] + mj[0]) * 0.5, (mi[1] + mj[1]) * 0.5],
+                    width_mm: side,
+                    depth_mm: side,
+                    is_through: true,
+                    evidence: vec![pi, pj],
+                });
+            }
+        }
+    }
+
+    // Closed 4-edge axis-aligned column squares (85..165 mm)
+    h_segs.sort_by(|a, b| a.1.total_cmp(&b.1));
+    v_segs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let tol = 10.0;
+    for (i, &(y0, x0a, x1a, p0)) in h_segs.iter().enumerate() {
+        let wa = x1a - x0a;
+        for &(y1, x0b, x1b, p1) in h_segs.iter().skip(i + 1) {
+            if x0b - x0a > tol {
+                break;
+            }
+            if (x1b - x1a).abs() > tol {
+                continue;
+            }
+            let h = (y1 - y0).abs();
+            if !(85.0..=165.0).contains(&h) || (wa - h).abs() > 25.0 {
+                continue;
+            }
+            let (ylo, yhi) = (y0.min(y1), y0.max(y1));
+            let (xlo, xhi) = ((x0a + x0b) * 0.5, (x1a + x1b) * 0.5);
+            let left_v = v_segs.iter().find(|&&(vx, vy0, vy1, _)| {
+                (vx - xlo).abs() <= tol && (vy0 - ylo).abs() <= tol && (vy1 - yhi).abs() <= tol
+            });
+            let right_v = v_segs.iter().find(|&&(vx, vy0, vy1, _)| {
+                (vx - xhi).abs() <= tol && (vy0 - ylo).abs() <= tol && (vy1 - yhi).abs() <= tol
+            });
+            if let (Some(&(_, _, _, pv0)), Some(&(_, _, _, pv1))) = (left_v, right_v) {
+                raw.push(Column {
+                    at: [(xlo + xhi) * 0.5, (ylo + yhi) * 0.5],
+                    width_mm: (xhi - xlo).round(),
+                    depth_mm: h.round(),
+                    is_through: false,
+                    evidence: vec![p0, p1, pv0, pv1],
+                });
+            }
+        }
+    }
+
+    // Merge/deduplicate within 40 mm center distance, preserving `is_through = true`
+    let mut out: Vec<Column> = Vec::new();
+    for c in raw {
+        if let Some(ex) = out.iter_mut().find(|e| dist(e.at, c.at) <= 40.0) {
+            if c.is_through && !ex.is_through {
+                ex.is_through = true;
+            }
+            for ev in c.evidence {
+                if ex.evidence.len() < 6 && !ex.evidence.contains(&ev) {
+                    ex.evidence.push(ev);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.sort_by(|a, b| a.at[0].round().total_cmp(&b.at[0].round()).then(a.at[1].round().total_cmp(&b.at[1].round())));
+    out
+}
+
 fn detect_north_arrow(flat: &Flat, v: &View) -> Option<f64> {
     for &i in &v.prims {
         let Shape::Text { at, end, text, .. } = &flat.prims[i].shape else { continue };
@@ -913,5 +1074,65 @@ mod tests {
         // D60 x W910: 0.91*0.06 - 0.0027 = 0.0519 < 0.08
         let a_d60_fail = 0.91 * 0.06 - 0.045 * 0.06 * 1.0;
         assert!(a_d60_fail < 0.08);
+    }
+
+    #[test]
+    fn extract_columns_finds_square_and_through_diagonal_across_groups() {
+        let mk = |id: &str, group: u8, layer: u8, a: P, b: P| Prim {
+            id: id.into(),
+            ent: 0,
+            group,
+            layer,
+            color: 1,
+            style: 1,
+            block: None,
+            shape: Shape::Line { a, b },
+        };
+        let mut prims = vec![
+            // Group 1 detail 105x105 column square + X-diagonal 通柱 at (1000, 1000)
+            mk("c1", 1, 1, [947.5, 947.5], [1052.5, 947.5]),
+            mk("c2", 1, 1, [947.5, 1052.5], [1052.5, 1052.5]),
+            mk("c3", 1, 1, [947.5, 947.5], [947.5, 1052.5]),
+            mk("c4", 1, 1, [1052.5, 947.5], [1052.5, 1052.5]),
+            mk("c5", 1, 1, [947.5, 947.5], [1052.5, 1052.5]),
+            mk("c6", 1, 1, [947.5, 1052.5], [1052.5, 947.5]),
+            // Group 0 plain 120x120 column solid at (2820, 1000)
+            Prim {
+                id: "s1".into(),
+                ent: 1,
+                group: 0,
+                layer: 2,
+                color: 1,
+                style: 1,
+                block: None,
+                shape: Shape::Solid {
+                    p: [[2760.0, 940.0], [2880.0, 940.0], [2880.0, 1060.0], [2760.0, 1060.0]],
+                },
+            },
+        ];
+        // Wrong-scale group must be ignored
+        prims.push(mk("bad", 2, 0, [1900.0, 947.5], [2005.0, 947.5]));
+        let mut scales = [100.0; 16];
+        scales[2] = 50.0;
+        let flat = Flat { prims, truncated: false, scales, paper: None };
+        let v = View {
+            on_paper: true,
+            group: 0,
+            scale: 100.0,
+            prims: vec![],
+            parts: vec![],
+            bbox: [0.0, 0.0, 4000.0, 4000.0],
+            kind: "plan",
+            confidence: 0.9,
+            evidence: vec![],
+            title: None,
+            scores: vec![],
+        };
+        let cols = extract_columns(&flat, &v, [0.0, 0.0, 4000.0, 4000.0]);
+        assert_eq!(cols.len(), 2, "expected 2 columns, got {}", cols.len());
+        assert!(cols[0].is_through);
+        assert!((cols[0].width_mm - 105.0).abs() < 1.5);
+        assert!(!cols[1].is_through);
+        assert!((cols[1].width_mm - 120.0).abs() < 1.5);
     }
 }
