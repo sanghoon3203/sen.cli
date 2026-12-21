@@ -840,14 +840,10 @@ def solve_required_heat_source_temp(
         req_c, res_tuple = best if best is not None else (max_c, best_max)
 
     h_min, nh_min, h_spread, load_w, _ = res_tuple
-    if load_w <= 2400.0:
-        ac_class = "2.8 kW (10畳クラス)"
-    elif load_w <= 3600.0:
-        ac_class = "4.0 kW (14畳クラス)"
-    elif load_w <= 5200.0:
-        ac_class = "5.6 kW (18畳クラス)"
+    if load_w <= 5200.0:
+        ac_class = "6.0 kW以上 (三菱製・寒冷地用・ワイヤードリモコン)"
     else:
-        ac_class = "7.1 kW (23畳クラス)"
+        ac_class = "6.0 kW×2台増設 または 7.1 kW以上 (三菱製・寒冷地用)"
 
     return {
         "targetHabitableC": target_habitable_c,

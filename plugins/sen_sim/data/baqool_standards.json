@@ -1,0 +1,115 @@
+{
+  "schema": "baqool-standards/1",
+  "legendProfiles": {
+    "floor_radiator_2f": {
+      "label": "床下放熱器用",
+      "heatSource": "床下放熱器 (UFN-200 / UFN-130)",
+      "returnGrille": "リタンガラリ 600角 (開口面積1800cm²以上、材質不問)",
+      "allowedFloorGrilles": ["YV-15079", "YV-7560"],
+      "forbiddenFloorGrilles": ["YV-7530", "YV-9027", "90x274"],
+      "coolingAc": "冷房メイン用エアコン (定格冷房2.8kW以上/北海道東北, 4.0kW以上/その他, メーカー任意)",
+      "supplyDuct": "給気口 150Φ×2 (保温t25mm巻、垂直積雪量上部、KS-8680AWG メッシュ有り)",
+      "exhaustGrille": "排気グリル VB-GE150P (150Φ×2、保温t25mm巻、KS-V15FS メッシュ無し、フィルターは施主保管)",
+      "notes": [
+        "LDKには室温制御用のサーモリモコンを、ふかし壁以外の壁面に別途設置(セイトロ製TM003C、日本サーモスタット製GC004B等)",
+        "床下放熱器の位置・台数は基礎伏図作成後に検討",
+        "機械換気扇はレンジフード・UB以外全て高気密タイプ(トイレ非24h人感センサー、UB切タイマー付)",
+        "24時間換気機能付レンジフード採用不可",
+        "内部ドアはアンダーカット仕様、室間開口は上部W750×H50程度推奨"
+      ]
+    },
+    "floor_radiator_1f": {
+      "label": "床下放熱器 平屋用",
+      "heatSource": "床下放熱器 (UFN-200 / UFN-130)",
+      "returnGrille": "リタンガラリ 300×1200 (開口面積1800cm²以上、LDK設置、材質不問)",
+      "allowedFloorGrilles": ["YV-15079", "YV-7560"],
+      "forbiddenFloorGrilles": ["YV-7530", "YV-9027", "90x274"],
+      "coolingAc": "冷房メイン用エアコン (LDK設置、北海道東北2.8kW以上、その他4.0kW以上)",
+      "supplyDuct": "給気口 150Φ×2 (保温t25mm巻、KS-8680AWG)",
+      "exhaustGrille": "排気グリル VB-GE150P (150Φ×2、LDK設置、KS-V15FS)"
+    },
+    "floor_ac_2f": {
+      "label": "床下エアコン用",
+      "heatSource": "床下暖房用エアコン (床下完全隠蔽、三菱製・寒冷地用・定格暖房能力6.0kW以上・ワイヤードリモコン)",
+      "returnGrille": "リタンガラリ 600角 (開口面積1800cm²以上、階段下設置、階段1〜4段蹴込板オープン1500cm²以上)",
+      "allowedFloorGrilles": ["YV-15079", "YV-7560"],
+      "forbiddenFloorGrilles": ["YV-7530", "YV-9027", "90x274"],
+      "coolingAc": "冷房メイン用エアコン (2Fホール設置、北海道東北2.8kW以上、その他4.0kW以上、メーカー任意)",
+      "auxCoolingAc": "ホール階段LDKまたは大開口南面は1F冷房AC(定格冷房2.0kW以上、メーカー任意)を追加検討",
+      "supplyDuct": "給気口 150Φ×2 (保温t25mm巻、垂直積雪量上部、KS-8680AWG メッシュ有り、局所換気フードから2m以上離隔)",
+      "exhaustGrille": "排気グリル VB-GE150P×2ヶ所 (2F冷房AC前方に並列配置、中央スノークリアダクト干渉時は縦並列、KS-V15FS メッシュ無し)"
+    },
+    "floor_ac_1f": {
+      "label": "床下エアコン 平屋用",
+      "heatSource": "床下暖房用エアコン (三菱製・寒冷地用・定格暖房能力6.0kW以上・ワイヤードリモコン)",
+      "returnGrille": "リタンガラリ 300×1200 (開口面積1800cm²以上、LDK設置)",
+      "allowedFloorGrilles": ["YV-15079", "YV-7560"],
+      "forbiddenFloorGrilles": ["YV-7530", "YV-9027", "90x274"],
+      "coolingAc": "冷房メイン用エアコン (LDK設置、北海道東北2.8kW以上、その他4.0kW以上)",
+      "supplyDuct": "給気口 150Φ×2 (保温t25mm巻、KS-8680AWG)",
+      "exhaustGrille": "排気グリル VB-GE150P×2ヶ所 (LDK冷房AC前方)"
+    }
+  },
+  "floorGrilles": {
+    "allowed": {
+      "YV-15079": { "code": "yv-15079", "alphaA": 0.035, "sizeMm": "150x790", "symbol": "red_solid_bar" },
+      "YV-7560": { "code": "yv-7560", "alphaA": 0.0086, "sizeMm": "75x600", "symbol": "red_hollow_bar" }
+    },
+    "forbidden": ["YV-7530", "YV-9027", "90x274", "75x300"],
+    "wallClearanceMm": 50,
+    "excludedZones": ["玄関", "土間", "土間収納", "ポーチ", "バルコニー", "ベランダ", "浴室", "UB", "外気に接する床"]
+  },
+  "verticalChases": {
+    "axisFrameNetDepthMm": 105,
+    "minAxisFrameDepthMm": 60,
+    "twoByFourNetDepthMm": 89,
+    "minNetAreaM2": 0.08,
+    "pipeSpaceDualUseAllowed": true,
+    "pipeSpaceNote": "PSを空気経路と兼用\n配管・木下地を除いて\n内法有効面積0.08㎡確保\n床・天井貼りなし",
+    "noFirestopNote": "こちらにファイヤーストップ材を入れないでください",
+    "beamClearanceNote": "梁下空間は天井下地を除いて100mm以上確保をお願いします",
+    "exteriorFloorNote": "外気に接する床\n(床ガラリ設置不可範囲)",
+    "hiddenPriority": ["cupboard", "ps", "closet", "exposed"]
+  },
+  "hvacRules": {
+    "underfloorAcMinHeatingKw": 6.0,
+    "underfloorAcMaker": "三菱製(寒冷地用)",
+    "underfloorAcControl": "ワイヤードリモコン(SW500 3番ONでリモコンセンサー切替)",
+    "underfloorAcClearanceMm": 3640,
+    "underfloorAcCoolingForbidden": true,
+    "underfloorInspectionHatch": "床下点検口 600角 (床下エアコン直前に必須設置、ユーティリティー等の設備用床点は作図しない)",
+    "ceilingInspectionHatchPlot": false,
+    "coolingAc2FMinKwColdRegion": 2.8,
+    "coolingAc2FMinKwOther": 4.0,
+    "coolingAc1FAuxMinKw": 2.0,
+    "exhaustPerUnit": 2,
+    "supplyPerUnit": 2,
+    "largeHouseThresholdM2": 132.0,
+    "largeHouseScaleFactor": 1.5,
+    "airSupplyRoomInsulation": "FP板 t=100mm (最低t=50mm以上、土間天端〜合板裏まで気密囲い)",
+    "stairRiserOpenMinCm2": 1500,
+    "stairRiserOpenSteps": "1〜4段蹴込板なし推奨",
+    "returnGrille2FMinCm2": 1800,
+    "localExhaustMinSeparationM": 2.0
+  },
+  "foundationPlotSymbols": {
+    "fpBoard": { "color": "#00A64F", "label": "FP板t=100mm" },
+    "footingOpening": { "color": "#E01B1B", "label": "基礎開口希望部", "style": "rect_with_x" },
+    "underfloorDuctPath": { "color": "#0088EE", "label": "(仮)床下ダクト経路", "style": "parallel_blue_arrows" },
+    "underfloorAc": { "color": "#E01B1B", "label": "床下暖房用エアコン(床下完全隠蔽にて設置、定格暖房能力6.0kw以上、三菱製、寒冷地用)", "style": "hatched_red_rect" },
+    "inspectionHatch": { "color": "#009933", "label": "床下点検口 600角", "style": "green_rect_with_x" },
+    "banCartoonZoneBoxes": true,
+    "banFakeEquipmentIds": true
+  },
+  "legendColors": {
+    "floorGrilleRed": "#E51C23",
+    "returnRedHatch": "#E51C23",
+    "inspectionGreen": "#009933",
+    "interRoomAndChaseBlue": "#0088EE",
+    "exhaustGreen": "#009933",
+    "ceilingVentRedDashed": "#E51C23",
+    "coolingAcBlue": "#0066CC",
+    "supplyDuctBlue": "#0088EE",
+    "firestopWarningRed": "#D50000"
+  }
+}

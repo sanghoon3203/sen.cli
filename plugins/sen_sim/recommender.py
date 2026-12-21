@@ -96,8 +96,13 @@ def recommend_grilles(
     t_sup_w = float(winter_res.get("underfloorTempC") or 24.5)
 
     rooms_recs: list[dict[str, Any]] = []
+    excluded_kw = ("玄関", "土間", "ポーチ", "バルコニー", "ベランダ", "浴室", "UB")
     for rz in model.rooms:
         if rz.zone_kind not in ("habitable", "non-habitable") or rz.area_m2 < 3.0:
+            continue
+        if any(k in rz.name for k in excluded_kw):
+            continue
+        if rz.story != "1F" and rz.overhang_m2 >= rz.area_m2 * 0.65:
             continue
         if rz.story != "1F" and rz.zone_kind != "habitable":
             continue

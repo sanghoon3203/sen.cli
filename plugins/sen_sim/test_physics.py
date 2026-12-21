@@ -539,7 +539,70 @@ class TestSenSimPhysics(unittest.TestCase):
             g = sap["results"]["heatSourceGuidance"]
             self.assertIsNotNone(g)
             self.assertGreater(g["requiredHeatSourceTempC"], 26.0)
-            self.assertIn("kW", g["suggestedAcCapacity"])
+            self.assertIn("6.0 kW", g["suggestedAcCapacity"])
+
+    def test_baqool_practitioner_rules_no_entrance_grille_and_6kw_floor_ac(self) -> None:
+        ir = _sample_building_ir()
+        # Rename room 2F:room:2 to have storage label first + habitable label second
+        ir["assembly"]["stories"][0]["rooms"][0]["names"] = ["収納", "LDK", "(備考)"]
+        ir["assembly"]["stories"][1]["rooms"][1]["names"] = ["クローゼット", "主寝室"]
+        resp = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "building": ir,
+            "params": {"city": "札幌", "heatSourceTempC": 26.0, "preview": True, "mode": "both"},
+        })
+        res = resp["results"]
+        # 1. Room primary names pick habitable names over storage
+        names = {r["name"] for r in res["heating"]["rooms"]}
+        self.assertIn("LDK", names)
+        self.assertIn("主寝室", names)
+        # 2. Zero entrance/bath floor grilles in recommendations or spec
+        rec_names = {r["roomName"] for r in res["recommendations"]["rooms"]}
+        self.assertNotIn("玄関", rec_names)
+        spec_grilles = res["heating"]["baqoolSpec"]["openings"]["floor_grilles"]
+        allowed_codes = {"yv-7560", "yv-15079", "yv-150170"}
+        for fg in spec_grilles:
+            self.assertIn(fg["type"], allowed_codes)
+        # 3. 2F return opening includes リタンガラリ600角 (1800cm2) + stair risers
+        ret_ops = res["heating"]["baqoolSpec"]["openings"]["return_openings"]
+        self.assertTrue(any(o.get("name") == "リタンガラリ600角" for o in ret_ops))
+        # 4. Heat source guidance enforces 6.0 kW+ cold-region Mitsubishi baseline
+        g = res["heatSourceGuidance"]
+        if g is not None:
+            self.assertIn("6.0 kW", g["suggestedAcCapacity"])
+
+    def test_harsh_condition_extreme_cold_filter_clog_and_summer_aux_ac(self) -> None:
+        import math
+        ir = _sample_building_ir()
+        # Harsh winter: -15.0C extreme cold + clogged filter (x0.47)
+        harsh_w = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "building": ir,
+            "params": {"city": "旭川", "outdoorTempC": -15.0, "heatSourceTempC": 32.0, "grilleFilter": True, "preview": True, "mode": "heating"},
+        })
+        wh = harsh_w["results"]["heating"]
+        self.assertGreater(wh["totalLoadW"], 0.0)
+        self.assertTrue(math.isfinite(wh["habitableMinMacroC"]))
+        for r in wh["rooms"]:
+            self.assertAlmostEqual(r["conservationResidualW"], 0.0, places=5)
+        # Peak summer +35.0C: 2F-only vs 2F + 1F aux 2.0kW cooling
+        cool_only = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "building": ir,
+            "params": {"city": "東京", "summerOutdoorTempC": 35.0, "preview": True, "mode": "cooling", "auxCooling1FW": 0.0},
+        })["results"]["cooling"]
+        cool_aux = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "building": ir,
+            "params": {"city": "東京", "summerOutdoorTempC": 35.0, "preview": True, "mode": "cooling", "auxCooling1FW": 2000.0},
+        })["results"]["cooling"]
+        ldk_only = next(r for r in cool_only["rooms"] if r["name"] == "LDK")
+        ldk_aux = next(r for r in cool_aux["rooms"] if r["name"] == "LDK")
+        self.assertLess(ldk_aux["macroTempC"], ldk_only["macroTempC"])
 
 
 if __name__ == "__main__":

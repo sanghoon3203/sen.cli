@@ -20,12 +20,13 @@ from .physics import BuildingModel, RoomZone, solve_room_subzones
 
 GRILLE_LADDER: list[tuple[str, int, str, float]] = [
     ("yv-7560", 1, "YV-7560", 0.0086),
-    ("yv-7590", 1, "YV-7590", 0.0129),
     ("yv-15079", 1, "YV-15079", 0.0350),
     ("yv-15079", 2, "YV-15079×2", 0.0700),
     ("yv-150170", 1, "YV-150170", 0.0750),
     ("yv-150170", 2, "YV-150170×2", 0.1500),
 ]
+
+EXCLUDED_GRILLE_KW = ("玄関", "土間", "ポーチ", "バルコニー", "ベランダ", "浴室", "UB")
 
 HIDDEN_PRIORITY = {"cupboard": 0, "ps": 1, "closet": 2, "exposed": 3}
 
@@ -61,10 +62,10 @@ def _pick_initial_grille_idx(rz: RoomZone, outdoor_c: float) -> int:
     if rz.zone_kind != "habitable" and rz.area_m2 < 6.5:
         return 0  # YV-7560
     if rz.area_m2 < 10.0 and q_w < 300.0:
-        return 2  # YV-15079
+        return 1  # YV-15079
     if rz.area_m2 < 20.0:
-        return 3  # YV-15079 x 2
-    return 4      # YV-150170
+        return 2  # YV-15079 x 2
+    return 3      # YV-150170
 
 
 def _build_fukashi_specs(width_mm: float, depth_mm: float, *, kind: str = "fukashi", stud_pitch_mm: float = 910.0) -> dict[str, Any]:
@@ -657,7 +658,12 @@ def build_baqool_spec_from_ir(
     grille_state: dict[int, int] = {}  # room_no -> index in GRILLE_LADDER
     floor_grilles_spec: list[dict[str, Any]] = []
     for rz in r1_rooms:
-        if rz.zone_kind in ("bath", "stair") or "玄関" in rz.name or "土間" in rz.name or rz.area_m2 < 1.2:
+        if (
+            rz.zone_kind in ("bath", "stair")
+            or any(k in rz.name for k in EXCLUDED_GRILLE_KW)
+            or rz.overhang_m2 >= rz.area_m2 * 0.65
+            or rz.area_m2 < 1.2
+        ):
             continue
         rno = room_no_by_ref[rz.ref]
         g_idx = _pick_initial_grille_idx(rz, outdoor_c)
@@ -727,8 +733,20 @@ def build_baqool_spec_from_ir(
         })
 
     # Return openings (closed loop -> Room 1 給気室)
+    # 2F: リタンガラリ 600角 (1,800cm²) + 階段1〜4段蹴込オープン (>= 1,500cm²)
     return_openings_spec = (
         [
+            {
+                "kind": "floor_grille",
+                "name": "リタンガラリ600角",
+                "from": 1,
+                "to": room_no_by_ref[stair_or_hall_1f.ref],
+                "width": 0.60,
+                "height": 0.60,
+                "opening_ratio": 0.5,
+                "eff_ratio": 0.7,
+                "z": fl1_m,
+            },
             {
                 "kind": "stair_risers",
                 "from": 1,
@@ -737,18 +755,18 @@ def build_baqool_spec_from_ir(
                 "height": 0.10,
                 "opening_ratio": 0.5,
                 "eff_ratio": 0.7,
-                "heights_m": return_heights,
-            }
+                "heights_m": return_heights[:4],
+            },
         ]
         if has_2f
         else [
             {
                 "kind": "floor_grille",
-                "name": "リタン開口(床)",
+                "name": "リタンガラリ(300×1200)",
                 "from": 1,
                 "to": room_no_by_ref[stair_or_hall_1f.ref],
-                "width": 1.0,
-                "height": 0.25,
+                "width": 1.2,
+                "height": 0.30,
                 "opening_ratio": 0.5,
                 "eff_ratio": 0.6,
                 "z": fl1_m,
@@ -876,8 +894,8 @@ def build_baqool_spec_from_ir(
         },
         "rooms": rooms_spec,
         "openings": {
-            "supply": {"from": 1, "alpha_a": 0.0104},
-            "exhaust": {"from": room_no_by_ref[exhaust_room.ref], "alpha_a": 0.0111},
+            "supply": {"from": 1, "alpha_a": round(0.0104 * (1.5 if float(uval.get("floorAreaM2") or 0.0) > 132.0 else 1.0), 4)},
+            "exhaust": {"from": room_no_by_ref[exhaust_room.ref], "alpha_a": round(0.0111 * (1.5 if float(uval.get("floorAreaM2") or 0.0) > 132.0 else 1.0), 4)},
             "supply_room_opening": sup_room_op,
             "foundation": fnd_openings_spec,
             "floor_grilles": floor_grilles_spec,

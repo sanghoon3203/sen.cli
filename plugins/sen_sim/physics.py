@@ -152,6 +152,24 @@ def _room_overlap_edge(b1: list[float], b2: list[float], tol: float = 350.0) -> 
     return None
 
 
+def _pick_primary_room_name(names: list[Any], area_m2: float) -> str:
+    """Prefer habitable names (LDK, 洋室, 和室) over secondary storage labels (収納, クローゼット)."""
+    cleaned = [str(n).strip() for n in names if str(n).strip() and not str(n).strip().startswith("(")]
+    if not cleaned:
+        return "Room"
+    storage_kw = ("収納", "クローゼット", "CL", "物入", "押入", "埋込", "床下")
+    hab_kw = ("LDK", "ＬＤＫ", "L・D・K", "リビング", "洋室", "和室", "主寝室", "寝室", "ダイニング", "キッチン")
+    hab_names = [n for n in cleaned if any(k in n for k in hab_kw)]
+    if hab_names:
+        if area_m2 >= 20.0 and any("LDK" in n or "ＬＤＫ" in n or "L・D・K" in n for n in hab_names):
+            return next(n for n in hab_names if "LDK" in n or "ＬＤＫ" in n or "L・D・K" in n)
+        if area_m2 >= 20.0 and "洋室A" in hab_names:
+            return "LDK・洋室A"
+        return hab_names[0]
+    non_stor = [n for n in cleaned if not any(k in n for k in storage_kw)]
+    return non_stor[0] if non_stor else cleaned[0]
+
+
 def extract_building_model(
     building_ir: dict[str, Any],
     uvalue_res: dict[str, Any],
@@ -254,7 +272,7 @@ def extract_building_model(
             cx = (bb[0] + bb[2]) / 2.0
             cy = (bb[1] + bb[3]) / 2.0
             names = r.get("names") or ["Room"]
-            rname = str(names[0])
+            rname = _pick_primary_room_name(names, area)
 
             ext_sides: dict[str, tuple[float, tuple[float, float]]] = {}
             tol_edge = 350.0
@@ -697,8 +715,12 @@ def _solve_energy(
         sign_limit = cap_w
         guard_blocked = False
     else:
+        upper_hall = [
+            r for r in model.rooms
+            if r.story != "1F" and (r.zone_kind == "stair" or any(k in r.name for k in ("ホール", "廊下", "階段")))
+        ]
         upper_rooms = [r for r in model.rooms if r.story != "1F" and r.zone_kind == "habitable"]
-        pool = upper_rooms or [r for r in model.rooms if r.zone_kind == "habitable"] or model.rooms
+        pool = upper_hall or upper_rooms or [r for r in model.rooms if r.zone_kind == "habitable"] or model.rooms
         ac_room = max(pool, key=lambda r: r.area_m2) if pool else model.rooms[0]
         src_node = ac_room.idx
         ctrl_node = src_node
@@ -706,6 +728,12 @@ def _solve_energy(
         cool_total_w = float(hvac_cfg.get("coolingCapacityW", 4500.0))
         shf = float(hvac_cfg.get("coolingSHF", 0.78))
         sign_limit = -(cool_total_w * shf)
+        aux_1f_w = float(hvac_cfg.get("auxCooling1FW", 0.0) or 0.0)
+        if aux_1f_w > 0.0:
+            hab_1f = [r for r in model.rooms if r.story == "1F" and r.zone_kind == "habitable"]
+            if hab_1f:
+                ldk_aux = max(hab_1f, key=lambda r: r.area_m2)
+                b_base[ldk_aux.idx - 1] += aux_1f_w * shf
         guard_blocked = model.has_underfloor and str(hvac_cfg.get("coolingZone", "")).lower() == "underfloor"
         # Summer circulation + downward cold-air sinking across 吹抜 / open doorways
         for r in model.rooms:
