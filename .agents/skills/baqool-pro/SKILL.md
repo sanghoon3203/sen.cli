@@ -21,7 +21,7 @@ Read `plugins/sen_sim/data/baqool_standards.json` before drafting or simulating.
 
 ## Plot deliverable (3 sheets, A3 landscape 1:50)
 
-1. `床下換気暖房図` (1F plan + Group 2 foundation overlay): draw neon-green `FP板 t=100mm`, red-X `基礎開口希望部` at every footing wall crossing along airflow paths, blue `(仮)床下ダクト経路`, red-hatched `床下暖房用エアコン`, and green-X `床下点検口 600角` directly in front of the AC.
+1. `床下換気暖房図` (1F plan + Group 2 foundation overlay): highlight actual Layer `2:1` `布基礎` footing walls in neon green (`#39E650`), draw cyan-teal `FP板 t=100mm` (`#00B5AD`) enclosing only `ホール`/`階段` start around `リタンガラリ 600角` (excluding `階段下収納`), place red-X `基礎開口希望部` straddling actual `布基礎` wall centerlines (zero floating boxes and zero openings into `玄関・土間`), draw blue `(仮)床下ダクト経路`, red-hatched `床下暖房用エアコン`, and green-X `床下点検口 600角` directly in front of the AC.
 2. `1階換気暖房図` (1F plan): draw `YV-15079` / `YV-7560` grilles inside walls, `リタンガラリ 600角` under the stair start, `ふかし壁 105` and triangular `PS` with exact notes, firestop warning, `給気口 150Φ×2`, and optional `1F冷房AC (2.0kW以上)`.
 3. `2階換気暖房図` (2F plan): draw `YV-15079` / `YV-7560` grilles over chases, `冷房メイン用エアコン` in `ホール`, two `VB-GE150P` exhaust grilles, `高気密パイプファン`, blue-hatched `外気に接する床`, beam-clearance warning, and parapet/eave header (`下屋パラペット`, `本屋パラペット`, `軒の出`).
 
@@ -43,6 +43,6 @@ Open every rendered PDF page with `read_file` before replying. Check:
 1. Zero Japanese tofu glyphs and zero overlapping labels.
 2. Every symbol matches `baqool_standards.json` legend color and shape.
 3. No floor grille sits outside heated walls, on `玄関`/`土間`, on `バルコニー`, or on `外気に接する床`.
-4. `床下点検口 600角` sits directly in front of the `床下暖房用エアコン`, with no utility `床点` and no `天井点検口`.
+4. `床下点検口 600角` sits directly in front of the `床下暖房用エアコン`, with no utility `床点` and no `天井点検口`. Every red-X `基礎開口希望部` straddles a real neon-green `布基礎` wall centerline.
 5. `リタンガラリ 600角` sits under the stair start inside the `FP板 t=100mm` enclosure.
 6. Simulation tables display real habitable room names (`LDK`, `洋室C`) rather than `収納`/`クローゼット`.

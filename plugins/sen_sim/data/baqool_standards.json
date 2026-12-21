@@ -93,8 +93,10 @@
     "localExhaustMinSeparationM": 2.0
   },
   "foundationPlotSymbols": {
-    "fpBoard": { "color": "#00A64F", "label": "FP板t=100mm" },
+    "nunoFootingHighlight": { "color": "#39E650", "label": "布基礎・地中梁ライン (蛍光緑)" },
+    "fpBoard": { "color": "#00B5AD", "label": "FP板t=100mm (給気室気密囲い)" },
     "footingOpening": { "color": "#E01B1B", "label": "基礎開口希望部", "style": "rect_with_x" },
+    "footingOpeningMustStraddleWall": true,
     "underfloorDuctPath": { "color": "#0088EE", "label": "(仮)床下ダクト経路", "style": "parallel_blue_arrows" },
     "underfloorAc": { "color": "#E01B1B", "label": "床下暖房用エアコン(床下完全隠蔽にて設置、定格暖房能力6.0kw以上、三菱製、寒冷地用)", "style": "hatched_red_rect" },
     "inspectionHatch": { "color": "#009933", "label": "床下点検口 600角", "style": "green_rect_with_x" },
