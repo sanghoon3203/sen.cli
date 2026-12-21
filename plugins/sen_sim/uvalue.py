@@ -846,20 +846,193 @@ def parse_jww_insulation_specs(texts: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+_JWW_CTRL_RE = re.compile(r"\^\$[A-Za-z0-9]?|\^!|\^@[A-Za-z0-9]*")
+_FLOAT_NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
+
+
+def _clean_jww_ctrl(text: str) -> str:
+    return _JWW_CTRL_RE.sub("", str(text or "")).strip()
+
+
+def _parse_first_float(v: Any) -> float | None:
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        m = _FLOAT_NUM_RE.search(unicodedata.normalize("NFKC", v).replace(",", ""))
+        if m:
+            try:
+                return float(m.group(0))
+            except ValueError:
+                return None
+    return None
+
+
+def parse_jww_u_table(raw_texts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Parse `Sim入力 各部熱貫流率` / `各部熱貫流率` printed directly on a JWW/CAD sheet.
+
+    Supports 1-column and 2-column layouts and `(SIMは0.75w/m・kで計算)` foundation overrides.
+    Uses `paperAt` when available and selects the anchor closest to paper origin `(0, 0)` so
+    off-paper copy-pasted reference sheets are ignored.
+    """
+    items: list[dict[str, Any]] = []
+    for t in raw_texts:
+        if t.get("visible") is False:
+            continue
+        raw = str(t.get("text") or "")
+        if not raw or raw.startswith(("Printer_", "View_", "Draw_", "^@BM")):
+            continue
+        cleaned = _clean_jww_ctrl(raw)
+        if not cleaned:
+            continue
+        pat = t.get("paperAt")
+        if pat and len(pat) >= 2:
+            x, y = float(pat[0]), float(pat[1])
+        else:
+            at = t.get("at") or [0.0, 0.0]
+            x, y = float(at[0]), float(at[1])
+            if abs(x) > 300.0 or abs(y) > 300.0:
+                x, y = x / 100.0, y / 100.0
+        if not (-275.0 <= x <= 275.0 and -220.0 <= y <= 195.0):
+            continue
+        items.append({"text": cleaned, "raw": raw, "x": x, "y": y})
+
+    anchors = [
+        it for it in items
+        if ("熱貫流率" in it["text"] and ("Sim" in it["text"] or "SIM" in it["text"].upper() or "シミュレーション" in it["text"] or "各部" in it["text"]))
+    ]
+    if not anchors:
+        return {"found": False, "anchor": None, "u_values": {}, "notes": []}
+
+    anchor = min(anchors, key=lambda it: abs(it["x"]) + abs(it["y"]))
+    ax, ay = anchor["x"], anchor["y"]
+    near = [
+        it for it in items
+        if ax - 15.0 <= it["x"] <= ax + 85.0 and ay - 52.0 <= it["y"] <= ay + 5.0
+    ]
+
+    key_patterns = [
+        ("wall", ("外壁",)),
+        ("roof", ("屋根", "天井")),
+        ("interfloor", ("階間",)),
+        ("sill", ("土台",)),
+        ("foundation_wall", ("基礎立上",)),
+        ("foundation", ("基礎線熱", "基礎")),
+        ("floor_ext", ("外気床",)),
+        ("floor_upper", ("最下階以外の床",)),
+        ("window_avg", ("サッシュ", "サッシ", "窓")),
+        ("door", ("玄関ドア", "玄関ﾄﾞｱ")),
+    ]
+
+    u_vals: dict[str, float] = {}
+    notes: list[str] = []
+    for it in near:
+        s = re.sub(r"[\s　：:]+", "", unicodedata.normalize("NFKC", it["text"]))
+        tx, ty = it["x"], it["y"]
+        if "SIM" in s.upper() and ("計算" in s or "W/M" in s.upper()):
+            v = _parse_first_float(s)
+            if v is not None and 0.05 <= v <= 3.0:
+                u_vals["foundation"] = v
+                notes.append(it["text"])
+            continue
+
+        matched_key = None
+        for key, pats in key_patterns:
+            if any(s.startswith(p) or p in s for p in pats):
+                if "熱貫流率" in s and key != "foundation":
+                    continue
+                if "各部" in s:
+                    continue
+                matched_key = key
+                break
+        if not matched_key:
+            continue
+
+        val = _parse_first_float(it["text"])
+        if val is None:
+            same_row = [
+                cand for cand in near
+                if cand is not it and abs(cand["y"] - ty) <= 1.8 and 1.0 < (cand["x"] - tx) <= 32.0
+            ]
+            same_row.sort(key=lambda c: c["x"] - tx)
+            for cand in same_row:
+                cv = _parse_first_float(cand["text"])
+                if cv is not None and 0.0 <= cv <= 10.0:
+                    val = cv
+                    if len(cand["text"]) > 8:
+                        notes.append(f"{matched_key}: {cand['text']}")
+                    break
+
+        if val is not None:
+            if matched_key == "foundation" and "foundation" in u_vals:
+                continue
+            if matched_key not in u_vals:
+                u_vals[matched_key] = val
+
+    if "roof" in u_vals and "ceiling" not in u_vals:
+        u_vals["ceiling"] = u_vals["roof"]
+
+    return {
+        "found": bool(u_vals),
+        "anchor": [round(ax, 1), round(ay, 1)],
+        "u_values": u_vals,
+        "notes": notes,
+    }
+
+
+def _extract_direct_u_overrides(params: dict[str, Any]) -> dict[str, float]:
+    """Normalize direct U-value overrides from top-level `params` and nested `params['insulation']`."""
+    out: dict[str, float] = {}
+    ins = params.get("insulation") if isinstance(params.get("insulation"), dict) else {}
+    alias_map: dict[str, tuple[str, ...]] = {
+        "wall": ("u_wall", "wallU", "外壁"),
+        "roof": ("u_roof", "roofU", "u_ceiling", "ceilingU", "天井", "屋根"),
+        "overhang": ("u_overhang", "overhangU", "floorExtU", "u_floor_ext", "外気床"),
+        "foundation": ("u_foundation", "foundationU", "基礎"),
+        "sill": ("u_sill", "sillU", "土台"),
+        "interfloor": ("u_interfloor", "interfloorU", "階間"),
+        "window": ("u_window", "windowU", "サッシュ", "サッシ"),
+        "door": ("u_door", "doorU", "玄関ドア"),
+    }
+    for canon, keys in alias_map.items():
+        for src in (params, ins):
+            for k in keys:
+                val = src.get(k)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    out[canon] = float(val)
+                    break
+            if canon in out:
+                break
+    return out
+
+
 def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Compute Japanese residential UA, cooling etaAC, Insulation Grade, and window audit from Building IR."""
     params = params or {}
+    cond_p = params.get("conditions") if isinstance(params.get("conditions"), dict) else {}
     raw_texts = list(building_ir.get("texts") or [])
     detected = parse_jww_insulation_specs(raw_texts)
+    jww_u = parse_jww_u_table(raw_texts)
+    jww_u_vals = jww_u.get("u_values") or {}
+    direct_u = _extract_direct_u_overrides(params)
 
     city_arg = params.get("city") or detected.get("city")
     city_name, region, winter_out, summer_out = lookup_city_climate(city_arg)
     if params.get("region") is not None:
         region = int(params["region"])
-    if params.get("outdoorTempC") is not None:
-        winter_out = float(params["outdoorTempC"])
-    if params.get("summerOutdoorTempC") is not None:
-        summer_out = float(params["summerOutdoorTempC"])
+    for wk in ("outdoorTempC", "outdoorTempWinterC", "winterOutdoorC"):
+        if params.get(wk) is not None:
+            winter_out = float(params[wk])
+            break
+    else:
+        if cond_p.get("outdoor_temp") is not None:
+            winter_out = float(cond_p["outdoor_temp"])
+    for sk in ("summerOutdoorTempC", "outdoorTempSummerC", "summerOutdoorC"):
+        if params.get(sk) is not None:
+            summer_out = float(params[sk])
+            break
+    else:
+        if cond_p.get("summer_outdoor_temp") is not None:
+            summer_out = float(cond_p["summer_outdoor_temp"])
 
     asm = building_ir.get("assembly") or {}
     env = asm.get("envelope") if isinstance(asm, dict) else None
@@ -878,9 +1051,13 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     u_spec.setdefault("structure", params.get("structure", "軸組"))
     if fnd_method_ov:
         u_spec["foundation_method"] = fnd_method_ov
-    for k in ("u_wall", "u_roof", "u_overhang", "u_foundation"):
-        if params.get(k) is not None:
-            u_spec[k] = params[k]
+    for k_canon, k_spec in (("wall", "u_wall"), ("roof", "u_roof"), ("overhang", "u_overhang"), ("foundation", "u_foundation")):
+        if k_canon in direct_u:
+            u_spec[k_spec] = direct_u[k_canon]
+        elif k_canon in jww_u_vals:
+            u_spec[k_spec] = jww_u_vals[k_canon]
+        elif k_canon == "overhang" and "floor_ext" in jww_u_vals:
+            u_spec[k_spec] = jww_u_vals["floor_ext"]
     fnd_area_hint = float((env or {}).get("foundationAreaM2") or 55.0)
     fnd_perim_hint = float((fnd_asm or {}).get("outerPerimeterM") or 0.0)
     if fnd_perim_hint <= 0.0 and env:
@@ -903,12 +1080,14 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     u_spec["foundation"] = fnd_cfg
 
     comp_u = calc_component_u_values(u_spec)
-    u_wall = float(params.get("u_wall", comp_u["wall"]))
-    u_roof = float(params.get("u_roof", comp_u["roof"]))
-    u_overhang = float(params.get("u_overhang", comp_u["overhang_floor"]))
-    u_foundation = float(params.get("u_foundation", comp_u["foundation"]))
-    u_door = float(params.get("u_door", 1.50))
-    u_window_default = float(params.get("u_window", 1.15))
+    u_wall = float(direct_u.get("wall", jww_u_vals.get("wall", comp_u["wall"])))
+    u_roof = float(direct_u.get("roof", jww_u_vals.get("roof", comp_u["roof"])))
+    u_overhang = float(direct_u.get("overhang", jww_u_vals.get("floor_ext", comp_u["overhang_floor"])))
+    u_foundation = float(direct_u.get("foundation", jww_u_vals.get("foundation", comp_u["foundation"])))
+    u_sill = float(direct_u.get("sill", jww_u_vals.get("sill", round(u_wall * 1.1, 4))))
+    u_interfloor = float(direct_u.get("interfloor", jww_u_vals.get("interfloor", 0.0)))
+    u_door = float(direct_u.get("door", jww_u_vals.get("door", 1.50)))
+    u_window_default = float(direct_u.get("window", jww_u_vals.get("window_avg", 1.15)))
     eta_window_default = float(params.get("windowEtaC", 0.24))
 
     # Eave overhang shading factor fC / fH (Japanese Building Energy Conservation simplified linear relation)
@@ -1073,10 +1252,11 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     # Recompute foundation A/B comparison on exact foundation_m2 & perimeter
     center_a = max(0.0, foundation_m2 - fnd_perim_hint + 4.0)
     fnd_cmp = calc_foundation_a_and_b(fnd_cfg, fnd_perim_hint, center_a, max(foundation_m2, 10.0), fnd_method_ov)
-    if params.get("u_foundation") is None and "foundation" in det_spec:
-        u_foundation = fnd_cmp["uEquivWM2K"]
-    elif params.get("u_foundation") is None and isinstance(params.get("insulation"), dict) and "foundation" in params["insulation"]:
-        u_foundation = fnd_cmp["uEquivWM2K"]
+    if "foundation" not in direct_u and "foundation" not in jww_u_vals:
+        if "foundation" in det_spec:
+            u_foundation = fnd_cmp["uEquivWM2K"]
+        elif isinstance(params.get("insulation"), dict) and "foundation" in params["insulation"]:
+            u_foundation = fnd_cmp["uEquivWM2K"]
 
     # Separate entrance door if detected or provided
     door_area_m2 = float(env.get("entranceDoorAreaM2", 0.0) if env else 0.0)
@@ -1148,4 +1328,7 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         "sashes": sashes,
         "diagnostics": diagnostics,
         "detectedSpecs": detected,
+        "jwwUTable": jww_u,
+        "uSill": round(u_sill, 4),
+        "uInterfloor": round(u_interfloor, 4),
     }

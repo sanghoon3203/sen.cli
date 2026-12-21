@@ -14,6 +14,10 @@ fn r1(v: f64) -> f64 {
     if v.is_finite() { (v * 10.0).round() / 10.0 } else { 0.0 }
 }
 
+fn r2(v: f64) -> f64 {
+    if v.is_finite() { (v * 100.0).round() / 100.0 } else { 0.0 }
+}
+
 fn r3_rad(v: f64) -> f64 {
     if v.is_finite() { (v * 1000.0).round() / 1000.0 } else { 0.0 }
 }
@@ -299,6 +303,226 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
         .into())
 }
 
+/// Extract compact visible geometry primitives in paper mm (within the active sheet window)
+/// so pure-Python analysis plugins can run planar-graph face extraction, grille detection,
+/// and concrete wall-gap measurement directly on native Rust-decoded CAD geometry.
+fn extract_plan_primitives(doc: &sen_codec::Doc, flat: &understand::prim::Flat) -> Value {
+    let pbox = flat
+        .paper
+        .map(|(_, b)| b)
+        .unwrap_or([-210.0, -148.5, 210.0, 148.5]);
+    let win = [
+        (pbox[0] - 65.0).min(-275.0),
+        (pbox[1] - 72.0).min(-220.0),
+        (pbox[2] + 65.0).max(275.0),
+        (pbox[3] + 72.0).max(220.0),
+    ];
+    let in_win = |x: f64, y: f64| -> bool {
+        x >= win[0] && x <= win[2] && y >= win[1] && y <= win[3]
+    };
+
+    let mut layer_map: std::collections::HashMap<(u8, u8), usize> = std::collections::HashMap::new();
+    let mut layer_table: Vec<String> = Vec::new();
+    let mut intern_layer = |g: u8, l: u8| -> usize {
+        if let Some(&idx) = layer_map.get(&(g, l)) {
+            return idx;
+        }
+        let idx = layer_table.len();
+        layer_table.push(format!("{:X}:{:X}", g, l));
+        layer_map.insert((g, l), idx);
+        idx
+    };
+
+    let is_priority_color = |c: u16| -> bool {
+        matches!(c, 3 | 5 | 6 | 8 | 102 | 103 | 104 | 117)
+    };
+
+    let mut prio_lines: Vec<(f64, [f64; 4], usize, u16, u8)> = Vec::new();
+    let mut other_lines: Vec<(f64, [f64; 4], usize, u16, u8)> = Vec::new();
+    let mut circles: Vec<Value> = Vec::new();
+
+    for p in &flat.prims {
+        let g = p.group as usize;
+        let l = p.layer as usize;
+        if g >= 16 || l >= 16 {
+            continue;
+        }
+        if doc.header.group_state(g) == 0 || doc.header.layer_state(g, l) == 0 || p.color == 9 {
+            continue;
+        }
+        let s = flat.scales[g];
+        if !s.is_finite() || s <= 0.0 {
+            continue;
+        }
+        match &p.shape {
+            Shape::Line { a, b } => {
+                let (ax, ay, bx, by) = (a[0] / s, a[1] / s, b[0] / s, b[1] / s);
+                if !(in_win(ax, ay) || in_win(bx, by)) {
+                    continue;
+                }
+                let len_mm = (bx - ax).hypot(by - ay);
+                if len_mm < 0.05 {
+                    continue;
+                }
+                let lidx = intern_layer(p.group, p.layer);
+                let rec = (len_mm, [r2(ax), r2(ay), r2(bx), r2(by)], lidx, p.color, p.style);
+                if is_priority_color(p.color) {
+                    prio_lines.push(rec);
+                } else {
+                    other_lines.push(rec);
+                }
+            }
+            Shape::Arc { c, r, full: true, .. } => {
+                if circles.len() >= 4000 {
+                    continue;
+                }
+                let (cx, cy, rm) = (c[0] / s, c[1] / s, *r / s);
+                if rm < 0.05 || !in_win(cx, cy) {
+                    continue;
+                }
+                let lidx = intern_layer(p.group, p.layer);
+                circles.push(Value::Arr(vec![
+                    r2(cx).into(),
+                    r2(cy).into(),
+                    r2(rm).into(),
+                    lidx.into(),
+                    (p.color as usize).into(),
+                ]));
+            }
+            _ => {}
+        }
+    }
+
+    const MAX_LINES: usize = 35_000;
+    if prio_lines.len() > MAX_LINES {
+        prio_lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        prio_lines.truncate(MAX_LINES);
+        other_lines.clear();
+    } else if prio_lines.len() + other_lines.len() > MAX_LINES {
+        let keep = MAX_LINES - prio_lines.len();
+        other_lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        other_lines.truncate(keep);
+    }
+
+    let mut lines_v: Vec<Value> = Vec::with_capacity(prio_lines.len() + other_lines.len());
+    for (_, coords, lidx, col, sty) in prio_lines.into_iter().chain(other_lines) {
+        lines_v.push(Value::Arr(vec![
+            coords[0].into(),
+            coords[1].into(),
+            coords[2].into(),
+            coords[3].into(),
+            lidx.into(),
+            (col as usize).into(),
+            (sty as usize).into(),
+        ]));
+    }
+    let layer_table_v: Vec<Value> = layer_table.into_iter().map(Value::from).collect();
+
+    Obj::new()
+        .with(
+            "paperWindowMm",
+            Value::Arr(vec![r1(win[0]).into(), r1(win[1]).into(), r1(win[2]).into(), r1(win[3]).into()]),
+        )
+        .with("layerTable", layer_table_v)
+        .with("lines", lines_v)
+        .with("circles", circles)
+        .into()
+}
+
+type Affine2D = [f64; 6];
+fn compose_affine(a: Affine2D, b: Affine2D) -> Affine2D {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+fn apply_affine(m: Affine2D, p: [f64; 2]) -> [f64; 2] {
+    [m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_block_raw_texts(
+    rec: &Rec,
+    defs: &std::collections::HashMap<i32, &sen_codec::Entity>,
+    m: Affine2D,
+    id: &str,
+    layer_id: &str,
+    group_idx: usize,
+    layer_idx: usize,
+    scale: f64,
+    visible: bool,
+    p_frame: Option<[f64; 4]>,
+    fname: Option<&str>,
+    depth: usize,
+    out: &mut Vec<Value>,
+) {
+    if depth > 8 || out.len() > 20_000 {
+        return;
+    }
+    match rec {
+        Rec::Moji(tm) => {
+            let at_paper = apply_affine(m, tm.start);
+            let lin = (m[0] * m[3] - m[1] * m[2]).abs().sqrt();
+            if !(at_paper[0].is_finite() && at_paper[1].is_finite()) {
+                return;
+            }
+            let on_paper = p_frame.is_none_or(|f| {
+                at_paper[0] >= f[0] && at_paper[0] <= f[2] && at_paper[1] >= f[1] && at_paper[1] <= f[3]
+            });
+            let mut obj = Obj::new()
+                .with("id", id)
+                .with("layer", layer_id)
+                .with("text", tm.text.text.as_str())
+                .with("paperAt", Value::Arr(vec![at_paper[0].into(), at_paper[1].into()]))
+                .with("at", Value::Arr(vec![(at_paper[0] * scale).into(), (at_paper[1] * scale).into()]))
+                .with("height", tm.size_y * lin)
+                .with("color", tm.b.pen_color as usize)
+                .with("visible", visible)
+                .with("group", group_idx)
+                .with("layerIdx", layer_idx)
+                .with("onPaper", on_paper);
+            if let Some(fnm) = fname {
+                obj.set("sourceFile", fnm);
+            }
+            out.push(obj.into());
+        }
+        Rec::Block(bk) => {
+            if depth >= 8 {
+                return;
+            }
+            let (c, s) = (bk.rotation.cos(), bk.rotation.sin());
+            let next = compose_affine(m, [c * bk.scale_x, s * bk.scale_x, -s * bk.scale_y, c * bk.scale_y, bk.at[0], bk.at[1]]);
+            if !next.iter().all(|v| v.is_finite()) {
+                return;
+            }
+            let Some(def) = defs.get(&(bk.number as i32)).copied() else { return };
+            for (i, ch) in def.children.as_deref().unwrap_or(&[]).iter().enumerate() {
+                let cid = format!("{id}/{i}");
+                collect_block_raw_texts(
+                    &ch.rec,
+                    defs,
+                    next,
+                    &cid,
+                    layer_id,
+                    group_idx,
+                    layer_idx,
+                    scale,
+                    visible,
+                    p_frame,
+                    fname,
+                    depth + 1,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn build_building_ir(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
     build_building_ir_with_extras(bytes, file_name, &[])
 }
@@ -323,29 +547,63 @@ pub fn build_building_ir_with_extras(
             let (pw, ph) = ((b[2] - b[0]) * 0.06, (b[3] - b[1]) * 0.06);
             [b[0] - pw, b[1] - ph, b[2] + pw, b[3] + ph]
         });
+        let mut defs: std::collections::HashMap<i32, &sen_codec::Entity> = std::collections::HashMap::new();
+        for b in &d.blocks {
+            if let Rec::List(l) = &b.rec {
+                defs.entry(l.number).or_insert(b);
+            }
+        }
         for e in &d.entities {
-            if let Rec::Moji(m) = &e.rec {
-                let g = m.b.glayer as usize;
-                let s = d.header.scale(g);
-                let scale = if s.is_finite() && s > 0.0 { s } else { 1.0 };
-                let on_paper = p_frame.is_none_or(|f| {
-                    m.start[0] >= f[0] && m.start[0] <= f[2] && m.start[1] >= f[1] && m.start[1] <= f[3]
-                });
-                let mut obj = Obj::new()
-                    .with("id", e.id.as_str())
-                    .with("layer", e.layer())
-                    .with("text", m.text.text.as_str())
-                    .with("paperAt", Value::Arr(vec![m.start[0].into(), m.start[1].into()]))
-                    .with("at", Value::Arr(vec![(m.start[0] * scale).into(), (m.start[1] * scale).into()]))
-                    .with("height", m.size_y)
-                    .with("onPaper", on_paper);
-                if let Some(fnm) = fname {
-                    obj.set("sourceFile", fnm);
+            let base = e.rec.base();
+            let g = base.glayer as usize;
+            let l = base.layer as usize;
+            let visible = g < 16 && l < 16 && d.header.group_state(g) != 0 && d.header.layer_state(g, l) != 0;
+            let s = if g < 16 { d.header.scale(g) } else { 1.0 };
+            let scale = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+            match &e.rec {
+                Rec::Moji(m) => {
+                    let on_paper = p_frame.is_none_or(|f| {
+                        m.start[0] >= f[0] && m.start[0] <= f[2] && m.start[1] >= f[1] && m.start[1] <= f[3]
+                    });
+                    let mut obj = Obj::new()
+                        .with("id", e.id.as_str())
+                        .with("layer", e.layer())
+                        .with("text", m.text.text.as_str())
+                        .with("paperAt", Value::Arr(vec![m.start[0].into(), m.start[1].into()]))
+                        .with("at", Value::Arr(vec![(m.start[0] * scale).into(), (m.start[1] * scale).into()]))
+                        .with("height", m.size_y)
+                        .with("color", m.b.pen_color as usize)
+                        .with("visible", visible)
+                        .with("onPaper", on_paper);
+                    if let Some(fnm) = fname {
+                        obj.set("sourceFile", fnm);
+                    }
+                    out.push(obj.into());
                 }
-                out.push(obj.into());
+                Rec::Block(_) => {
+                    // Expand raw texts inside blocks WITHOUT NFKC folding so ①..㊿ stay intact
+                    collect_block_raw_texts(
+                        &e.rec,
+                        &defs,
+                        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                        &e.id,
+                        &e.layer(),
+                        g,
+                        l,
+                        scale,
+                        visible,
+                        p_frame,
+                        fname,
+                        0,
+                        out,
+                    );
+                }
+                _ => {}
             }
         }
     };
+
+    let plan_primitives = extract_plan_primitives(&doc, &primary_model.flat);
 
     let mut texts: Vec<Value> = Vec::new();
     collect_doc_texts(&doc, primary_model.flat.paper, file_name, &mut texts);
@@ -546,6 +804,7 @@ pub fn build_building_ir_with_extras(
         .with("assembly", asm_json)
         .with("blocks", outlined.get("blocks").cloned().unwrap_or(Value::Null))
         .with("texts", texts)
+        .with("planPrimitives", plan_primitives)
         .with(
             "summary",
             Obj::new()

@@ -664,13 +664,15 @@ def solve_airflow(a: AirInput, temps: list[float]) -> tuple[list[list[float]], l
             (abs(qx[i]) > 0.3 and count < 10)
             or (abs(qx[i]) > 0.5 and count < 15)
             or (abs(qx[i]) > 0.8 and count < 20)
+            or (abs(qx[i]) > 0.5 and count < 80)
             for i in range(1, n + 1)
         )
         if not again:
             break
         _gausu(b, a.n)
+        step = 0.5 if count < 40 else 0.3
         for i in range(1, n + 1):
-            p[i] -= 0.5 * b[i][n + 1]
+            p[i] -= step * b[i][n + 1]
 
     qr = [[0.0] * (n + 1) for _ in range(n + 1)]
     flows = []

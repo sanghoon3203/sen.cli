@@ -18,9 +18,10 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from sen_sim.block_extract import build_model_from_block_spec, extract_block_plot
 from sen_sim.excel_export import export_sen_sim_xlsx
 from sen_sim.manifest import evaluate_input_manifest
-from sen_sim.model_builder import optimize_baqool_v2
+from sen_sim.model_builder import optimize_baqool_v2, run_baqool_block_mode
 from sen_sim.pdf_report import generate_pdf_report
 from sen_sim.physics import extract_building_model, solve_scenario
 from sen_sim.plot_pdf import build_plot_jww_ops, generate_plot_pdf
@@ -80,8 +81,13 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     # 1. Envelope UA / etaAC / Foundation A vs B / Insulation Grade / Sash audit
     uval = compute_envelope(building_ir, params)
 
+    # 1.2 Auto-detect Type B BAQOOL block-plot drawings (zero leakage, pure native Rust primitives)
+    block_bundle = None
+    if str(params.get("inputMode", "auto")).lower() != "architectural":
+        block_bundle = extract_block_plot(building_ir, uval, params)
+
     # 1.5 Mandatory Input Completeness Gate (strict vs preview)
-    manifest = evaluate_input_manifest(building_ir, uval, params)
+    manifest = evaluate_input_manifest(building_ir, uval, params, block_bundle=block_bundle)
     diagnostics = list(uval.get("diagnostics") or [])
     if manifest.get("watermark"):
         diagnostics.append({"level": "warning", "code": "PREVIEW_ESTIMATED", "message": manifest["actionablePrompt"]})
@@ -109,7 +115,10 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
         }
 
     # 2. Extract 3D story model & story coordinate offsets back to source CAD
-    model = extract_building_model(building_ir, uval, params)
+    if block_bundle is not None:
+        model = build_model_from_block_spec(block_bundle, uval, params)
+    else:
+        model = extract_building_model(building_ir, uval, params)
     asm = building_ir.get("assembly") or {}
     stories_meta = asm.get("stories") or [] if isinstance(asm, dict) else []
     overlay_target = building_ir.get("overlayTarget") or {}
@@ -135,6 +144,8 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     def _run_heating(xy_map: dict[str, tuple[float, float]] | None = None) -> dict[str, Any]:
         if use_legacy:
             return solve_scenario(model, "heating", xy_map or {}, params)
+        if block_bundle is not None and not bool(params.get("autoOptimize", False)):
+            return run_baqool_block_mode(block_bundle, model, params, xy_map or {})
         return optimize_baqool_v2(building_ir, uval, model, params, xy_map or {})
 
     winter_base = _run_heating({}) if run_heat else None
@@ -306,6 +317,8 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
         "results": {
             "status": manifest["status"],
             "stage": stage,
+            "extractionMode": "type_b_block_plot" if block_bundle is not None else "type_a_architectural",
+            "blockMeta": (block_bundle or {}).get("meta"),
             "inputGate": manifest,
             "uvalue": uval,
             "uaValueWM2K": uval["uaValueWM2K"],

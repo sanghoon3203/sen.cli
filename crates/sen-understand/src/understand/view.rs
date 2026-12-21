@@ -157,11 +157,11 @@ pub fn is_level_text(t: &str) -> bool {
 
 const TITLES: &[(&str, &str, f64)] = &[
     ("平面詳細図", "plan", 4.0), ("平面図", "plan", 4.0), ("断面詳細図", "section", 4.0), ("断面図", "section", 4.0), ("矩計", "section", 4.0),
-    ("立面図", "elevation", 4.0), ("基礎伏図", "foundation", 4.0), ("基礎図", "foundation", 3.0), ("配置図", "site", 4.0), ("展開図", "interior-elevation", 4.0),
+    ("立面図", "elevation", 4.0), ("基礎伏図", "foundation", 4.0), ("基礎図", "foundation", 3.0), ("床下区画図", "foundation", 4.0), ("床下平面図", "foundation", 4.0), ("床下区割図", "foundation", 4.0), ("配置図", "site", 4.0), ("展開図", "interior-elevation", 4.0),
     ("床伏図", "framing", 4.0), ("小屋伏図", "framing", 4.0), ("梁伏図", "framing", 4.0), ("屋根伏図", "framing", 4.0), ("天井伏図", "framing", 4.0), ("土台伏図", "framing", 4.0),
     ("建具表", "schedule", 4.0), ("仕上表", "schedule", 4.0), ("面積表", "schedule", 3.0), ("特記仕様", "schedule", 3.0), ("詳細図", "detail", 2.0), ("納まり", "detail", 2.0),
 ];
-const FOUNDATION_WORDS: &[&str] = &["耐圧版", "立上り", "立上がり", "人通口", "アンカー", "鋼製束", "土間コン", "捨てコン", "地中梁", "ベタ基礎", "べた基礎", "布基礎", "床下点検"];
+const FOUNDATION_WORDS: &[&str] = &["耐圧版", "立上り", "立上がり", "人通口", "アンカー", "鋼製束", "土間コン", "捨てコン", "地中梁", "ベタ基礎", "べた基礎", "布基礎", "床下点検", "給気室", "熱源室", "床下区画", "床下平面", "床下AC", "床下暖房", "放熱器"];
 const SITE_WORDS: &[&str] = &["道路", "隣地", "境界", "敷地", "真北", "幅員", "駐車", "延焼"];
 const ELEVATION_WORDS: &[&str] = &["東立面", "西立面", "南立面", "北立面", "東面", "西面", "南面", "北面"];
 

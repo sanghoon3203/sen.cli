@@ -12,6 +12,7 @@ def evaluate_input_manifest(
     building_ir: dict[str, Any],
     uval: dict[str, Any],
     params: dict[str, Any] | None = None,
+    block_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check 6 mandatory engineering inputs and decide strict pass vs preview-only mode."""
     params = params or {}
@@ -19,15 +20,23 @@ def evaluate_input_manifest(
     asm = building_ir.get("assembly") or {}
     views = building_ir.get("views") or []
     detected = uval.get("detectedSpecs") or {}
+    jww_u = uval.get("jwwUTable") or {}
+    jww_u_found = bool(jww_u.get("found"))
+    block_meta = (block_bundle or {}).get("meta") or {}
+    block_floors = set(block_meta.get("floorNames") or [])
 
     # 1. Foundation plan (`基礎伏図` / `床下区画図`) — reject tiny off-paper margin legends
     fnd_asm = asm.get("foundation") if isinstance(asm, dict) else None
     fnd_asm_area = sum(float(z.get("areaM2") or 0.0) for z in ((fnd_asm or {}).get("zones") or []))
-    has_foundation_view = (bool(fnd_asm) and fnd_asm_area >= 12.0) or any(
-        str(v.get("type") or "") == "foundation"
-        and bool(v.get("onPaper", True))
-        and sum(float(r.get("area") or 0.0) for r in ((v.get("elements") or {}).get("rooms") or [])) >= 12.0
-        for v in views
+    has_foundation_view = (
+        (bool(fnd_asm) and fnd_asm_area >= 12.0)
+        or ("B" in block_floors)
+        or any(
+            str(v.get("type") or "") == "foundation"
+            and bool(v.get("onPaper", True))
+            and sum(float(r.get("area") or 0.0) for r in ((v.get("elements") or {}).get("rooms") or [])) >= 12.0
+            for v in views
+        )
     )
     has_foundation_override = bool(params.get("foundationSpec"))
     foundation_ok = has_foundation_view or has_foundation_override
@@ -36,55 +45,79 @@ def evaluate_input_manifest(
     stories = asm.get("stories") if isinstance(asm, dict) else None
     floor_stories = [s for s in (stories or []) if s.get("kind") in ("floor", "attic")]
     total_rooms = sum(len(s.get("rooms") or []) for s in floor_stories)
+    if block_bundle is not None:
+        total_rooms = max(total_rooms, len((block_bundle.get("spec") or {}).get("rooms") or []))
     if total_rooms == 0:
         total_rooms = sum(len(((v.get("elements") or {}).get("rooms") or [])) for v in views)
     floors_ok = total_rooms >= 1
 
     # 3. Section / Elevation (`断面図 / 立面図`)
+    block_lv = ((block_bundle or {}).get("spec") or {}).get("levels") or {}
+    has_block_levels = bool(block_bundle is not None and block_lv.get("exhaust_tower_m") is not None)
     has_section_view = any(
         str(v.get("type") or "") in ("section", "elevation")
         and bool(((v.get("elements") or {}).get("levels") or []))
         for v in views
-    ) or bool((asm.get("sectionSummary") or {}).get("hasSectionView"))
+    ) or bool((asm.get("sectionSummary") or {}).get("hasSectionView")) or has_block_levels
     has_level_override = bool(params.get("levels"))
     section_ok = has_section_view or has_level_override
 
     # 4. Insulation specifications (`壁 / 天井・屋根 / 基礎`)
     ins_param = params.get("insulation") or {}
     missing_ins = list(detected.get("missing_parts") or [])
-    if "wall" in ins_param or params.get("u_wall") is not None:
+    if jww_u_found:
+        jww_uv = jww_u.get("u_values") or {}
+        if "wall" in jww_uv:
+            missing_ins = [p for p in missing_ins if p != "wall"]
+        if "roof" in jww_uv or "ceiling" in jww_uv:
+            missing_ins = [p for p in missing_ins if p != "ceiling"]
+        if "foundation" in jww_uv:
+            missing_ins = [p for p in missing_ins if p != "foundation"]
+    if any(k in ins_param for k in ("wall", "wallU", "u_wall", "外壁")) or params.get("u_wall") is not None:
         missing_ins = [p for p in missing_ins if p != "wall"]
-    if "ceiling" in ins_param or params.get("u_roof") is not None:
+    if any(k in ins_param for k in ("ceiling", "roof", "ceilingU", "roofU", "u_roof", "天井", "屋根")) or params.get("u_roof") is not None:
         missing_ins = [p for p in missing_ins if p != "ceiling"]
-    if "foundation" in ins_param or params.get("u_foundation") is not None:
+    if any(k in ins_param for k in ("foundation", "foundationU", "u_foundation", "基礎")) or params.get("u_foundation") is not None:
         missing_ins = [p for p in missing_ins if p != "foundation"]
-    # Also consider explicit `insulation` dict complete if all 3 present
-    if all(k in ins_param for k in ("wall", "ceiling", "foundation")):
-        missing_ins = []
     insulation_ok = len(missing_ins) == 0
 
     # 5. Individual window U-values (`個別サッシ品番/U値`)
     unconfirmed_windows = [
         s for s in (uval.get("sashes") or []) if s.get("u_W_m2K") is None
     ]
-    windows_ok = len(unconfirmed_windows) == 0
+    jww_has_win_avg = "window_avg" in (jww_u.get("u_values") or {})
+    windows_ok = (len(unconfirmed_windows) == 0) or (
+        jww_has_win_avg and not bool(params.get("strictWindowU", False))
+    )
 
     # 6. Operating & Heat-source conditions (`外気温・熱源室温度・フィルター有無`)
+    cond_p = params.get("conditions") if isinstance(params.get("conditions"), dict) else {}
     heat_src_src = (
         "user"
-        if params.get("heatSourceTempC") is not None
+        if (params.get("heatSourceTempC") is not None or cond_p.get("heat_source_temp") is not None)
         else (
             "drawing"
             if detected.get("recommended_heat_source_temp") is not None
-            else "default_26C"
+            else ("block_default_32C" if block_bundle is not None else "default_26C")
         )
     )
     heat_source_c = float(
-        params.get("heatSourceTempC")
+        params["heatSourceTempC"]
         if params.get("heatSourceTempC") is not None
-        else (detected.get("recommended_heat_source_temp") or 26.0)
+        else (
+            cond_p["heat_source_temp"]
+            if cond_p.get("heat_source_temp") is not None
+            else (
+                detected.get("recommended_heat_source_temp")
+                or (32.0 if block_bundle is not None else 26.0)
+            )
+        )
     )
-    grille_filter = bool(params.get("grilleFilter", False))
+    grille_filter = bool(
+        params["grilleFilter"]
+        if params.get("grilleFilter") is not None
+        else cond_p.get("grille_filter", False)
+    )
     conditions_ok = True
 
     checks = [

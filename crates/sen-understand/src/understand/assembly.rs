@@ -243,7 +243,7 @@ fn point_in_poly(p: P, poly: &[P]) -> bool {
 fn norm_story_tag(s: &str) -> Option<(&'static str, &'static str, i32)> {
     let t: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     let up = t.to_ascii_uppercase();
-    if t.contains("基礎") {
+    if t.contains("基礎") || t.contains("床下区画") || t.contains("床下平面") || t.contains("床下区割") {
         Some(("FND", "foundation", 0))
     } else if t.contains("地下1") || up.contains("B1") {
         Some(("B1", "basement", -1))
@@ -260,9 +260,42 @@ fn norm_story_tag(s: &str) -> Option<(&'static str, &'static str, i32)> {
     }
 }
 
-fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>, has_habitable: bool) -> (&'static str, &'static str, i32, bool) {
+fn is_crawlspace_label(s: &str) -> bool {
+    let t = s.trim();
+    ["給気室", "熱源室", "床下", "人通口", "基礎", "床下AC", "床下暖房", "放熱器"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
+fn is_non_crawlspace_room_label(s: &str) -> bool {
+    let t = s.trim();
+    [
+        "LDK", "DK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "寝室", "書斎",
+        "玄関", "ホール", "廊下", "洗面", "脱衣", "浴室", "トイレ", "便所", "UB",
+        "収納", "押入", "物入", "納戸", "SIC", "WIC", "FCL", "SCL", "階段", "パントリー",
+        "ランドリー", "ユーティリティ", "UT", "土間", "ポーチ", "バルコニー", "ベランダ",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
+fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>, has_habitable: bool, room_names: &[&str]) -> (&'static str, &'static str, i32, bool) {
     if v.kind == "foundation" && !has_habitable {
         return ("FND", "foundation", 0, true);
+    }
+    if !has_habitable {
+        let mut saw_crawl = false;
+        let mut saw_other = false;
+        for nm in room_names {
+            if is_crawlspace_label(nm) {
+                saw_crawl = true;
+            } else if is_non_crawlspace_room_label(nm) {
+                saw_other = true;
+            }
+        }
+        if saw_crawl && !saw_other {
+            return ("FND", "foundation", 0, true);
+        }
     }
     if let Some(title) = &v.title {
         if let Some((id, kind, ord)) = norm_story_tag(title) {
@@ -657,7 +690,13 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                         }
                     }
                     let has_habitable = pl.rooms.iter().any(|r| r.zone_kind == "habitable");
-                    let (sid, skind, sord, explicit_story) = detect_story(&model.flat, v, *src_file, has_habitable);
+                    let room_name_refs: Vec<&str> = pl
+                        .rooms
+                        .iter()
+                        .flat_map(|r| r.names.iter().map(String::as_str))
+                        .collect();
+                    let (sid, skind, sord, explicit_story) =
+                        detect_story(&model.flat, v, *src_file, has_habitable, &room_name_refs);
                     let has_entry = v.prims.iter().any(|&i| {
                         matches!(&model.flat.prims[i].shape, Shape::Text { text, .. } if text.contains("玄関") || text.contains("ポーチ"))
                     });
@@ -694,6 +733,50 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
         .collect();
     if !files_with_rooms.is_empty() {
         snaps.retain(|s| !s.plan.rooms.is_empty() || !files_with_rooms.contains(&s.source_file));
+    }
+
+    // Filter out off-paper copy-pasted scratch/reference houses when the same file has on-paper plan views
+    let files_with_on_paper_plan: std::collections::HashSet<Option<&str>> = snaps
+        .iter()
+        .filter(|s| s.view.on_paper && s.story_kind == "floor" && !s.plan.rooms.is_empty())
+        .map(|s| s.source_file)
+        .collect();
+    let on_paper_explicit_ids: std::collections::HashSet<(Option<&str>, String)> = snaps
+        .iter()
+        .filter(|s| s.view.on_paper && s.explicit_story)
+        .map(|s| (s.source_file, s.story_id.clone()))
+        .collect();
+    if !files_with_on_paper_plan.is_empty() {
+        snaps.retain(|s| {
+            if s.view.on_paper || !files_with_on_paper_plan.contains(&s.source_file) {
+                return true;
+            }
+            if !s.explicit_story {
+                return false;
+            }
+            if on_paper_explicit_ids.contains(&(s.source_file, s.story_id.clone())) {
+                return false;
+            }
+            // Reject views sitting far outside the printable sheet frame (>260 mm margin) or tagged as commercial scratch drafts
+            let sc = s.view.scale.max(1.0);
+            let pb = [s.view.bbox[0] / sc, s.view.bbox[1] / sc, s.view.bbox[2] / sc, s.view.bbox[3] / sc];
+            let pbox = s.model.flat.paper.map(|(_, b)| b).unwrap_or([-210.0, -148.5, 210.0, 148.5]);
+            let far_off = pb[2] < pbox[0] - 260.0
+                || pb[0] > pbox[2] + 260.0
+                || pb[3] < pbox[1] - 260.0
+                || pb[1] > pbox[3] + 260.0;
+            if far_off {
+                return false;
+            }
+            let is_commercial_scratch = s.view.prims.iter().any(|&pi| {
+                matches!(
+                    &s.model.flat.prims[pi].shape,
+                    Shape::Text { text, .. }
+                        if text.contains("美容室") || text.contains("店舗") || text.contains("テナント")
+                )
+            });
+            !is_commercial_scratch
+        });
     }
 
     if snaps.is_empty() {
@@ -1318,9 +1401,20 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             .map(|(i, r)| {
                 let poly: Vec<P> = r.polygon.iter().map(|q| [q[0] + dx, q[1] + dy]).collect();
                 let bbox = shift_box(r.bbox, dx, dy);
+                let mut names = r.names.clone();
+                if sn.story_kind == "floor" && names.len() > 1 {
+                    let arch_only: Vec<String> = names
+                        .iter()
+                        .filter(|nm| !is_crawlspace_label(nm))
+                        .cloned()
+                        .collect();
+                    if !arch_only.is_empty() {
+                        names = arch_only;
+                    }
+                }
                 RegisteredRoom {
                     ref_id: format!("{}:room:{}", sn.story_id, i + 1),
-                    names: r.names.clone(),
+                    names,
                     zone_kind: r.zone_kind,
                     area_m2: r.area,
                     label_area_m2: r.label_area,
