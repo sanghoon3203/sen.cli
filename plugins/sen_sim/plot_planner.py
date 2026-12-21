@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -893,8 +894,10 @@ def plan_baqool_plot(
     ext_floor_zones_2f = _compute_exterior_floor_zones(rooms_1f, rooms_2f, heated_footing_bbox)
     ext_floor_bbs_2f = [tuple(float(v) for v in z["bbox"]) for z in ext_floor_zones_2f]
 
-    # Scan drawing texts for explicit AC hints & parapet/eave notes
-    def _scan_story_texts(story_meta: dict[str, Any] | None, tokens: tuple[str, ...]) -> list[dict[str, Any]]:
+    # Scan in-envelope drawing texts for explicit AC hints & parapet/eave notes (excludes legends & outdoor units)
+    _skip_hint_toks = (":", "：", "室外機", "リモコン", "サーモ", "設置しない", "城東テクノ", "1箇所", "木製", "FRP", "FRR", "施工例", "余長", "ダクト経路")
+
+    def _scan_story_texts(story_meta: dict[str, Any] | None, tokens: tuple[str, ...], *, clip_bb: tuple[float, float, float, float] | None = None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         if not story_meta:
             return out
@@ -905,20 +908,23 @@ def plan_baqool_plot(
                 continue
             if src and tv.get("sourceFile") and os.path.basename(str(tv["sourceFile"])) != src:
                 continue
-            raw_t = str(tv.get("text") or "").strip()
-            if not raw_t or not any(tok in raw_t for tok in tokens):
+            raw_t = unicodedata.normalize("NFKC", str(tv.get("text") or "")).strip()
+            if not raw_t or len(raw_t) > 40 or not any(tok in raw_t for tok in tokens):
+                continue
+            if any(bad in raw_t for bad in _skip_hint_toks):
                 continue
             at_raw = tv.get("at") or [0.0, 0.0]
+            px, py = float(at_raw[0]) + float(off[0]), float(at_raw[1]) + float(off[1])
+            if clip_bb is not None and not _bbox_contains(clip_bb, (px, py), pad=0.0):
+                continue
             out.append({
                 "text": raw_t,
-                "xy": [round(float(at_raw[0]) + float(off[0])), round(float(at_raw[1]) + float(off[1]))],
+                "xy": [round(px), round(py)],
             })
         return out
 
-    ac_hints_1f = [
-        h for h in _scan_story_texts(floor_1f, ("床下エアコン", "床下AC", "床下暖房用AC"))
-        if "室外機" not in str(h.get("text") or "")
-    ]
+    ac_1f_tokens = ("床下エアコン", "床下AC", "床下暖房用AC") if is_two_story else ("床下エアコン", "床下AC", "床下暖房用AC", "エアコン取付位置")
+    ac_hints_1f = _scan_story_texts(floor_1f, ac_1f_tokens, clip_bb=f1_env_clip)
     ac_hints_2f = _scan_story_texts(floor_2f, ("2Fエアコン", "冷房AC", "エアコン"))
     parapet_notes: list[str] = []
     seen_pn: set[str] = set()
@@ -939,9 +945,13 @@ def plan_baqool_plot(
     total_area_m2 = float((asm.get("envelope") or {}).get("totalConditionedFloorAreaM2") or uval.get("totalFloorAreaM2") or 100.0)
     scale_40 = float(stds["hvacRules"]["largeHouseScaleFactor"]) if total_area_m2 >= float(stds["hvacRules"]["largeHouseThresholdM2"]) else 1.0
 
-    # --- 1. Return grille (`リタンガラリ 600角` under 1F stair start, or `300×1200` in 平屋 LDK) ---
+    # --- 1. Return grille & FP板 t=100mm (`910×910` ① 給気室, synced 1:1 with `model_builder`) ---
     return_grille: dict[str, Any] | None = None
     fp_board_bbox: list[float] | None = None
+    crawl_blocks_sim = list((winter_res or {}).get("crawlspaceBlocks") or [])
+    cad_hints_sim = (winter_res or {}).get("existingCadHints") or {}
+    sup_block_1 = next((b for b in crawl_blocks_sim if int(b.get("no", 0)) == 1 and b.get("bbox")), None)
+
     stair_1f_boxes = [_room_bbox(r) for r in rooms_1f if _is_stair_room(r)]
     for st in stairs_1f:
         sbb = st.get("bbox")
@@ -955,42 +965,61 @@ def plan_baqool_plot(
         else None
     )
 
-    if is_two_story and stair_1f_boxes:
-        sbb = stair_1f_boxes[0]
-        # Place 600角 near the stair end closest to `玄関` (stair 1〜4 risers start side)
-        scx, scy = (sbb[0] + sbb[2]) * 0.5, (sbb[1] + sbb[3]) * 0.5
-        if (sbb[2] - sbb[0]) >= (sbb[3] - sbb[1]):
-            cands = [(sbb[0] + 455.0, scy), (sbb[2] - 455.0, scy)]
+    if is_two_story:
+        picked_rg: tuple[float, float] | None = None
+        if sup_block_1 is not None:
+            sbb1 = sup_block_1["bbox"]
+            picked_rg = ((float(sbb1[0]) + float(sbb1[2])) * 0.5, (float(sbb1[1]) + float(sbb1[3])) * 0.5)
+        elif stair_1f_boxes:
+            sbb = stair_1f_boxes[0]
+            scx, scy = (sbb[0] + sbb[2]) * 0.5, (sbb[1] + sbb[3]) * 0.5
+            cands = (
+                [(sbb[0] + 455.0, scy), (sbb[2] - 455.0, scy)]
+                if (sbb[2] - sbb[0]) >= (sbb[3] - sbb[1])
+                else [(scx, sbb[1] + 455.0), (scx, sbb[3] - 455.0)]
+            )
+            picked_rg = min(cands, key=lambda p: _dist(p, ent_center)) if ent_center else cands[0]
         else:
-            cands = [(scx, sbb[1] + 455.0), (scx, sbb[3] - 455.0)]
-        picked_rg = min(cands, key=lambda p: _dist(p, ent_center)) if ent_center else cands[0]
-        rg_size = 600.0
-        # Keep inside stair bbox (and shrink gracefully for narrow stairs)
-        rg_size = min(rg_size, max(380.0, min(sbb[2] - sbb[0], sbb[3] - sbb[1]) - 120.0))
-        return_grille = {
-            "story": "1F",
-            "kind": "return_600",
-            "xy": [round(picked_rg[0]), round(picked_rg[1])],
-            "widthMm": round(rg_size),
-            "depthMm": round(rg_size),
-            "angleDeg": 0.0,
-            "label": "リタンガラリ 600角",
-            "note": "階段1〜4段蹴込板オープン1500cm²以上",
-        }
-        # FP板 t=100mm surrounds ONLY the return-grille supply chamber (excluding 階段下収納)
-        fp_board_bbox = [
-            round(picked_rg[0] - rg_size * 0.5 - 150.0),
-            round(picked_rg[1] - rg_size * 0.5 - 150.0),
-            round(picked_rg[0] + rg_size * 0.5 + 150.0),
-            round(picked_rg[1] + rg_size * 0.5 + 150.0),
-        ]
+            ret_h = [it for it in (cad_hints_sim.get("returnPts") or []) if it.get("story") == "1F"]
+            up_h = [it for it in (cad_hints_sim.get("upPts") or []) if it.get("story") == "1F"]
+            if ret_h:
+                picked_rg = (float(ret_h[0]["xy"][0]), float(ret_h[0]["xy"][1]))
+            elif up_h:
+                picked_rg = (float(up_h[0]["xy"][0]), float(up_h[0]["xy"][1]))
+        if picked_rg is not None:
+            rg_size = 600.0
+            if stair_1f_boxes and sup_block_1 is None:
+                sbb = stair_1f_boxes[0]
+                rg_size = min(rg_size, max(380.0, min(sbb[2] - sbb[0], sbb[3] - sbb[1]) - 120.0))
+            return_grille = {
+                "story": "1F",
+                "kind": "return_600",
+                "xy": [round(picked_rg[0]), round(picked_rg[1])],
+                "widthMm": round(rg_size),
+                "depthMm": round(rg_size),
+                "angleDeg": 0.0,
+                "label": "リタンガラリ 600角",
+                "note": "階段1〜4段蹴込板オープン1500cm²以上",
+            }
+            fp_board_bbox = [
+                round(picked_rg[0] - 455.0),
+                round(picked_rg[1] - 455.0),
+                round(picked_rg[0] + 455.0),
+                round(picked_rg[1] + 455.0),
+            ]
     else:
-        # 平屋 or no detected stair -> 300×1200 in LDK
+        # 平屋 -> 300×1200 (or 760 fallback on 910mm bays) in LDK, synced 1:1 with `sup_block_1`
         ldks = [r for r in rooms_1f if _is_ldk_room(r) and not _is_excluded_room(r)]
         if ldks:
             ldk = max(ldks, key=lambda r: float(r.get("areaM2") or 1.0))
+            pref_rg = (
+                ((float(sup_block_1["bbox"][0]) + float(sup_block_1["bbox"][2])) * 0.5,
+                 (float(sup_block_1["bbox"][1]) + float(sup_block_1["bbox"][3])) * 0.5)
+                if sup_block_1 is not None
+                else ((_room_bbox(ldk)[0] + _room_bbox(ldk)[2]) * 0.5, (_room_bbox(ldk)[1] + _room_bbox(ldk)[3]) * 0.5)
+            )
             res = snapper_1f.snap_to_wall_face(
-                ((_room_bbox(ldk)[0] + _room_bbox(ldk)[2]) * 0.5, (_room_bbox(ldk)[1] + _room_bbox(ldk)[3]) * 0.5),
+                pref_rg,
                 item_w=1200.0,
                 item_d=300.0,
                 clearance_mm=50.0,
@@ -1000,7 +1029,7 @@ def plan_baqool_plot(
             rg_note = "開口面積1800cm²以上"
             if res is None:
                 res = snapper_1f.snap_to_wall_face(
-                    ((_room_bbox(ldk)[0] + _room_bbox(ldk)[2]) * 0.5, (_room_bbox(ldk)[1] + _room_bbox(ldk)[3]) * 0.5),
+                    pref_rg,
                     item_w=760.0,
                     item_d=300.0,
                     clearance_mm=50.0,
@@ -1009,6 +1038,7 @@ def plan_baqool_plot(
                 rg_w = 760
                 rg_note = "開口面積1800cm²以上(2連相当)"
             if res:
+                rx_g, ry_g = float(res["xy"][0]), float(res["xy"][1])
                 return_grille = {
                     "story": "1F",
                     "kind": "return_300x1200",
@@ -1023,11 +1053,13 @@ def plan_baqool_plot(
                     "note": rg_note,
                 }
                 fp_board_bbox = [
-                    round(res["xy"][0] - rg_w * 0.5 - 50.0),
-                    round(res["xy"][1] - 350.0),
-                    round(res["xy"][0] + rg_w * 0.5 + 50.0),
-                    round(res["xy"][1] + 350.0),
+                    round(rx_g - 455.0),
+                    round(ry_g - 455.0),
+                    round(rx_g + 455.0),
+                    round(ry_g + 455.0),
                 ]
+                if sup_block_1 is not None:
+                    sup_block_1["bbox"] = [float(v) for v in fp_board_bbox]
 
     # --- 2. Underfloor AC + front 600角 inspection hatch (or floor radiator) ---
     used_1f_pts: list[tuple[float, float]] = []
@@ -1562,7 +1594,8 @@ def plan_baqool_plot(
                     "isExterior": False,
                 })
 
-        # Orthogonal blue `(仮)床下ダクト経路` from `1F` exterior `給気口` -> `リタンガラリ 600角` (FP板 channel)
+        # Orthogonal blue `(仮)床下ダクト経路` from `1F` exterior `給気口` -> `① 給気室 / リタンガラリ`
+        # Note: FP板 t=100mm ONLY encloses the 910×910 ① 給気室 chamber (matching real practitioner PDFs).
         if return_grille and supply_ducts:
             sx_m = sum(float(sd["xy"][0]) for sd in supply_ducts) / len(supply_ducts)
             sy_m = sum(float(sd["xy"][1]) for sd in supply_ducts) / len(supply_ducts)
@@ -1573,23 +1606,6 @@ def plan_baqool_plot(
                 bend,
                 [round(float(rg_xy[0])), round(float(rg_xy[1]))],
             ]
-            # Add a connected cyan-teal `FP板` channel box along the return-to-supply run
-            ch_half = 240.0
-            cx0 = min(duct_path[0][0], duct_path[1][0], duct_path[2][0]) - ch_half
-            cy0 = min(duct_path[0][1], duct_path[1][1], duct_path[2][1]) - ch_half
-            cx1 = max(duct_path[0][0], duct_path[1][0], duct_path[2][0]) + ch_half
-            cy1 = max(duct_path[0][1], duct_path[1][1], duct_path[2][1]) + ch_half
-            # Split into compact leg along the duct instead of giant bounding square
-            for i in range(len(duct_path) - 1):
-                p0, p1 = duct_path[i], duct_path[i + 1]
-                if _dist(p0, p1) < 250.0:
-                    continue
-                fp_board_bboxes.append([
-                    round(min(p0[0], p1[0]) - ch_half),
-                    round(min(p0[1], p1[1]) - ch_half),
-                    round(max(p0[0], p1[0]) + ch_half),
-                    round(max(p0[1], p1[1]) + ch_half),
-                ])
         elif return_grille and chases:
             c0 = chases[0]["xy"]
             rg_xy = return_grille["xy"]

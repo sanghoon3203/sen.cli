@@ -165,6 +165,12 @@ def _pick_primary_room_name(names: list[Any], area_m2: float) -> str:
     cleaned = [str(n).strip() for n in names if str(n).strip() and not str(n).strip().startswith("(")]
     if not cleaned:
         return "Room"
+    has_ldk_any = any("LDK" in _strip_mid_dots(n).upper() for n in cleaned)
+    if not has_ldk_any:
+        has_genkan = any("玄関" in n and "玄関収納" not in n for n in cleaned)
+        has_hall = any("ホール" in n for n in cleaned)
+        if has_genkan and has_hall:
+            return "玄関・ホール"
     priority_groups: list[tuple[tuple[str, ...], str | None]] = [
         (("LDK", "ＬＤＫ", "リビングダイニングキッチン"), "LDK"),
         (("LD", "ＬＤ", "DK", "ＤＫ", "リビング", "ダイニング", "キッチン", "台所"), None),
@@ -268,14 +274,22 @@ def _consolidate_story_rooms(
             by_ref[rb]["openRefs"].add(ra)
 
     # 1. Split multi-bedroom merged polygons (e.g. `['洋室B', '洋室C']` in 2F plans)
+    # Never split a polygon containing `LDK` / `L・D・K`, and ignore parenthetical notes like `(寝室として使用しない)`
     split_out: list[dict[str, Any]] = []
     for it in items:
+        has_ldk_label = it["primaryName"] == "LDK" or any(
+            "LDK" in _strip_mid_dots(nm).upper() for nm in it["names"]
+        )
         bed_labels: list[str] = []
         seen_b: set[str] = set()
-        for nm in it["names"]:
-            if any(k in nm for k in ("洋室", "主寝室", "寝室", "和室")) and nm not in seen_b:
-                seen_b.add(nm)
-                bed_labels.append(nm)
+        if not has_ldk_label:
+            for nm in it["names"]:
+                ns = nm.strip()
+                if ns.startswith(("(", "（")) or "使用しない" in ns or "寝室として" in ns:
+                    continue
+                if any(k in ns for k in ("洋室", "主寝室", "寝室", "和室")) and ns not in seen_b:
+                    seen_b.add(ns)
+                    bed_labels.append(ns)
         if len(bed_labels) >= 2 and it["areaM2"] >= 9.0:
             bb = it["bbox"]
             # Locate label centroids inside bbox from story_texts

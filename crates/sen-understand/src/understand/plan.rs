@@ -44,6 +44,7 @@ pub struct Column {
     pub is_through: bool,
     pub evidence: Vec<usize>,
 }
+#[derive(Clone)]
 pub struct Stair { pub steps: usize, pub pitch: f64, pub width: f64, pub bbox: B, pub lines: Vec<usize> }
 pub struct GridLine { pub axis: char, pub pos: f64, pub a: P, pub b: P, pub label: Option<String>, pub prim: usize }
 pub struct DimCheck { pub prim: usize, pub text: String, pub measured: f64 }
@@ -321,6 +322,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
     let length = |per: &[Vec<Band>]| per.iter().flatten().map(|b| b.t1 - b.t0).sum::<f64>();
     // the wall layers decide when they hold most of what the geometry finds (offices put wall faces on other layers too)
     let geo = find(&all);
+    let geo_stairs = geo.2.clone();
     let (basis, found) = if wallish.len() >= 20 { let lay = find(&wallish); if length(&lay.1) >= length(&geo.1) * 0.7 { ("layers", lay) } else { ("geometry", geo) } } else { ("geometry", geo) };
     let (basis, found) = if length(&found.1) < perimeter * 0.15 {
         // No layer tells walls from furniture here. Walls are drawn with one pen: take the pen colours whose lines pair up
@@ -337,7 +339,10 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         if best >= perimeter * 0.8 && length(&pen.1) > length(&found.1) * 2.0 { ("pen-colour", pen) }
         else if length(&any.1) > length(&found.1) * 2.0 { ("all-lines", any) } else { (basis, found) }
     } else { (basis, found) };
-    let (dirs, per, stairs) = found;
+    let (dirs, per, mut stairs) = found;
+    if stairs.is_empty() && !geo_stairs.is_empty() {
+        stairs = geo_stairs;
+    }
     let frames: Vec<Frame> = dirs.iter().map(|d| Frame::of(*d)).collect();
 
     // wall pieces on one line: join what a column or a drafting break separates, keep real gaps as opening candidates
@@ -753,6 +758,39 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
 
     // grid lines & Japanese residential module inference (`通り芯`, 910/1000mm)
     let walls_box = super::prim::bbox(walls.iter().flat_map(|w| [w.a, w.b])).unwrap_or(v.bbox);
+    // Keep interior stairs inside walls_box (+300 mm), preferring >=5-step interior flights over porch steps
+    if !stairs.is_empty() {
+        let wb_pad = [walls_box[0] - 300.0, walls_box[1] - 300.0, walls_box[2] + 300.0, walls_box[3] + 300.0];
+        stairs.retain(|st| {
+            let cx = (st.bbox[0] + st.bbox[2]) * 0.5;
+            let cy = (st.bbox[1] + st.bbox[3]) * 0.5;
+            cx >= wb_pad[0] && cx <= wb_pad[2] && cy >= wb_pad[1] && cy <= wb_pad[3]
+        });
+        if stairs.iter().any(|st| st.steps >= 5) {
+            stairs.retain(|st| st.steps >= 5);
+        }
+        stairs.sort_by_key(|st| std::cmp::Reverse(st.steps));
+    }
+    if stairs.is_empty() && v.kind == "plan" {
+        let wb_in = [walls_box[0] + 200.0, walls_box[1] + 200.0, walls_box[2] - 200.0, walls_box[3] - 200.0];
+        for &i in &v.prims {
+            let Shape::Text { at, end, text, .. } = &flat.prims[i].shape else { continue };
+            let t = text.trim();
+            if t == "UP" || t == "ＵＰ" {
+                let pt = [(at[0] + end[0]) * 0.5, (at[1] + end[1]) * 0.5];
+                if wb_in[0] <= pt[0] && pt[0] <= wb_in[2] && wb_in[1] <= pt[1] && pt[1] <= wb_in[3] {
+                    stairs.push(Stair {
+                        steps: 14,
+                        pitch: 220.0,
+                        width: 910.0,
+                        bbox: [pt[0] - 455.0, pt[1] - 455.0, pt[0] + 455.0, pt[1] + 1365.0],
+                        lines: Vec::new(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
     let columns = extract_columns(flat, v, walls_box);
     let (grid, module_grid, wall_snaps) = super::grid::analyze_plan_grid(flat, v, roles, &walls, walls_box);
     for (w, snap) in walls.iter_mut().zip(wall_snaps) {

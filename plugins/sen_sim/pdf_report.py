@@ -826,28 +826,41 @@ def _generate_pil_pdf(
         d1.text((bx0_p + 18, by0_p + 8), _safe_text(f"床下区割図 (①給気室 / ②熱源室 / ③〜{len(crawl_blocks)}床下)"), fill=COLORS["black"], font=f_h2)
 
         s1_rooms = [r for r in model.rooms if r.story == stories_order[0]]
-        all_bbs = [b["bbox"] for b in crawl_blocks if b.get("bbox")] + [r.bbox_mm for r in s1_rooms]
-        mx0 = min(bb[0] for bb in all_bbs) - 900.0
-        my0 = min(bb[1] for bb in all_bbs) - 900.0
-        mx1 = max(bb[2] for bb in all_bbs) + 900.0
-        my1 = max(bb[3] for bb in all_bbs) + 900.0
+        f1_env_tight = (
+            min(r.bbox_mm[0] for r in s1_rooms) - 350.0,
+            min(r.bbox_mm[1] for r in s1_rooms) - 350.0,
+            max(r.bbox_mm[2] for r in s1_rooms) + 350.0,
+            max(r.bbox_mm[3] for r in s1_rooms) + 350.0,
+        ) if s1_rooms else None
+        in_env_bbs = [r.bbox_mm for r in s1_rooms]
+        for b in crawl_blocks:
+            bb = b.get("bbox")
+            if not bb:
+                continue
+            bcx, bcy = (float(bb[0]) + float(bb[2])) * 0.5, (float(bb[1]) + float(bb[3])) * 0.5
+            if f1_env_tight is None or (f1_env_tight[0] <= bcx <= f1_env_tight[2] and f1_env_tight[1] <= bcy <= f1_env_tight[3]):
+                in_env_bbs.append(bb)
+        mx0 = min(bb[0] for bb in in_env_bbs) - 750.0
+        my0 = min(bb[1] for bb in in_env_bbs) - 750.0
+        mx1 = max(bb[2] for bb in in_env_bbs) + 750.0
+        my1 = max(bb[3] for bb in in_env_bbs) + 750.0
         mcw, mch = bpw - 76, bph - 84
         msc = min(mcw / max(mx1 - mx0, 1.0), mch / max(my1 - my0, 1.0))
         mox = bx0_p + 38 + (mcw - (mx1 - mx0) * msc) * 0.5
         moy = by0_p + 56 + (mch - (my1 - my0) * msc) * 0.5
         map_b = lambda pt: (mox + (float(pt[0]) - mx0) * msc, moy + (my1 - float(pt[1])) * msc)
 
-        # Draw subtle 1F CAD underlay
+        # Draw subtle 1F CAD underlay clipped tightly to 1F envelope (excludes margin legend tables)
         st1_meta = asm_stories.get(stories_order[0]) or {}
         src1 = os.path.basename(str(st1_meta.get("sourceFile") or fname))
         bd1 = backdrops_by_file.get(src1) or (next(iter(backdrops_by_file.values()), None))
+        clip_f1 = (f1_env_tight[0] - 250.0, f1_env_tight[1] - 250.0, f1_env_tight[2] + 250.0, f1_env_tight[3] + 250.0) if f1_env_tight else (mx0, my0, mx1, my1)
         if bd1 and (bd1.get("lines") or bd1.get("arcs")):
-            _draw_cad_backdrop_in_viewport(d1, bd1, st1_meta, map_b, (mx0 - 200.0, my0 - 200.0, mx1 + 200.0, my1 + 200.0), occ, f_cad)
+            _draw_cad_backdrop_in_viewport(d1, bd1, st1_meta, map_b, clip_f1, occ, f_cad)
 
         # Draw clipped foundation walls
         fnd_meta = asm.get("foundation") or {}
-        f1_env = (min(r.bbox_mm[0] for r in s1_rooms) - 350.0, min(r.bbox_mm[1] for r in s1_rooms) - 350.0,
-                  max(r.bbox_mm[2] for r in s1_rooms) + 350.0, max(r.bbox_mm[3] for r in s1_rooms) + 350.0) if s1_rooms else None
+        f1_env = f1_env_tight
         for fw in (fnd_meta.get("footingWalls") or []):
             fa, fb = fw["a"], fw["b"]
             if f1_env and not (f1_env[0] <= fa[0] <= f1_env[2] and f1_env[1] <= fa[1] <= f1_env[3] and f1_env[0] <= fb[0] <= f1_env[2] and f1_env[1] <= fb[1] <= f1_env[3]):
@@ -863,9 +876,10 @@ def _generate_pil_pdf(
                 d1.line([ptl, pbr], fill=(185, 190, 198), width=1)
                 d1.line([(ptl[0], pbr[1]), (pbr[0], ptl[1])], fill=(185, 190, 198), width=1)
 
-        # Draw each crawlspace block box + colored border (①=blue, ②=red, ③..k=green)
+        # Draw crawlspace blocks: ③..k first, then ② 熱源室 (red), then ① 給気室 (blue) on top
         b_cen_px: dict[int, tuple[float, float]] = {}
-        for cb in crawl_blocks:
+        ordered_cb = sorted(crawl_blocks, key=lambda b: (2 if int(b["no"]) == 1 else (1 if int(b["no"]) == 2 else 0), int(b["no"])))
+        for cb in ordered_cb:
             bno = int(cb["no"])
             bb = cb.get("bbox")
             if not bb:
@@ -873,7 +887,12 @@ def _generate_pil_pdf(
             ptl = map_b((bb[0], bb[3]))
             pbr = map_b((bb[2], bb[1]))
             col = COLORS["blue"] if bno == 1 else (COLORS["red"] if bno == 2 else (40, 140, 75))
-            d1.rectangle([ptl, pbr], outline=col, width=4 if bno in (1, 2) else 2)
+            if bno == 1:
+                d1.rectangle([ptl, pbr], fill=(226, 242, 255), outline=col, width=4)
+            elif bno == 2:
+                d1.rectangle([ptl, pbr], fill=(255, 238, 238), outline=col, width=4)
+            else:
+                d1.rectangle([ptl, pbr], outline=col, width=2)
             b_cen_px[bno] = ((ptl[0] + pbr[0]) * 0.5, (ptl[1] + pbr[1]) * 0.5)
 
         # Draw crawlspace-to-crawlspace airflow arrows from baqoolRawResult

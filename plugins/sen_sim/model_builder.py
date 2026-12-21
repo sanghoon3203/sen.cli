@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import os
+import unicodedata
 from typing import Any
 
 from .baqool_solver import (
@@ -268,11 +269,12 @@ def scan_existing_baqool_annotations(
     story_1f: dict[str, Any] | None = None,
     story_2f: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Scan existing CAD texts for architect/BAQOOL equipment hints (never leaks post-sim temps/flows)."""
+    """Scan in-envelope CAD texts for architect/BAQOOL equipment hints (excludes legends & off-building notes)."""
     out: dict[str, Any] = {
         "underfloorAcPts": [],
         "radiatorPts": [],
         "returnPts": [],
+        "upPts": [],
         "fukashiPts": [],
         "grillePts": [],
     }
@@ -281,29 +283,77 @@ def scan_existing_baqool_annotations(
     s2_src = os.path.basename(str((story_2f or {}).get("sourceFile") or "")) if story_2f else ""
     s1_off = ((story_1f or {}).get("registration") or {}).get("offset") or [0.0, 0.0]
     s2_off = ((story_2f or {}).get("registration") or {}).get("offset") or [0.0, 0.0]
+
+    def _story_inner_bb(st_meta: dict[str, Any] | None) -> list[float] | None:
+        if not st_meta:
+            return None
+        bbs: list[list[float]] = []
+        for rm in (st_meta.get("rooms") or []):
+            if str(rm.get("zoneKind") or "") == "exterior":
+                continue
+            nms = "".join(str(x) for x in (rm.get("names") or []))
+            if any(k in nms for k in ("ポーチ", "バルコニー", "ベランダ", "テラス")) and not any(k in nms for k in ("玄関", "LDK", "L・D・K", "洋室", "和室")):
+                continue
+            bb = rm.get("bbox")
+            if bb and len(bb) == 4:
+                bbs.append([float(v) for v in bb])
+        if not bbs:
+            return None
+        return [
+            min(b[0] for b in bbs) - 250.0,
+            min(b[1] for b in bbs) - 250.0,
+            max(b[2] for b in bbs) + 250.0,
+            max(b[3] for b in bbs) + 250.0,
+        ]
+
+    f1_inner_bb = _story_inner_bb(story_1f)
+    f2_inner_bb = _story_inner_bb(story_2f)
+    skip_tokens = (
+        ":", "：", "室外機", "リモコン", "サーモ", "設置しない",
+        "城東テクノ", "1箇所", "木製", "FRP", "FRR", "施工例", "余長", "ダクト経路",
+    )
+
     for tv in raw_texts:
         if tv.get("onPaper") is False:
             continue
-        txt = str(tv.get("text") or "").strip()
+        txt = unicodedata.normalize("NFKC", str(tv.get("text") or "")).strip()
         if not txt or len(txt) > 40:
+            continue
+        if any(bad in txt for bad in skip_tokens):
             continue
         up = txt.upper()
         sf = os.path.basename(str(tv.get("sourceFile") or ""))
         if s2_src and sf == s2_src:
             off = s2_off
             st_id = "2F"
+            inner_bb = f2_inner_bb
         else:
             off = s1_off
             st_id = "1F"
+            inner_bb = f1_inner_bb
         at = tv.get("at") or [0.0, 0.0]
         pt = [round(float(at[0]) + float(off[0]), 1), round(float(at[1]) + float(off[1]), 1)]
-        if ("床下エアコン" in txt or "床下AC" in up or "床下暖房用AC" in up) and "室外機" not in txt:
+        if st_id == "1F" and inner_bb is not None:
+            if not (inner_bb[0] <= pt[0] <= inner_bb[2] and inner_bb[1] <= pt[1] <= inner_bb[3]):
+                continue
+        if st_id == "2F" and inner_bb is not None:
+            if not (inner_bb[0] <= pt[0] <= inner_bb[2] and inner_bb[1] <= pt[1] <= inner_bb[3]):
+                continue
+
+        if up == "UP":
+            out["upPts"].append({"text": txt, "xy": pt, "story": st_id})
+        elif (
+            "床下エアコン" in txt
+            or "床下AC" in up
+            or "床下暖房用AC" in up
+            or ("エアコン取付位置" in txt and st_id == "1F")
+        ):
             out["underfloorAcPts"].append({"text": txt, "xy": pt, "story": st_id})
         elif "床下放熱器" in txt or "UFN-" in up:
             out["radiatorPts"].append({"text": txt, "xy": pt, "story": st_id})
-        elif any(k in txt for k in ("スリット蹴込", "リタンガラリ", "リターンガラリ", "リターン開口")):
+        elif any(k in txt for k in ("スリット蹴込", "スリッド蹴込", "オープン蹴込", "リタンガラリ", "リターンガラリ", "リターン開口")):
             out["returnPts"].append({"text": txt, "xy": pt, "story": st_id})
-        elif any(k in txt for k in ("通気用壁フカシ", "ふかし壁", "フカシ壁", "内法有効面積0.08", "0.08m2確保", "0.08㎡確保")):
+        elif any(k in txt for k in ("通気用壁フカシ", "ふかし壁", "フカシ壁", "内法有効面積0.08", "0.08m2確保")):
             out["fukashiPts"].append({"text": txt, "xy": pt, "story": st_id})
         elif any(k in txt for k in ("床ガラリ", "15079", "7560")):
             out["grillePts"].append({"text": txt, "xy": pt, "story": st_id})
@@ -319,34 +369,35 @@ def _build_baqool_crawlspace_blocks(
     cad_hints: dict[str, Any],
     *,
     has_2f: bool,
+    story_1f: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
-    """Build true BAQOOL crawlspace blocks: ① 給気室 (compact), ② 熱源室 (LDK/AC), ③..k 床下 bays."""
+    """Build true BAQOOL crawlspace blocks: ① 給気室 (910×910 FP板), ② 熱源室 (localized 4.8~8.5m²), ③..k 床下 bays."""
     def _is_excl_1f(rz: RoomZone) -> bool:
-        return rz.zone_kind in ("bath", "exterior") or any(k in rz.name for k in ("玄関", "ポーチ", "土間", "浴室", "UB"))
+        return (
+            rz.zone_kind in ("bath", "exterior")
+            or rz.name == "玄関"
+            or any(k in rz.name for k in ("ポーチ", "土間", "浴室", "UB"))
+        )
 
-    excl_1f_bbs = [r.bbox_mm for r in r1_rooms if _is_excl_1f(r)]
+    excl_1f_bbs = [list(r.bbox_mm) for r in r1_rooms if _is_excl_1f(r)]
+    # Also exclude pure 玄関 raw sub-polygons even when merged into `玄関・ホール`
+    for rm in ((story_1f or {}).get("rooms") or []):
+        nms = [str(x) for x in (rm.get("names") or [])]
+        has_gk = any("玄関" in x and "玄関収納" not in x for x in nms)
+        has_hl = any("ホール" in x for x in nms)
+        if has_gk and not has_hl and rm.get("bbox"):
+            excl_1f_bbs.append([float(v) for v in rm["bbox"]])
 
-    # Anchor ② 熱源室 at LDK (preferring explicit CAD `床下エアコン位置` text if present)
-    hs_anchor = ldk_room.centroid_mm
-    if cad_hints.get("underfloorAcPts"):
-        ap = cad_hints["underfloorAcPts"][0]["xy"]
-        if (ldk_room.bbox_mm[0] - 1200.0 <= ap[0] <= ldk_room.bbox_mm[2] + 1200.0
-                and ldk_room.bbox_mm[1] - 1200.0 <= ap[1] <= ldk_room.bbox_mm[3] + 1200.0):
-            hs_anchor = (float(ap[0]), float(ap[1]))
-
-    # Anchor ① 給気室 at stair return text/room (2F) or compactly inside LDK away from AC (平屋)
-    sup_anchor = stair_or_hall_1f.centroid_mm
-    if cad_hints.get("returnPts"):
-        rp = cad_hints["returnPts"][0]["xy"]
-        sup_anchor = (float(rp[0]), float(rp[1]))
-    elif not has_2f:
-        lbb = ldk_room.bbox_mm
-        lcx, lcy = ldk_room.centroid_mm
-        shift_x = -1200.0 if hs_anchor[0] >= lcx else 1200.0
-        sx = max(lbb[0] + 650.0, min(lbb[2] - 650.0, lcx + shift_x))
-        sup_anchor = (sx, lcy)
-    bb_sup_raw = [sup_anchor[0] - 650.0, sup_anchor[1] - 650.0, sup_anchor[0] + 650.0, sup_anchor[1] + 650.0]
-    sup_area_std = round(max(1.5, min(2.6, 1.3 * 1.3)), 2)
+    non_excl_1f = [r for r in r1_rooms if not _is_excl_1f(r)] or r1_rooms
+    if non_excl_1f:
+        heated_1f_bb = [
+            min(r.bbox_mm[0] for r in non_excl_1f) + 100.0,
+            min(r.bbox_mm[1] for r in non_excl_1f) + 100.0,
+            max(r.bbox_mm[2] for r in non_excl_1f) - 100.0,
+            max(r.bbox_mm[3] for r in non_excl_1f) - 100.0,
+        ]
+    else:
+        heated_1f_bb = list(ldk_room.bbox_mm)
 
     def _bb_ov_m2(b1: list[float], b2: list[float]) -> float:
         return _bbox_overlap_m2(b1, b2)
@@ -369,6 +420,215 @@ def _build_baqool_crawlspace_blocks(
 
     def _bb_cen(bb: list[float]) -> tuple[float, float]:
         return ((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5)
+
+    def _pt_in_bb(pt: tuple[float, float], bb: list[float], pad: float = 0.0) -> bool:
+        return (bb[0] - pad <= pt[0] <= bb[2] + pad) and (bb[1] - pad <= pt[1] <= bb[3] + pad)
+
+    # Anchor ② 熱源室 at explicit CAD `床下AC` hint (inside LDK) or LDK exterior edge farthest from 玄関
+    lbb = ldk_room.bbox_mm
+    ent_pts = [_bb_cen(eb) for eb in excl_1f_bbs]
+    hs_anchor = (
+        max(
+            (
+                (lbb[0] + 910.0, lbb[1] + 910.0),
+                (lbb[2] - 910.0, lbb[1] + 910.0),
+                (lbb[0] + 910.0, lbb[3] - 910.0),
+                (lbb[2] - 910.0, lbb[3] - 910.0),
+            ),
+            key=lambda p: min((_dist(p, ep) for ep in ent_pts), default=0.0),
+        )
+        if (lbb[2] - lbb[0] >= 1820.0 and lbb[3] - lbb[1] >= 1820.0)
+        else ldk_room.centroid_mm
+    )
+    for ap_item in (cad_hints.get("underfloorAcPts") or []):
+        if ap_item.get("story") != "1F":
+            continue
+        ap = (float(ap_item["xy"][0]), float(ap_item["xy"][1]))
+        if _pt_in_bb(ap, lbb, pad=1200.0):
+            hs_anchor = ap
+            break
+
+    # Anchor ① 給気室 (exact 910×910mm = 0.83 m² FP板 chamber)
+    sup_half = 455.0
+    sup_area_std = 0.83
+    sup_anchor: tuple[float, float] | None = None
+    ret_1f = [it for it in (cad_hints.get("returnPts") or []) if it.get("story") == "1F"]
+    up_1f = [it for it in (cad_hints.get("upPts") or []) if it.get("story") == "1F"]
+    stairs_1f = list((story_1f or {}).get("stairs") or [])
+
+    if has_2f:
+        if ret_1f:
+            sup_anchor = (float(ret_1f[0]["xy"][0]), float(ret_1f[0]["xy"][1]))
+        elif up_1f:
+            sup_anchor = (float(up_1f[0]["xy"][0]), float(up_1f[0]["xy"][1]))
+        elif stairs_1f and stairs_1f[0].get("bbox"):
+            sbb = [float(v) for v in stairs_1f[0]["bbox"]]
+            scx, scy = _bb_cen(sbb)
+            if (sbb[2] - sbb[0]) >= (sbb[3] - sbb[1]):
+                cands_s = [(sbb[0] + 455.0, scy), (sbb[2] - 455.0, scy)]
+            else:
+                cands_s = [(scx, sbb[1] + 455.0), (scx, sbb[3] - 455.0)]
+            ent_c = _bb_cen(excl_1f_bbs[0]) if excl_1f_bbs else ldk_room.centroid_mm
+            sup_anchor = min(cands_s, key=lambda p: _dist(p, ent_c))
+        else:
+            st_room = next((r for r in r1_rooms if r.zone_kind == "stair" or "階段" in r.name), None)
+            if st_room is not None:
+                sup_anchor = st_room.centroid_mm
+            else:
+                # Shared boundary between hall and LDK, nudged 455mm into LDK/hall interior
+                hbb = stair_or_hall_1f.bbox_mm
+                hcx, hcy = _bb_cen(hbb)
+                lcx, lcy = ldk_room.centroid_mm
+                sup_anchor = (
+                    max(lbb[0] + sup_half, min(lbb[2] - sup_half, (hcx + lcx) * 0.5)),
+                    max(lbb[1] + sup_half, min(lbb[3] - sup_half, (hcy + lcy) * 0.5)),
+                )
+    else:
+        # 平屋: anchor ① 給気室 flush to LDK interior wall facing hall / house center (>= 1365mm from AC)
+        if ret_1f:
+            sup_anchor = (float(ret_1f[0]["xy"][0]), float(ret_1f[0]["xy"][1]))
+        else:
+            house_cx = (heated_1f_bb[0] + heated_1f_bb[2]) * 0.5
+            house_cy = (heated_1f_bb[1] + heated_1f_bb[3]) * 0.5
+            lcx, lcy = ldk_room.centroid_mm
+            edge_cands = [
+                (lbb[0] + sup_half, lcy),
+                (lbb[2] - sup_half, lcy),
+                (lcx, lbb[1] + sup_half),
+                (lcx, lbb[3] - sup_half),
+                (lbb[0] + sup_half, lbb[3] - sup_half),
+                (lbb[0] + sup_half, lbb[1] + sup_half),
+                (lbb[2] - sup_half, lbb[3] - sup_half),
+                (lbb[2] - sup_half, lbb[1] + sup_half),
+            ]
+            far_cands = [p for p in edge_cands if _dist(p, hs_anchor) >= 1365.0] or edge_cands
+            sup_anchor = min(far_cands, key=lambda p: _dist(p, (house_cx, house_cy)))
+
+    # Clamp ① 給気室 inside heated_1f_bb and nudge outside any excluded 玄関/浴室 bbox
+    sx = max(heated_1f_bb[0] + sup_half, min(heated_1f_bb[2] - sup_half, sup_anchor[0]))
+    sy = max(heated_1f_bb[1] + sup_half, min(heated_1f_bb[3] - sup_half, sup_anchor[1]))
+    for eb in excl_1f_bbs:
+        if (eb[0] - 50.0 <= sx <= eb[2] + 50.0) and (eb[1] - 50.0 <= sy <= eb[3] + 50.0):
+            # Push toward nearest side outside eb in the direction of ldk centroid
+            lcx, lcy = ldk_room.centroid_mm
+            push_cands = [
+                (eb[0] - sup_half - 50.0, sy),
+                (eb[2] + sup_half + 50.0, sy),
+                (sx, eb[1] - sup_half - 50.0),
+                (sx, eb[3] + sup_half + 50.0),
+            ]
+            in_h = [
+                p for p in push_cands
+                if heated_1f_bb[0] + sup_half <= p[0] <= heated_1f_bb[2] - sup_half
+                and heated_1f_bb[1] + sup_half <= p[1] <= heated_1f_bb[3] - sup_half
+            ] or push_cands
+            sx, sy = min(in_h, key=lambda p: _dist(p, (lcx, lcy)))
+    bb_sup_raw = [round(sx - sup_half, 1), round(sy - sup_half, 1), round(sx + sup_half, 1), round(sy + sup_half, 1)]
+
+    def _subdivide_heat_source(z_hs: dict[str, Any], anchor: tuple[float, float], next_orig_no: int) -> tuple[dict[str, Any], list[dict[str, Any]], list[tuple[int, int, float]]]:
+        """Subdivide oversized ② 熱源室 (> 8.5 m² or > 3.1 m span) on 910mm/455mm module grid around `anchor`."""
+        cur = dict(z_hs)
+        cur["bbox"] = list(z_hs["bbox"])
+        cur["orig_nos"] = list(z_hs["orig_nos"])
+        cur["overlap_1f"] = list(z_hs.get("overlap_1f") or [])
+        extras: list[dict[str, Any]] = []
+        cuts: list[tuple[int, int, float]] = []
+        for _ in range(2):
+            zb = cur["bbox"]
+            dx, dy = zb[2] - zb[0], zb[3] - zb[1]
+            if dx <= 3100.0 and dy <= 3100.0 and cur["area_m2"] <= 8.5:
+                break
+            axis = 0 if dx >= dy else 1
+            span = zb[2 + axis] - zb[axis]
+            if span <= 3100.0:
+                axis = 1 - axis
+                span = zb[2 + axis] - zb[axis]
+                if span <= 3100.0:
+                    break
+            # Target 2.5~3.0 modules (2275 ~ 2730 mm) centered near `anchor`, keeping remainder >= 1365 mm
+            target_len = 2275.0 if span <= 4200.0 else 2730.0
+            a_coord = anchor[axis]
+            if a_coord <= (zb[axis] + zb[2 + axis]) * 0.5:
+                # Keep lower side as ② 熱源室
+                raw_cut = zb[axis] + target_len
+                cut = zb[axis] + round((raw_cut - zb[axis]) / 455.0) * 455.0
+                cut = max(zb[axis] + 1820.0, min(zb[2 + axis] - 1365.0, cut))
+                frac = (cut - zb[axis]) / max(span, 1.0)
+                rem_bb = list(zb)
+                if axis == 0:
+                    cur["bbox"] = [zb[0], zb[1], cut, zb[3]]
+                    rem_bb = [cut, zb[1], zb[2], zb[3]]
+                    cut_len_m = (zb[3] - zb[1]) / 1000.0
+                else:
+                    cur["bbox"] = [zb[0], zb[1], zb[2], cut]
+                    rem_bb = [zb[0], cut, zb[2], zb[3]]
+                    cut_len_m = (zb[2] - zb[0]) / 1000.0
+            else:
+                # Keep upper side as ② 熱源室
+                raw_cut = zb[2 + axis] - target_len
+                cut = zb[axis] + round((raw_cut - zb[axis]) / 455.0) * 455.0
+                cut = max(zb[axis] + 1365.0, min(zb[2 + axis] - 1820.0, cut))
+                frac = (zb[2 + axis] - cut) / max(span, 1.0)
+                rem_bb = list(zb)
+                if axis == 0:
+                    cur["bbox"] = [cut, zb[1], zb[2], zb[3]]
+                    rem_bb = [zb[0], zb[1], cut, zb[3]]
+                    cut_len_m = (zb[3] - zb[1]) / 1000.0
+                else:
+                    cur["bbox"] = [zb[0], cut, zb[2], zb[3]]
+                    rem_bb = [zb[0], zb[0 + 1], zb[2], cut]
+                    cut_len_m = (zb[2] - zb[0]) / 1000.0
+            if not (0.20 <= frac <= 0.80):
+                break
+            tot_a = cur["area_m2"]
+            tot_p = cur["perim_m"]
+            cur["area_m2"] = round(tot_a * frac, 2)
+            cur["perim_m"] = round(tot_p * frac, 3)
+            rem_orig = next_orig_no + len(extras)
+            extras.append({
+                "orig_no": rem_orig,
+                "orig_nos": [rem_orig],
+                "role": "crawlspace",
+                "name": f"床下sub{rem_orig}",
+                "bbox": rem_bb,
+                "area_m2": round(max(1.5, tot_a * (1.0 - frac)), 2),
+                "perim_m": round(tot_p * (1.0 - frac), 3),
+                "overlap_1f": [],
+            })
+            cuts.append((cur["orig_no"], rem_orig, round(max(0.91, min(3.2, cut_len_m * 0.75)), 2)))
+        return cur, extras, cuts
+
+    def _crop_enclosing_bboxes(zones: list[dict[str, Any]]) -> None:
+        """Trim large C-shaped enclosing foundation bboxes away from smaller inner bays."""
+        for zi, z in enumerate(zones):
+            if z["area_m2"] < 8.0:
+                continue
+            zb = z["bbox"]
+            zw, zh = zb[2] - zb[0], zb[3] - zb[1]
+            if zw < 2000.0 or zh < 2000.0:
+                continue
+            for sj, s in enumerate(zones):
+                if zi == sj or s["area_m2"] >= z["area_m2"] * 0.65:
+                    continue
+                sb = s["bbox"]
+                s_area = max(0.05, (sb[2] - sb[0]) * (sb[3] - sb[1]) / 1e6)
+                if _bb_ov_m2(zb, sb) / s_area < 0.70:
+                    continue
+                # Pick largest non-overlapping crop rectangle from left / right / bottom / top of sb
+                cand_crops = [
+                    [zb[0], zb[1], sb[0], zb[3]],
+                    [sb[2], zb[1], zb[2], zb[3]],
+                    [zb[0], zb[1], zb[2], sb[1]],
+                    [zb[0], sb[3], zb[2], zb[3]],
+                ]
+                valid = [
+                    c for c in cand_crops
+                    if (c[2] - c[0]) >= 1200.0 and (c[3] - c[1]) >= 1200.0
+                    and ((c[2] - c[0]) * (c[3] - c[1]) / 1e6) >= 5.0
+                ]
+                if valid:
+                    z["bbox"] = max(valid, key=lambda c: (c[2] - c[0]) * (c[3] - c[1]))
+                    zb = z["bbox"]
 
     # Collect non-excluded CAD foundation zones inside 1F envelope
     if fnd_src and (fnd_src.get("zones") or []):
@@ -402,10 +662,10 @@ def _build_baqool_crawlspace_blocks(
                 "overlap_1f": list(z.get("overlap1FRooms") or []),
             })
 
-        # Merge tiny sliver zones (< 2.5 m²) into longest-shared-edge neighbor bay
+        # Merge only tiny sliver zones (< 1.3 m²) into closest neighbor bay
         while len(work_zones) > 2:
             sliver_i = next(
-                (i for i, wz in enumerate(work_zones) if wz["area_m2"] < 2.5 and wz["role"] not in ("supply", "heat_source")),
+                (i for i, wz in enumerate(work_zones) if wz["area_m2"] < 1.3 and wz["role"] not in ("supply", "heat_source")),
                 None,
             )
             if sliver_i is None:
@@ -425,20 +685,29 @@ def _build_baqool_crawlspace_blocks(
             work_zones.pop(sliver_i)
 
         if work_zones:
-            # Identify explicit supply zone (if drawn) OR synthesize compact ① 給気室 at stair/return
+            _crop_enclosing_bboxes(work_zones)
             explicit_sup = next((z for z in work_zones if z["role"] == "supply"), None)
+            hs_pool = [z for z in work_zones if z is not explicit_sup] or work_zones
             hs_src = next(
                 (z for z in work_zones if z["role"] == "heat_source"),
-                max(
-                    [z for z in work_zones if z is not explicit_sup] or work_zones,
-                    key=lambda z: (_bb_ov_m2(z["bbox"], ldk_room.bbox_mm), -_dist(_bb_cen(z["bbox"]), hs_anchor)),
+                min(
+                    hs_pool,
+                    key=lambda z: (
+                        0 if _pt_in_bb(hs_anchor, z["bbox"], pad=100.0) else 1,
+                        _dist(_bb_cen(z["bbox"]), hs_anchor) - _bb_ov_m2(z["bbox"], ldk_room.bbox_mm) * 80.0,
+                    ),
                 ),
             )
+            next_ono = max(max(z["orig_nos"]) for z in work_zones) + 100
+            hs_sub, hs_extras, hs_cuts = _subdivide_heat_source(hs_src, hs_anchor, next_ono)
+            work_zones = [(hs_sub if z is hs_src else z) for z in work_zones] + hs_extras
+            hs_src = hs_sub
+
             crawl_blocks: list[dict[str, Any]] = []
             orig_to_new: dict[int, int] = {}
             if explicit_sup is not None and explicit_sup is not hs_src:
                 ordered = [explicit_sup, hs_src] + [z for z in work_zones if z is not explicit_sup and z is not hs_src]
-                for new_no, z in enumerate(ordered[:7], start=1):
+                for new_no, z in enumerate(ordered[:8], start=1):
                     for ono in z["orig_nos"]:
                         orig_to_new[ono] = new_no
                     nm = "給気室" if new_no == 1 else ("熱源室" if new_no == 2 else f"床下{new_no}")
@@ -449,14 +718,14 @@ def _build_baqool_crawlspace_blocks(
                         "zone_kind": "supply" if new_no == 1 else ("heat_source" if new_no == 2 else "crawlspace"),
                         "bbox": z["bbox"],
                         "area_m2": round(z["area_m2"], 2),
-                        "perim_m": z["perim_m"],
+                        "perim_m": 0.0 if new_no == 1 else z["perim_m"],
                         "overlap_1f": z["overlap_1f"],
                     })
-                for z in ordered[7:]:
+                for z in ordered[8:]:
                     for ono in z["orig_nos"]:
                         orig_to_new[ono] = len(crawl_blocks)
             else:
-                # Carve compact ① 給気室 (1.5~2.5 m²) directly at return grille / stair foot
+                # Carve exact 910×910 mm (`0.83 m²`) ① 給気室 at stair return / FP板 location
                 crawl_blocks.append({
                     "no": 1,
                     "name": "給気室",
@@ -468,10 +737,10 @@ def _build_baqool_crawlspace_blocks(
                     "overlap_1f": [],
                 })
                 ordered_rest = [hs_src] + [z for z in work_zones if z is not hs_src]
-                for new_no, z in enumerate(ordered_rest[:6], start=2):
+                for new_no, z in enumerate(ordered_rest[:7], start=2):
                     for ono in z["orig_nos"]:
                         orig_to_new[ono] = new_no
-                    a_adj = max(2.0, z["area_m2"] - (sup_area_std if _bb_ov_m2(z["bbox"], bb_sup_raw) >= 0.4 else 0.0))
+                    a_adj = max(1.5, z["area_m2"] - (_bb_ov_m2(z["bbox"], bb_sup_raw) if _bb_ov_m2(z["bbox"], bb_sup_raw) >= 0.2 else 0.0))
                     nm = "熱源室" if new_no == 2 else f"床下{new_no}"
                     crawl_blocks.append({
                         "no": new_no,
@@ -483,25 +752,32 @@ def _build_baqool_crawlspace_blocks(
                         "perim_m": z["perim_m"],
                         "overlap_1f": z["overlap_1f"],
                     })
-                for z in ordered_rest[6:]:
+                for z in ordered_rest[7:]:
                     for ono in z["orig_nos"]:
                         orig_to_new[ono] = len(crawl_blocks)
 
-            raw_perim_sum = sum(b["perim_m"] for b in crawl_blocks)
+            raw_perim_sum = sum(b["perim_m"] for b in crawl_blocks if int(b["no"]) >= 2)
             if raw_perim_sum > 0.5:
                 p_fac = total_fnd_perim / raw_perim_sum
                 for b in crawl_blocks:
-                    b["perim_m"] = round(b["perim_m"] * p_fac, 3)
+                    b["perim_m"] = 0.0 if int(b["no"]) == 1 else round(b["perim_m"] * p_fac, 3)
             else:
-                tot_w = sum((0.20 if b["no"] == 1 else max(1.0, math.sqrt(b["area_m2"]))) for b in crawl_blocks)
+                tot_w = sum(max(1.0, math.sqrt(b["area_m2"])) for b in crawl_blocks if int(b["no"]) >= 2)
                 for b in crawl_blocks:
-                    wt = 0.20 if b["no"] == 1 else max(1.0, math.sqrt(b["area_m2"]))
-                    b["perim_m"] = round(total_fnd_perim * (wt / max(tot_w, 1e-6)), 3)
+                    b["perim_m"] = 0.0 if int(b["no"]) == 1 else round(total_fnd_perim * (max(1.0, math.sqrt(b["area_m2"])) / max(tot_w, 1e-6)), 3)
 
             # ① 給気室 connects ONLY to ② 熱源室 so outdoor+return air is conditioned before distribution!
             sup_room_op = {"from": 1, "to": 2, "width": 0.65, "height": 0.2, "ratio": 0.7}
             fnd_openings_spec: list[dict[str, Any]] = []
             seen_fp: set[tuple[int, int]] = set()
+            for u_ono, v_ono, w_cut in hs_cuts:
+                ua = orig_to_new.get(u_ono)
+                va = orig_to_new.get(v_ono)
+                if ua and va and ua != va and 1 not in (ua, va):
+                    key_c = (min(ua, va), max(ua, va))
+                    if key_c not in seen_fp:
+                        seen_fp.add(key_c)
+                        fnd_openings_spec.append({"from": ua, "to": va, "width": w_cut, "height": 0.2, "ratio": 0.8})
             for fo in fnd_src.get("openings") or []:
                 fa_no = orig_to_new.get(int(fo["fromZone"]))
                 tb_no = orig_to_new.get(int(fo["toZone"]))
@@ -586,23 +862,38 @@ def _build_baqool_crawlspace_blocks(
             }
             return crawl_blocks, fnd_openings_spec, sup_room_op, foundation_audit
 
-    # Synthesized fallback when no CAD foundation zones exist: ① 給気室, ② 熱源室, ③..⑤ 床下 (1 -> 2 only!)
-    bb_hs = ldk_room.bbox_mm
+    # Synthesized fallback when no CAD foundation zones exist: ① 910×910 給気室, ② localized ~6.8m² 熱源室, ③..⑤ 床下
+    hs_x0 = max(lbb[0], min(lbb[2] - 2730.0, hs_anchor[0] - 1365.0)) if (lbb[2] - lbb[0] > 2730.0) else lbb[0]
+    hs_y0 = max(lbb[1], min(lbb[3] - 2500.0, hs_anchor[1] - 1250.0)) if (lbb[3] - lbb[1] > 2500.0) else lbb[1]
+    bb_hs = [round(hs_x0, 1), round(hs_y0, 1), round(min(lbb[2], hs_x0 + 2730.0), 1), round(min(lbb[3], hs_y0 + 2500.0), 1)]
+    hs_area = round(max(4.5, min(7.8, (bb_hs[2] - bb_hs[0]) * (bb_hs[3] - bb_hs[1]) / 1e6)), 2)
     other_1f = [r for r in r1_rooms if r is not ldk_room and not _is_excl_1f(r)]
-    hs_area = max(10.0, round(ldk_room.area_m2 * 0.85, 2))
     crawl_blocks = [
         {"no": 1, "name": "給気室", "floor": "B", "zone_kind": "supply", "bbox": bb_sup_raw, "area_m2": sup_area_std, "perim_m": 0.0, "overlap_1f": []},
         {"no": 2, "name": "熱源室", "floor": "B", "zone_kind": "heat_source", "bbox": bb_hs, "area_m2": hs_area, "perim_m": 0.0, "overlap_1f": []},
     ]
     fnd_openings_spec = []
+    if ldk_room.area_m2 > hs_area + 2.5:
+        crawl_blocks.append({
+            "no": 3,
+            "name": "床下3",
+            "floor": "B",
+            "zone_kind": "crawlspace",
+            "bbox": list(lbb),
+            "area_m2": round(ldk_room.area_m2 - hs_area, 2),
+            "perim_m": 0.0,
+            "overlap_1f": [ldk_room.ref],
+        })
+        fnd_openings_spec.append({"from": 2, "to": 3, "width": 2.10, "height": 0.2, "ratio": 0.8})
     if other_1f:
+        start_no = len(crawl_blocks) + 1
         cx_mid = sum(r.centroid_mm[0] for r in other_1f) / len(other_1f)
         cy_mid = sum(r.centroid_mm[1] for r in other_1f) / len(other_1f)
         buckets: dict[int, list[RoomZone]] = {}
         for r in other_1f:
             q = (0 if r.centroid_mm[0] <= cx_mid else 1) + (0 if r.centroid_mm[1] <= cy_mid else 2)
             buckets.setdefault(q, []).append(r)
-        for b_idx, (_, grp) in enumerate(sorted(buckets.items())[:3], start=3):
+        for b_idx, (_, grp) in enumerate(sorted(buckets.items())[:2], start=start_no):
             crawl_blocks.append({
                 "no": b_idx,
                 "name": f"床下{b_idx}",
@@ -614,14 +905,13 @@ def _build_baqool_crawlspace_blocks(
                 "overlap_1f": [r.ref for r in grp],
             })
             fnd_openings_spec.append({"from": 2, "to": b_idx, "width": 2.10, "height": 0.2, "ratio": 0.8})
-    else:
-        crawl_blocks.append({"no": 3, "name": "床下3", "floor": "B", "zone_kind": "crawlspace", "bbox": bb_hs, "area_m2": 8.0, "perim_m": 0.0, "overlap_1f": []})
+    elif len(crawl_blocks) < 3:
+        crawl_blocks.append({"no": 3, "name": "床下3", "floor": "B", "zone_kind": "crawlspace", "bbox": list(lbb), "area_m2": 8.0, "perim_m": 0.0, "overlap_1f": []})
         fnd_openings_spec = [{"from": 2, "to": 3, "width": 2.40, "height": 0.2, "ratio": 0.8}]
 
-    tot_w = sum((0.20 if b["no"] == 1 else max(1.0, math.sqrt(b["area_m2"]))) for b in crawl_blocks)
+    tot_w = sum(max(1.0, math.sqrt(b["area_m2"])) for b in crawl_blocks if int(b["no"]) >= 2)
     for b in crawl_blocks:
-        wt = 0.20 if b["no"] == 1 else max(1.0, math.sqrt(b["area_m2"]))
-        b["perim_m"] = round(total_fnd_perim * (wt / max(tot_w, 1e-6)), 3)
+        b["perim_m"] = 0.0 if int(b["no"]) == 1 else round(total_fnd_perim * (max(1.0, math.sqrt(b["area_m2"])) / max(tot_w, 1e-6)), 3)
     sup_room_op = {"from": 1, "to": 2, "width": 0.65, "height": 0.2, "ratio": 0.7}
     foundation_audit = {
         "source": "preview_synthesized",
@@ -725,7 +1015,7 @@ def build_baqool_spec_from_ir(
     st2_meta = next((s for s in stories if s.get("id") == "2F"), None)
     cad_hints = scan_existing_baqool_annotations(building_ir, st1_meta, st2_meta)
     crawl_blocks, fnd_openings_spec, sup_room_op, foundation_audit = _build_baqool_crawlspace_blocks(
-        fnd_src, r1_rooms, ldk_room, stair_or_hall_1f, total_fnd_perim, cad_hints, has_2f=has_2f
+        fnd_src, r1_rooms, ldk_room, stair_or_hall_1f, total_fnd_perim, cad_hints, has_2f=has_2f, story_1f=st1_meta
     )
 
     # --- 2. Room Registry (`1..k = B`, `k+1.. = 1F/2F`) ---
@@ -775,6 +1065,9 @@ def build_baqool_spec_from_ir(
 
     heat_ext: dict[str, Any] = {}
     for b in crawl_blocks:
+        if int(b["no"]) == 1:
+            # ① 給気室 is insulated FP板 t=100mm chamber (`ext = None`, matching official koseki/shinkawa/sai)
+            continue
         heat_ext[str(b["no"])] = {
             "foundation": [b["perim_m"], 1.0],
             "sill": [b["perim_m"], sill_m],
