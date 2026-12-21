@@ -64,23 +64,24 @@ def _score_candidate(w_sub: dict[str, Any], c_sub: dict[str, Any] | None) -> flo
     s = float(w_sub["comfortScore"]) * 0.75 if c_sub else float(w_sub["comfortScore"])
     if c_sub:
         s += float(c_sub["comfortScore"]) * 0.25
-    # Reward window curtain effectiveness and penalize vertical stratification + short-circuit
-    s += float(w_sub["curtainFactor"]) * 6.0
+    # Prefer uniform horizontal 3-zone temperatures and low exit short-circuit
+    s -= float(w_sub.get("horizontalSpreadC", 0.0)) * 2.5
     s -= float(w_sub["shortCircuitPct"]) * 0.18
     return round(s, 2)
 
 
 def _reason_text(key: str, w_sub: dict[str, Any], door_w: dict[str, Any]) -> str:
-    d_perim = round(float(w_sub["perimeterTempC"]) - float(door_w["perimeterTempC"]), 1)
-    d_core = round(float(w_sub["coreLowerTempC"]) - float(door_w["coreLowerTempC"]), 1)
+    d_min = round(float(w_sub["horizontalMinTempC"]) - float(door_w["horizontalMinTempC"]), 2)
+    d_avg = round(float(w_sub["horizontalMeanTempC"]) - float(door_w["horizontalMeanTempC"]), 2)
+    spread = float(w_sub.get("horizontalSpreadC", 0.0))
     sc = w_sub["shortCircuitPct"]
     if key == "window_perimeter":
-        return f"窓際コールドドラフト相殺 (窓際{d_perim:+.1f}℃ / 居住域{d_core:+.1f}℃改善, SC={sc}%)"
+        return f"外皮側ゾーン補正 (最小{d_min:+.2f}℃ / 3分割平均{d_avg:+.2f}℃, 水平差{spread:.2f}℃, SC={sc}%)"
     if key == "far_corner_perimeter":
-        return f"対角外周設置・出口から十分離隔 (SC={sc}%, 窓際{d_perim:+.1f}℃改善)"
+        return f"対角外周設置・出口から十分離隔 (水平差{spread:.2f}℃, 最小{d_min:+.2f}℃, SC={sc}%)"
     if key == "room_center":
-        return f"室中央均等吹出・家具干渉回避バランス型 (SC={sc}%)"
-    return f"出入口至近のためショートサーキット過大 (SC={sc}%)"
+        return f"室中央均等吹出・水平3分割バランス型 (水平差{spread:.2f}℃, SC={sc}%)"
+    return f"出入口至近のためショートサーキット過大 (水平差{spread:.2f}℃, SC={sc}%)"
 
 
 def recommend_grilles(
@@ -317,7 +318,7 @@ def build_stage1_companion_ops(
         cr = c_rooms.get(r.ref)
         parts = []
         if wr:
-            parts.append(f"冬:{wr['coreLowerTempC']:.1f}℃(窓{wr['perimeterTempC']:.1f})")
+            parts.append(f"冬:{wr['coreLowerTempC']:.1f}℃(最小{wr['perimeterTempC']:.1f})")
         if cr:
             parts.append(f"夏:{cr['coreLowerTempC']:.1f}℃")
         if parts:

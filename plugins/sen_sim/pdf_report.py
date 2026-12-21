@@ -560,7 +560,7 @@ def _auto_build_notes_lines(
         r0 = recs["rooms"][0]
         dv = (r0.get("avoidNearDoor") or {}).get("deltaVsOptionA") or {}
         if dv:
-            lines.append(f"3）{r0['roomName']} 床ガラリA案は出入口近傍比で窓際 {dv.get('perimeterTempC', 0):+.2f}℃ 改善。")
+            lines.append(f"3）{r0['roomName']} 床ガラリA案は出入口近傍比で水平最小 {dv.get('perimeterTempC', 0):+.2f}℃ 改善。")
 
     if summer_res:
         lines.append(f"4）夏季冷房最大居住域温度: {summer_res.get('habitableMaxCoreC', '-')}℃（床下冷房結露ガード有効）。")
@@ -770,7 +770,7 @@ def _generate_pil_pdf(
             b_rect = _draw_text_badge(d1, lx, ly, label, f_bold, t_col, align="center", border_rgb=border_c, pad_x=6, pad_y=3)
             occ.rects.append(b_rect)
             # Small perimeter temp pill just below if space is clear
-            sub_lbl = f"(窓際 {t_perim:.1f}℃)"
+            sub_lbl = f"(最小 {t_perim:.1f}℃)"
             sw, sh = _text_size(d1, _safe_text(sub_lbl), f_cad)
             sx, sy, s_rect = occ.place_clear(lx, b_rect[3] + sh * 0.5 + 4.0, sw + 8, sh + 4, align="center", bounds=vp_bounds, radii=(0.0, 12.0, 22.0))
             if not any(occ._intersects(s_rect, pr, pad=1.0) for pr in occ.rects):
@@ -858,12 +858,12 @@ def _generate_pil_pdf(
     y += 172
     w_tot = f"{winter_res['totalLoadW']:+.0f}W (床下 {winter_res.get('underfloorTempC', '-')}℃)" if winter_res else "-"
     c_tot = f"{summer_res['totalLoadW']:+.0f}W" if summer_res else "-"
-    d2.text((58, y), _safe_text(f"2. 室温確認表 (冬季暖房・夏季冷房 2.5Dサブゾーン計算)   [暖房負荷: {w_tot}  |  冷房負荷: {c_tot}]"), fill=COLORS["black"], font=f_h2)
+    d2.text((58, y), _safe_text(f"2. 室温確認表 (冬季暖房・夏季冷房 水平3分割平均)   [暖房負荷: {w_tot}  |  冷房負荷: {c_tot}]"), fill=COLORS["black"], font=f_h2)
     y += 38
     w_by_ref = {r["ref"]: r for r in (winter_res or {}).get("rooms", [])}
     c_by_ref = {r["ref"]: r for r in (summer_res or {}).get("rooms", [])}
     cols_x = [72, 130, 385, 505, 675, 865, 1055, 1255, 1445, 1655, 1865, 2075]
-    headers = ["No", "室名 (階)", "面積m²", "種別", "冬 居住域", "冬 窓際", "上下差", "SC%", "夏 居住域", "夏 窓際", "快適点", "室別供給熱量(W)"]
+    headers = ["No", "室名 (階)", "面積m²", "種別", "冬 3分割平均", "冬 水平最小", "水平温度差", "SC%", "夏 3分割平均", "夏 水平最大", "快適点", "室別供給熱量(W)"]
     d2.rectangle([(58, y), (W - 58, y + 40)], fill=(236, 242, 249), outline=(140, 152, 168), width=1)
     for cx, htxt in zip(cols_x, headers):
         d2.text((cx, y + 9), _safe_text(htxt), fill=COLORS["black"], font=f_small)
@@ -882,7 +882,7 @@ def _generate_pil_pdf(
             r.zone_kind,
             f"{wr.get('coreLowerTempC', 0):.1f}℃" if wr else "-",
             f"{wr.get('perimeterTempC', 0):.1f}℃" if wr else "-",
-            f"{wr.get('verticalDeltaTC', 0):+.1f}℃" if wr else "-",
+            f"{wr.get('horizontalSpreadC', 0):.1f}℃" if wr else "-",
             f"{wr.get('shortCircuitPct', 0):.1f}%" if wr else "-",
             f"{cr.get('coreLowerTempC', 0):.1f}℃" if cr else "-",
             f"{cr.get('perimeterTempC', 0):.1f}℃" if cr else "-",
@@ -909,7 +909,7 @@ def _generate_pil_pdf(
                 ow = opt["winter"]
                 d2.text(
                     (92, ry),
-                    _safe_text(f"案{opt['option']} [{opt['label']}] xy=({opt['xy'][0]:.0f},{opt['xy'][1]:.0f}) -> 居住:{ow['coreLowerTempC']:.1f}℃  窓際:{ow['perimeterTempC']:.1f}℃  SC:{ow['shortCircuitPct']}%  Score:{opt['score']}"),
+                    _safe_text(f"案{opt['option']} [{opt['label']}] xy=({opt['xy'][0]:.0f},{opt['xy'][1]:.0f}) -> 3分割平均:{ow['coreLowerTempC']:.1f}℃  水平最小:{ow['perimeterTempC']:.1f}℃  SC:{ow['shortCircuitPct']}%  Score:{opt['score']}"),
                     fill=COLORS["slate"],
                     font=f_small,
                 )
@@ -920,7 +920,7 @@ def _generate_pil_pdf(
                 dv = av["deltaVsOptionA"]
                 d2.text(
                     (92, ry),
-                    _safe_text(f"× 非推奨 [出入口近傍] -> 居住:{aw['coreLowerTempC']:.1f}℃  窓際:{aw['perimeterTempC']:.1f}℃  (案A比: 居住{dv['coreLowerTempC']:+.2f}℃, 窓際{dv['perimeterTempC']:+.2f}℃)"),
+                    _safe_text(f"× 非推奨 [出入口近傍] -> 3分割平均:{aw['coreLowerTempC']:.1f}℃  水平最小:{aw['perimeterTempC']:.1f}℃  (案A比: 平均{dv['coreLowerTempC']:+.2f}℃, 最小{dv['perimeterTempC']:+.2f}℃)"),
                     fill=COLORS["red"],
                     font=f_small,
                 )

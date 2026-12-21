@@ -200,7 +200,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
                     "room": rrec.get("roomName") or rref,
                     "preferredXy": xy_local,
                     "spec": f"床ガラリ：城東テクノ {rrec.get('grilleSpec', 'YV-15079')}",
-                    "note": f"※{opt_letter}案 居住域{w_sub.get('coreLowerTempC', 21.0)}℃/窓際{w_sub.get('perimeterTempC', 20.0)}℃",
+                    "note": f"※{opt_letter}案 水平3分割平均{w_sub.get('horizontalMeanTempC', 21.0)}℃/最小{w_sub.get('horizontalMinTempC', 20.0)}℃",
                 })
             if comp_items:
                 compose_req = {

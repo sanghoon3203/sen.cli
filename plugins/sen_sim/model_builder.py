@@ -755,12 +755,6 @@ def build_baqool_spec_from_ir(
         if not cand.get("r1_room_ref"):
             best_b = max(warm_blocks, key=lambda b: _bbox_overlap_m2(b["bbox"], r2.bbox_mm))
             src_b = int(best_b["no"])
-        ext_chase_loss_on = bool(params.get("exteriorChaseHeatLoss", False))
-        chase_ua = (
-            round((float(cand["width_mm"]) / 1000.0) * ch1_m * u_wall, 4)
-            if (cand["touches_exterior"] and ext_chase_loss_on)
-            else 0.0
-        )
         throat_warning = (
             "外壁面ふかし壁は内断熱t50干渉によりD105→有効45mmとなる恐れあり。D120(有効60mm以上)を推奨(PPTX Slide 74)"
             if (cand["touches_exterior"] and float(cand["depth_mm"]) < 120.0)
@@ -777,7 +771,6 @@ def build_baqool_spec_from_ir(
             "pipe_deduction_m2": cand["pipe_deduction_m2"],
             "grille_type": "yv-15079",
             "loss_factor": cand["loss_factor"],
-            "chase_ua_wk": chase_ua,
             "room_ref": r2.ref,
             "room_name": r2.name,
             "hidden_zone": cand["hidden_zone"],
@@ -801,8 +794,6 @@ def build_baqool_spec_from_ir(
             "straightVertical": cand["straight_vertical"],
             "lossFactor": cand["loss_factor"],
             "touchesExterior": cand["touches_exterior"],
-            "chaseUaWK": chase_ua,
-            "chaseUaMode": "physical_opt_in" if (cand["touches_exterior"] and ext_chase_loss_on) else "excel_default_zero",
             "throatWarning": throat_warning,
             "at": cand["at"],
         })

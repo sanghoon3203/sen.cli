@@ -153,15 +153,23 @@ class TestSenSimPhysics(unittest.TestCase):
         win_sub = solve_room_subzones(ldk, 21.5, -8.6, ldk.window_pt_mm, 38.0, 25.5, "heating", model)
         door_sub = solve_room_subzones(ldk, 21.5, -8.6, ldk.exit_pt_mm, 38.0, 25.5, "heating", model)
 
-        self.assertGreater(
-            win_sub["perimeterTempC"] - door_sub["perimeterTempC"],
-            1.0,
-            f"Expected >= +1.0C Perimeter gain at window: win={win_sub}, door={door_sub}",
+        self.assertEqual(win_sub["subzoneModel"], "horizontal_3split")
+        self.assertEqual(len(win_sub["horizontalZoneTempsC"]), 3)
+        self.assertAlmostEqual(
+            win_sub["horizontalMeanTempC"],
+            sum(win_sub["horizontalZoneTempsC"]) / 3.0,
+            delta=0.02,
         )
+        self.assertEqual(win_sub["verticalDeltaTC"], 0.0)
         self.assertGreater(
-            win_sub["coreLowerTempC"] - door_sub["coreLowerTempC"],
-            0.5,
-            f"Expected >= +0.5C Core-Lower gain vs near-door short circuit: win={win_sub}, door={door_sub}",
+            win_sub["horizontalMinTempC"],
+            door_sub["horizontalMinTempC"],
+            f"Expected higher horizontal min temp near exterior wall: win={win_sub}, door={door_sub}",
+        )
+        self.assertLess(
+            win_sub["horizontalSpreadC"],
+            door_sub["horizontalSpreadC"],
+            f"Expected smaller horizontal spread near exterior wall: win={win_sub}, door={door_sub}",
         )
         self.assertLess(win_sub["shortCircuitPct"], door_sub["shortCircuitPct"])
         self.assertGreater(win_sub["comfortScore"], door_sub["comfortScore"])
@@ -172,7 +180,7 @@ class TestSenSimPhysics(unittest.TestCase):
         self.assertTrue(recs["rooms"])
         opts = recs["rooms"][0]["options"]
         self.assertEqual([o["option"] for o in opts], ["A", "B", "C"])
-        self.assertGreater(recs["rooms"][0]["avoidNearDoor"]["deltaVsOptionA"]["perimeterTempC"], 0.8)
+        self.assertGreater(recs["rooms"][0]["avoidNearDoor"]["deltaVsOptionA"]["perimeterTempC"], 0.0)
 
     def test_winter_heating_vs_summer_cooling_and_pdf(self) -> None:
         ir = _sample_building_ir()
@@ -229,7 +237,7 @@ class TestSenSimPhysics(unittest.TestCase):
             "schema": "sen-plugin-request/1",
             "iteration": 1,
             "building": ir,
-            "params": {"city": "東京", "mode": "both", "preview": True, "heatSourceTempC": 32.0},
+            "params": {"city": "東京", "mode": "both", "preview": True, "heatSourceTempC": 32.0, "auxCooling1FW": 2000.0},
         })
         w = ok_resp["results"]["heating"]
         c = ok_resp["results"]["cooling"]
@@ -517,8 +525,11 @@ class TestSenSimPhysics(unittest.TestCase):
         import copy
         ext_spec = copy.deepcopy(base_spec)
         ext_spec["openings"]["ducts"][0]["chase_ua_wk"] = 1.5
-        res_ext, _ = solve_house_spec(ext_spec)
-        self.assertLess(res_ext["rooms"][3]["temp"], res_adiab["rooms"][3]["temp"])
+        res_ext, meta_ext = solve_house_spec(ext_spec)
+        # Exterior chase heat-loss node removed to match original Excel (no extra node created)
+        self.assertEqual(meta_ext["total_nodes"], meta_ext["rooms"])
+        self.assertNotIn("chaseNode", meta_ext["duct_audit"][0])
+        self.assertEqual(res_ext["rooms"][3]["temp"], res_adiab["rooms"][3]["temp"])
 
         # D60 x 0.91m -> 0.91*0.06 - 0.0027 = 0.0519 < 0.08 -> FAIL
         small_spec = copy.deepcopy(base_spec)

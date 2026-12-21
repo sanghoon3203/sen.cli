@@ -173,7 +173,7 @@ def export_sen_sim_xlsx(
         ["Max温度差(冬)", (winter_res or {}).get("habitableSpreadC"), "℃", "基準 <= 3.5℃", "居室最大(冬)", (winter_res or {}).get("habitableMaxCoreC"), "居室最大(夏)", (summer_res or {}).get("habitableMaxCoreC")],
         ["設計確認ゲート", "PASS" if review_gate.get("passed") else "要確認", "", "; ".join(review_gate.get("reasons") or []) or "基準適合", "", "", "", ""],
         [],
-        ["室番号", "階", "室名", "種別", "面積(m2)", "冬 マクロ(℃)", "冬 居住域(℃)", "冬 窓際(℃)", "上下差(℃)", "ショートサーキット(%)", "夏 居住域(℃)", "夏 窓際(℃)", "暖房供給熱量(W)"],
+        ["室番号", "階", "室名", "種別", "面積(m2)", "冬 マクロ(℃)", "冬 3分割平均(℃)", "冬 水平最小(℃)", "水平温度差(℃)", "ショートサーキット(%)", "夏 3分割平均(℃)", "夏 水平最大(℃)", "暖房供給熱量(W)"],
     ]
     for idx, r in enumerate(model.rooms, start=1):
         wr = w_by_ref.get(r.ref, {})
@@ -187,7 +187,7 @@ def export_sen_sim_xlsx(
             wr.get("macroTempC") if wr else None,
             wr.get("coreLowerTempC") if wr else None,
             wr.get("perimeterTempC") if wr else None,
-            wr.get("verticalDeltaTC") if wr else None,
+            wr.get("horizontalSpreadC") if wr else None,
             wr.get("shortCircuitPct") if wr else None,
             cr.get("coreLowerTempC") if cr else None,
             cr.get("perimeterTempC") if cr else None,
@@ -280,7 +280,7 @@ def export_sen_sim_xlsx(
     s5_rows.append(["基礎・AC 3,640mm クリアランス & BFS 接続監査", "基礎方式", fa_aud.get("method", "-"), "全区画接続", conn_aud.get("allConnected", "-"), "孤立区画", str(conn_aud.get("isolatedZones", []))])
     s5_rows.append(["AC 3,640mm 前方障害なし", ac_aud.get("clearance3640Ok", True), "障害距離(mm)", ac_aud.get("clearDistMm", 3640), "ショートサーキットリスク", ac_aud.get("shortCircuitRisk", False)])
     s5_rows.append([])
-    s5_rows.append(["ふかし壁 / PS 対象室", "種別/コード", "幅(mm)×奥行(mm)", "純有効面積A_net(m2)", "0.08m2基準", "隠蔽優先区分 / 経路", "熱損失UA(W/K)"])
+    s5_rows.append(["ふかし壁 / PS 対象室", "種別/コード", "幅(mm)×奥行(mm)", "純有効面積A_net(m2)", "0.08m2基準", "隠蔽優先区分 / 経路", "外壁側D120確認"])
     for ch in (winter_res or {}).get("chaseAudit") or []:
         s5_rows.append([
             ch.get("toRoomName", ""),
@@ -289,7 +289,7 @@ def export_sen_sim_xlsx(
             round(float(ch.get("netAreaM2", 0.0)), 4),
             "PASS" if ch.get("pass008") else "FAIL (<0.08)",
             f"{ch.get('hiddenZone', '-')} / {'直上直下(r=0.7)' if ch.get('straightVertical') else '横引折曲(r=0.5)'}",
-            ch.get("chaseUaWK", 0.0),
+            ch.get("throatWarning") or "OK",
         ])
     g = (winter_res or {}).get("heatSourceGuidance")
     if g:

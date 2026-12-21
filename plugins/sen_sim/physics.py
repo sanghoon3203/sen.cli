@@ -6,9 +6,10 @@ Couples:
 2. Macro zone energy balance with exact envelope-to-room UA reconciliation, underfloor
    thermostat control targeting 1F habitable comfort, summer shading & open-circulation
    coupling, SHF sensible capacity clamp, and BAQOOL underfloor cooling condensation guard.
-3. Strictly energy-conserving per-room 2.5D Sub-Zone decomposition (`Perimeter`, `Core-Lower`,
-   `Core-Upper`) driven by actual `床ガラリ` (x, y) coordinates: exit short-circuit
-   alpha_sc(d_exit) and window cold-downdraft thermal curtain beta_curtain(d_win).
+3. Strictly energy-conserving per-room horizontal 3-zone equal spatial split (`西/中央/東`
+   or `南/中央/北`, area `A/3` each) with symmetric adjacent mixing (`0 <-> 1 <-> 2`) and
+   arithmetic-mean reporting (`(T0 + T1 + T2) / 3`). Driven by actual `床ガラリ` (x, y)
+   coordinates and exit short-circuit fraction `alpha_sc(d_exit)`.
 """
 from __future__ import annotations
 
@@ -861,98 +862,164 @@ def solve_room_subzones(
     model: BuildingModel,
     solar_shading: float | None = None,
 ) -> dict[str, Any]:
-    """Solve strictly energy-conserving 3-node 2.5D Sub-Zone balance (`Perimeter`, `Core-Lower`, `Core-Upper`)."""
+    """Solve strictly energy-conserving horizontal 3-zone equal spatial split + arithmetic mean."""
+    x0, y0, x1, y1 = float(room.bbox_mm[0]), float(room.bbox_mm[1]), float(room.bbox_mm[2]), float(room.bbox_mm[3])
+    dx = max(1.0, x1 - x0)
+    dy = max(1.0, y1 - y0)
+    cx = (x0 + x1) * 0.5
+    cy = (y0 + y1) * 0.5
+    aspect = max(dx, dy) / min(dx, dy)
+
+    win_exit_dx = abs(room.window_pt_mm[0] - room.exit_pt_mm[0])
+    win_exit_dy = abs(room.window_pt_mm[1] - room.exit_pt_mm[1])
+    if aspect <= 1.65 and win_exit_dy > win_exit_dx + 100.0:
+        split_axis = "Y"
+    elif aspect <= 1.65 and win_exit_dx > win_exit_dy + 100.0:
+        split_axis = "X"
+    else:
+        split_axis = "X" if dx >= dy else "Y"
+
+    if split_axis == "X":
+        labels = ["西", "中央", "東"]
+        span_m = dx / 1000.0
+        cross_w_m = dy / 1000.0
+        centers = [(x0 + dx / 6.0, cy), (x0 + dx * 0.5, cy), (x0 + 5.0 * dx / 6.0, cy)]
+        band0_oris = {"W", "NW", "SW"}
+        band2_oris = {"E", "NE", "SE"}
+    else:
+        labels = ["南", "中央", "北"]
+        span_m = dy / 1000.0
+        cross_w_m = dx / 1000.0
+        centers = [(cx, y0 + dy / 6.0), (cx, y0 + dy * 0.5), (cx, y0 + 5.0 * dy / 6.0)]
+        band0_oris = {"S", "SE", "SW"}
+        band2_oris = {"N", "NE", "NW"}
+
     d_exit_m = _dist(grille_xy_mm, room.exit_pt_mm) / 1000.0
     d_win_m = _dist(grille_xy_mm, room.window_pt_mm) / 1000.0
-
     has_active_supply = supply_air_m3h > 1.0 or (room.story == "1F" and model.has_underfloor)
     if has_active_supply:
-        alpha_sc = min(0.56, max(0.04, 0.56 * math.exp(-d_exit_m / 1.15)))
+        alpha_sc = min(0.55, max(0.05, 0.55 * math.exp(-d_exit_m / 1.15)))
     else:
         alpha_sc = 0.12
 
-    beta_curtain = math.exp(-d_win_m / 1.15) if room.has_exterior else 0.0
-
-    # Partition macro envelope UA exactly so ua_p + ua_l + ua_u == room.ua_out_wk
+    # Partition macro envelope UA strictly so sum(ua_i) == ua_tot
     ua_tot = max(room.ua_out_wk, 0.0)
     ua_roof = min(ua_tot, room.roof_m2 * model.u_roof)
     ua_wall_win = max(0.0, ua_tot - ua_roof)
-    ua_p = 0.72 * ua_wall_win + 0.30 * ua_roof
-    ua_l = 0.14 * ua_wall_win
-    ua_u = 0.14 * ua_wall_win + 0.70 * ua_roof
 
+    dir_w = [0.0, 0.0, 0.0]
+    for ori, area in (room.ext_wall_m2_by_ori or {}).items():
+        w = max(0.0, float(area)) * max(model.u_wall, 0.05)
+        if ori in band0_oris:
+            dir_w[0] += w
+        elif ori in band2_oris:
+            dir_w[2] += w
+        else:
+            dir_w[0] += w / 3.0
+            dir_w[1] += w / 3.0
+            dir_w[2] += w / 3.0
+    for ori, area in (room.win_m2_by_ori or {}).items():
+        w = max(0.0, float(area)) * max(model.u_win, 0.2)
+        if ori in band0_oris:
+            dir_w[0] += w
+        elif ori in band2_oris:
+            dir_w[2] += w
+        else:
+            dir_w[0] += w / 3.0
+            dir_w[1] += w / 3.0
+            dir_w[2] += w / 3.0
+    dw_sum = sum(dir_w)
+    if dw_sum > 1e-9:
+        env_frac = [v / dw_sum for v in dir_w]
+    else:
+        env_frac = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+
+    ua_band = [ua_roof / 3.0 + ua_wall_win * env_frac[i] for i in range(3)]
     ua_gnd = max(room.ua_gnd_wk, 0.0)
-    ua_gnd_p, ua_gnd_l, ua_gnd_u = 0.25 * ua_gnd, 0.75 * ua_gnd, 0.0
+    ua_gnd_band = [ua_gnd / 3.0] * 3
+
+    # Distribute solar gain by directional window exposure (fallback 1/3 each)
+    sol_w = [0.0, 0.0, 0.0]
+    for ori, area in (room.win_m2_by_ori or {}).items():
+        w = max(0.0, float(area)) * SOLAR_PEAK_W_M2.get(ori, 200.0)
+        if ori in band0_oris:
+            sol_w[0] += w
+        elif ori in band2_oris:
+            sol_w[2] += w
+        else:
+            sol_w[0] += w / 3.0
+            sol_w[1] += w / 3.0
+            sol_w[2] += w / 3.0
+    sw_sum = sum(sol_w)
+    sol_frac = [v / sw_sum for v in sol_w] if sw_sum > 1e-9 else [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
 
     T_g = 13.0 if mode == "heating" else 22.0
     q_gain = room.internal_gain_w
     shading = float(solar_shading) if solar_shading is not None else (0.45 if mode == "cooling" else 0.12)
     q_sol = room.solar_win_w_factor * shading
 
-    # Exact net thermal supply entering this room from macro network (HVAC + grilles + adjacent flows)
+    # Exact net thermal supply entering this room from macro network
     q_net_supply = ua_tot * (macro_temp_c - outdoor_temp_c) + ua_gnd * (macro_temp_c - T_g) - q_sol - q_gain
 
-    # Grille-position-driven supply targeting across Perimeter, Core-Lower, Core-Upper (sum == 1.0)
-    w_curtain = (0.20 + 0.35 * beta_curtain) if room.has_exterior else 0.15
-    f_u = alpha_sc
-    f_p = (1.0 - alpha_sc) * w_curtain
-    f_l = (1.0 - alpha_sc) * (1.0 - w_curtain)
+    # Horizontal supply distribution from floor grille distance + exit short-circuit fraction (sum == 1.0)
+    L_band = max(0.7, span_m / 3.0)
+    raw_sup = [math.exp(-(_dist(grille_xy_mm, centers[i]) / 1000.0) / L_band) for i in range(3)]
+    rs_sum = sum(raw_sup)
+    w_sup = [v / rs_sum for v in raw_sup] if rs_sum > 1e-9 else [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+    exit_idx = min(range(3), key=lambda i: _dist(room.exit_pt_mm, centers[i]))
+    f_sup = [(1.0 - alpha_sc) * w_sup[i] + (alpha_sc if i == exit_idx else 0.0) for i in range(3)]
 
-    # Zero-sum downdraft / thermal-stratification dipole (dq_p + dq_l + dq_u == 0.0)
-    if mode == "heating":
-        dt_env = max(12.0, macro_temp_c - outdoor_temp_c)
-        q_dipole = 0.52 * room.area_m2 * dt_env * (0.30 + 0.70 * alpha_sc) * (1.0 - 0.55 * beta_curtain)
-        dq_p, dq_l, dq_u = -0.48 * q_dipole, -0.52 * q_dipole, +1.00 * q_dipole
-    else:
-        dt_env = max(6.0, outdoor_temp_c - macro_temp_c)
-        q_dipole = 0.28 * room.area_m2 * dt_env * (0.30 + 0.70 * alpha_sc) * (1.0 - 0.45 * beta_curtain)
-        dq_p, dq_l, dq_u = +0.55 * q_dipole, +0.20 * q_dipole, -0.75 * q_dipole
+    # Equal macro enthalpy coupling and symmetric tridiagonal horizontal mixing (`0 <-> 1 <-> 2`)
+    g_i = max(14.0, room.area_m2 * 1.35) / 3.0
+    k_adj = max(2.0 * cross_w_m * room.ch_m, 5.0)
 
-    # Return/inter-zone enthalpy coupling summing to g_macro
-    g_macro = max(14.0, room.area_m2 * 1.35)
-    g_p, g_l, g_u = 0.15 * g_macro, 0.40 * g_macro, 0.45 * g_macro
-
-    # Symmetric internal mixing conductances [W/K]
-    k_pc = max(2.2 * room.area_m2, 8.0) * (1.0 + 0.35 * beta_curtain)
-    k_pu = max(1.1 * room.area_m2, 4.0)
-    k_lu = max(1.5 * room.area_m2, 6.0)
-
+    d0 = ua_band[0] + ua_gnd_band[0] + g_i + k_adj
+    d1 = ua_band[1] + ua_gnd_band[1] + g_i + 2.0 * k_adj
+    d2 = ua_band[2] + ua_gnd_band[2] + g_i + k_adj
     A = [
-        [-(ua_p + ua_gnd_p + g_p + k_pc + k_pu), k_pc, k_pu],
-        [k_pc, -(ua_l + ua_gnd_l + g_l + k_pc + k_lu), k_lu],
-        [k_pu, k_lu, -(ua_u + ua_gnd_u + g_u + k_pu + k_lu)],
+        [-d0, k_adj, 0.0],
+        [k_adj, -d1, k_adj],
+        [0.0, k_adj, -d2],
     ]
     b = [
-        -(ua_p * outdoor_temp_c + ua_gnd_p * T_g + g_p * macro_temp_c + 0.70 * q_sol + 0.15 * q_gain + f_p * q_net_supply + dq_p),
-        -(ua_l * outdoor_temp_c + ua_gnd_l * T_g + g_l * macro_temp_c + 0.20 * q_sol + 0.65 * q_gain + f_l * q_net_supply + dq_l),
-        -(ua_u * outdoor_temp_c + ua_gnd_u * T_g + g_u * macro_temp_c + 0.10 * q_sol + 0.20 * q_gain + f_u * q_net_supply + dq_u),
+        -(ua_band[i] * outdoor_temp_c + ua_gnd_band[i] * T_g + g_i * macro_temp_c + sol_frac[i] * q_sol + (q_gain / 3.0) + f_sup[i] * q_net_supply)
+        for i in range(3)
     ]
-    t_p, t_l, t_u = _solve_linear(A, b)
+    t0, t1, t2 = _solve_linear(A, b)
+    ts = (t0, t1, t2)
+    t_avg = (t0 + t1 + t2) / 3.0
+    t_min = min(ts)
+    t_max = max(ts)
+    horiz_dt = t_max - t_min
 
-    # Energy conservation residual weight check: sum w_z*(T_z - T_macro) must equal 0
-    w_p = ua_p + ua_gnd_p + g_p
-    w_l = ua_l + ua_gnd_l + g_l
-    w_u = ua_u + ua_gnd_u + g_u
-    residual_w = w_p * (t_p - macro_temp_c) + w_l * (t_l - macro_temp_c) + w_u * (t_u - macro_temp_c)
+    # Energy conservation residual weight check: sum w_i * (T_i - T_macro) == 0
+    residual_w = sum((ua_band[i] + ua_gnd_band[i] + g_i) * (ts[i] - macro_temp_c) for i in range(3))
 
-    vert_dt = abs(t_u - t_l)
-    cold_draft = max(0.0, t_l - t_p) if mode == "heating" else max(0.0, t_p - t_l)
+    cold_draft = max(0.0, t_avg - t_min) if mode == "heating" else max(0.0, t_max - t_avg)
     if mode == "heating":
-        pen_target = abs(22.0 - t_l) * 10.0 + max(0.0, 20.0 - t_p) * 8.0 + vert_dt * 4.5 + alpha_sc * 22.0
+        pen_target = abs(22.0 - t_avg) * 10.0 + max(0.0, 20.0 - t_min) * 8.0 + horiz_dt * 6.0 + alpha_sc * 22.0
     else:
-        pen_target = max(0.0, t_l - 26.5) * 10.0 + max(0.0, t_p - 28.0) * 6.0 + vert_dt * 3.0 + alpha_sc * 18.0
+        pen_target = max(0.0, t_avg - 26.5) * 10.0 + max(0.0, t_max - 28.0) * 6.0 + horiz_dt * 4.5 + alpha_sc * 18.0
     score = round(max(0.0, min(100.0, 100.0 - pen_target)), 1)
 
     return {
+        "subzoneModel": "horizontal_3split",
+        "splitAxis": split_axis,
+        "horizontalZoneLabels": labels,
+        "horizontalZoneTempsC": [round(t0, 2), round(t1, 2), round(t2, 2)],
+        "horizontalMeanTempC": round(t_avg, 2),
+        "horizontalMinTempC": round(t_min, 2),
+        "horizontalMaxTempC": round(t_max, 2),
+        "horizontalSpreadC": round(horiz_dt, 2),
         "grilleXY": [round(grille_xy_mm[0], 1), round(grille_xy_mm[1], 1)],
         "dExitM": round(d_exit_m, 2),
         "dWindowM": round(d_win_m, 2),
         "shortCircuitPct": round(alpha_sc * 100.0, 1),
-        "curtainFactor": round(beta_curtain, 3),
-        "perimeterTempC": round(t_p, 2),
-        "coreLowerTempC": round(t_l, 2),
-        "coreUpperTempC": round(t_u, 2),
-        "verticalDeltaTC": round(t_u - t_l, 2),
+        "curtainFactor": round(1.0 / (1.0 + horiz_dt), 3),
+        "perimeterTempC": round(t_min if mode == "heating" else t_max, 2),
+        "coreLowerTempC": round(t_avg, 2),
+        "coreUpperTempC": round(t_max if mode == "heating" else t_min, 2),
+        "verticalDeltaTC": 0.0,
         "coldDraftC": round(cold_draft, 2),
         "netSupplyW": round(q_net_supply, 1),
         "conservationResidualW": round(residual_w, 6),
