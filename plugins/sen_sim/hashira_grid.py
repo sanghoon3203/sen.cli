@@ -413,56 +413,57 @@ def build_hashira_grid_zoning(
                 if best_ref is not None and (raw_best / ca) >= 0.18:
                     cell_owner[(ix, iy)] = best_ref
 
-        # On 2F, unconditionally claim stairwell & corridor cells into `2F 階段・ホール` (gap-free 2F hall!)
-        if is_upper_story and hall_ref is not None and cell_owner:
-            # Compute 2F structural column envelope per X-slice & Y-slice to avoid bleeding onto 1F lower roofs (下屋)
-            col_pts_2f = [
+        # 4-Ray + Column-Wall Interior Enclosure Flood (BOTH 1F and 2F!):
+        # Fills interior stairwells, hallways, and mechanical alcoves (e.g. エコキュート, 階段下収納, PS)
+        # flush with the building's exterior column wall while NEVER bleeding into exterior porches or 下屋 notches.
+        if cell_owner:
+            col_pts_st = [
                 (float(c["at"][0]), float(c["at"][1]))
                 for c in ((st_meta.get("columns") or []) if st_meta else [])
                 if len(c.get("at") or []) >= 2
             ]
-            # 1. Assign any unassigned cell inside the 2F outer bbox that overlaps a 1F/2F stair bbox or 2F DN/ホール text
-            f2_ix0 = min(c[0] for c in cell_owner)
-            f2_ix1 = max(c[0] for c in cell_owner)
-            f2_iy0 = min(c[1] for c in cell_owner)
-            f2_iy1 = max(c[1] for c in cell_owner)
-            for ix in range(f2_ix0, f2_ix1 + 1):
-                for iy in range(f2_iy0, f2_iy1 + 1):
-                    if (ix, iy) in cell_owner:
-                        continue
-                    cbb = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
-                    ca = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]) / 1e6)
-                    if any(_bbox_ov_m2(cbb, eb) / ca >= 0.45 for eb in excl_bbs):
-                        continue
-                    hit_stair = any(_bbox_ov_m2(cbb, sb) / ca >= 0.22 for sb in (stair_bbs or []))
-                    hit_hpt = any(cbb[0] - 120.0 <= px <= cbb[2] + 120.0 and cbb[1] - 120.0 <= py <= cbb[3] + 120.0 for px, py in (hall_points or []))
-                    if hit_stair or hit_hpt:
-                        cell_owner[(ix, iy)] = hall_ref
+            f_ix0 = min(c[0] for c in cell_owner)
+            f_ix1 = max(c[0] for c in cell_owner)
+            f_iy0 = min(c[1] for c in cell_owner)
+            f_iy1 = max(c[1] for c in cell_owner)
 
-            # 2. 4-Ray Interior Enclosure Flood on 2F:
-            #    Any unassigned cell bounded left & right by 2F rooms AND bounded vertically (both up & down, OR
-            #    one vertical side hits a 2F room while the opposite edge has 2F structural columns — never a 下屋 notch!)
-            #    is part of the 2F stairwell/hall interior and filled into `2F 階段・ホール`.
-            def _has_col_on_edge(x_a: float, x_b: float, y_line: float) -> bool:
-                return any(x_a - 220.0 <= cx <= x_b + 220.0 and abs(cy - y_line) <= 220.0 for cx, cy in col_pts_2f)
-
-            def _has_col_on_vert(x_line: float, y_a: float, y_b: float) -> bool:
-                return any(abs(cx - x_line) <= 220.0 and y_a - 220.0 <= cy <= y_b + 220.0 for cx, cy in col_pts_2f)
-
-            for _ in range(6):
-                added_2f: dict[tuple[int, int], str] = {}
-                for ix in range(f2_ix0, f2_ix1 + 1):
-                    for iy in range(f2_iy0, f2_iy1 + 1):
+            # On 2F, first unconditionally claim stair & DN/ホール cells into `2F 階段・ホール`
+            if is_upper_story and hall_ref is not None:
+                for ix in range(f_ix0, f_ix1 + 1):
+                    for iy in range(f_iy0, f_iy1 + 1):
                         if (ix, iy) in cell_owner:
                             continue
                         cbb = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
                         ca = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]) / 1e6)
                         if any(_bbox_ov_m2(cbb, eb) / ca >= 0.45 for eb in excl_bbs):
                             continue
-                        has_l = any((kx, iy) in cell_owner for kx in range(f2_ix0, ix))
-                        has_r = any((kx, iy) in cell_owner for kx in range(ix + 1, f2_ix1 + 1))
-                        has_d = any((ix, ky) in cell_owner for ky in range(f2_iy0, iy))
-                        has_u = any((ix, ky) in cell_owner for ky in range(iy + 1, f2_iy1 + 1))
+                        hit_stair = any(_bbox_ov_m2(cbb, sb) / ca >= 0.22 for sb in (stair_bbs or []))
+                        hit_hpt = any(cbb[0] - 120.0 <= px <= cbb[2] + 120.0 and cbb[1] - 120.0 <= py <= cbb[3] + 120.0 for px, py in (hall_points or []))
+                        if hit_stair or hit_hpt:
+                            cell_owner[(ix, iy)] = hall_ref
+
+            def _has_col_on_edge(x_a: float, x_b: float, y_line: float) -> bool:
+                return any(x_a - 240.0 <= cx <= x_b + 240.0 and abs(cy - y_line) <= 240.0 for cx, cy in col_pts_st)
+
+            def _has_col_on_vert(x_line: float, y_a: float, y_b: float) -> bool:
+                return any(abs(cx - x_line) <= 240.0 and y_a - 240.0 <= cy <= y_b + 240.0 for cx, cy in col_pts_st)
+
+            enclosed_pocket: set[tuple[int, int]] = set()
+            for _ in range(6):
+                newly_found: set[tuple[int, int]] = set()
+                active = set(cell_owner.keys()) | enclosed_pocket
+                for ix in range(f_ix0, f_ix1 + 1):
+                    for iy in range(f_iy0, f_iy1 + 1):
+                        if (ix, iy) in active:
+                            continue
+                        cbb = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
+                        ca = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]) / 1e6)
+                        if any(_bbox_ov_m2(cbb, eb) / ca >= 0.45 for eb in excl_bbs):
+                            continue
+                        has_l = any((kx, iy) in active for kx in range(f_ix0, ix))
+                        has_r = any((kx, iy) in active for kx in range(ix + 1, f_ix1 + 1))
+                        has_d = any((ix, ky) in active for ky in range(f_iy0, iy))
+                        has_u = any((ix, ky) in active for ky in range(iy + 1, f_iy1 + 1))
                         horiz_ok = (has_l and has_r) or (
                             (has_l and _has_col_on_vert(xs[ix + 1], ys[iy], ys[iy + 1]))
                             or (has_r and _has_col_on_vert(xs[ix], ys[iy], ys[iy + 1]))
@@ -471,21 +472,43 @@ def build_hashira_grid_zoning(
                             (has_d and _has_col_on_edge(xs[ix], xs[ix + 1], ys[iy + 1]))
                             or (has_u and _has_col_on_edge(xs[ix], xs[ix + 1], ys[iy]))
                         )
-                        # Require at least 3 of 4 rays enclosed (or 2 opposite + column wall on 3rd side) and touching an assigned cell
-                        adj_owners = [cell_owner[nb] for nb in ((ix - 1, iy), (ix + 1, iy), (ix, iy - 1), (ix, iy + 1)) if nb in cell_owner]
-                        if not adj_owners:
+                        if not any(nb in active for nb in ((ix - 1, iy), (ix + 1, iy), (ix, iy - 1), (ix, iy + 1))):
                             continue
                         if (has_l and has_r and vert_ok) or (has_d and has_u and horiz_ok):
-                            # Prefer assigning interior stairwell/corridor voids to `2F 階段・ホール` whenever hall touches it
-                            if hall_ref in adj_owners:
-                                added_2f[(ix, iy)] = hall_ref
-                            elif len(set(adj_owners)) >= 2:
-                                added_2f[(ix, iy)] = hall_ref
-                            else:
-                                added_2f[(ix, iy)] = adj_owners[0]
-                if not added_2f:
+                            newly_found.add((ix, iy))
+                if not newly_found:
                     break
-                cell_owner.update(added_2f)
+                enclosed_pocket |= newly_found
+
+            if enclosed_pocket:
+                wet_refs = {
+                    rz.ref for rz in rooms
+                    if any(k in rz.name for k in ("浴室", "脱衣", "ユーティ", "ランドリー", "洗面", "家事"))
+                }
+                for comp in _connected_components(enclosed_pocket):
+                    edge_votes: dict[str, float] = defaultdict(float)
+                    for ix, iy in comp:
+                        for nb, el in (
+                            ((ix - 1, iy), ys[iy + 1] - ys[iy]),
+                            ((ix + 1, iy), ys[iy + 1] - ys[iy]),
+                            ((ix, iy - 1), xs[ix + 1] - xs[ix]),
+                            ((ix, iy + 1), xs[ix + 1] - xs[ix]),
+                        ):
+                            if nb in cell_owner:
+                                edge_votes[cell_owner[nb]] += el
+                    if not edge_votes:
+                        continue
+                    if is_upper_story and hall_ref is not None and (hall_ref in edge_votes or len(edge_votes) >= 2):
+                        chosen = hall_ref
+                    else:
+                        # Assign the entire contiguous alcove (e.g. エコキュート / 階段下収納) to ONE clean adjacent room
+                        # so 455mm half-module lines never slice a mechanical closet into jagged steps.
+                        chosen = max(
+                            edge_votes.items(),
+                            key=lambda kv: kv[1] * (0.15 if kv[0] in toilet_refs else (1.12 if kv[0] in wet_refs else 1.0)),
+                        )[0]
+                    for c in comp:
+                        cell_owner[c] = chosen
 
         # Fill enclosed interior voids (wall-thickness slits, stair cores, hidden chases surrounded on >=3 sides or opposite sides)
         for _ in range(3):
@@ -756,6 +779,19 @@ def build_hashira_grid_zoning(
     )
     sup_cell = sup_cands[0]
     sup_cells = {sup_cell}
+    # Ensure ① 給気室 is at least ~0.83 m² (910x910 FP板): if a 455mm half-module cell is < 0.70 m², pair 1 adjacent cell
+    if _cells_area_m2(sup_cells, xs, ys) < 0.70:
+        adj_sup = [
+            nb for nb in ((sup_cell[0] + 1, sup_cell[1]), (sup_cell[0] - 1, sup_cell[1]), (sup_cell[0], sup_cell[1] + 1), (sup_cell[0], sup_cell[1] - 1))
+            if nb in crawl_pool and len(_connected_components(crawl_pool - (sup_cells | {nb}))) == 1
+        ]
+        if adj_sup:
+            pair_c = min(
+                adj_sup,
+                key=lambda nb: abs(_cells_area_m2(sup_cells | {nb}, xs, ys) - 0.83) * 1000.0 + _crawl_choke_penalty(nb) * 0.2,
+            )
+            if _cells_area_m2(sup_cells | {pair_c}, xs, ys) <= 1.9:
+                sup_cells.add(pair_c)
     rem_crawl = crawl_pool - sup_cells
 
     # 4. Grow `② 熱源室` as a clean 柱芯 rectangle (24% ~ 38% of crawlspace, ~12 ~ 24 m²) around `ac_anchor`
