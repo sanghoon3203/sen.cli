@@ -1,28 +1,22 @@
 ---
 name: baqool-pro
-description: BAQOOL ventilation/heating/cooling plot drafting and strict thermal simulation workflow using official legend standards, foundation footing-opening plots, and harsh-condition verification. Use when creating BAQOOL plot drawings, reviewing 1F/2F/foundation layouts, or running sen_sim v2 simulations.
+description: BAQOOL passive ventilation/heating/cooling plot drafting, polygon block zoning (ブロック付け), crawlspace layout, bold-border SIM PDF rendering, and strict coupled thermal simulation workflow. Use when drafting BAQOOL plots, auditing 1F/2F/foundation block zoning, running sen_sim v2 simulations, or verifying deliverables.
 ---
 
-# BAQOOL pro workflow
+# BAQOOL Pro Skillbook
 
-Read `plugins/sen_sim/data/baqool_standards.json` before drafting or simulating. That file holds the 4 legend profiles, allowed grille models, mandatory capacities, symbol colors, and exclusions. Do not copy rules from memory.
+Read `plugins/sen_sim/data/baqool_standards.json` before drafting or simulating. That file is the single source of truth for the 4 legend profiles, allowed grille models, mandatory capacities, symbol colors, and exclusions. Never rely on memory for numerical limits.
 
-## Hard rules
+## Non-Negotiable Core Rules
 
-1. Protect originals. Never modify customer source drawings, `simul full auto/`, or Google Drive files. Write all customer outputs under a gitignored workspace folder.
-2. Pick the matching legend profile from `baqool_standards.json` (`floor_radiator_2f`, `floor_radiator_1f`, `floor_ac_2f`, `floor_ac_1f`). Draw only that profile's symbols and colors.
-3. Floor grilles: use `YV-15079` (solid red bar) and `YV-7560` (hollow red bar) only. Never use `YV-7530`, `YV-9027`, or `90x274`. Never place grilles in `玄関`, `土間`, `ポーチ`, `バルコニー`, `ベランダ`, `浴室`, `UB`, or any `外気に接する床`. Place grilles strictly inside the heated room floor, 50 mm off the wall. Include `1F トイレ` (`YV-7560`, min 1, PPTX Slide 75) and `2F` habitable rooms (`YV-15079` / `YV-7560`, aligned with `1F` chases and clear of `外気に接する床`).
-4. Inspection hatches: place `床下点検口 600角` (green X) directly in front of the `床下暖房用エアコン`. Do not draw utility-room `床点`. Do not draw `天井点検口`.
-5. Underfloor AC: specify `三菱製・寒冷地用・定格暖房能力6.0kW以上・ワイヤードリモコン・床下完全隠蔽`. Keep `>= 3,640 mm` clear throw across crawlspace footings. Forbid underfloor cooling and dry mode.
-6. Return air and `1F` supply (2-story): place `リタンガラリ 600角` (red diagonal hatch, `>= 1,800 cm²`) under the stair start (`1〜4段蹴込板オープン`, `>= 1,500 cm²`). Place paired `給気口 150Φ×2` (`KS-8680AWG`, `>= 2.0 m` from kitchen/bath exhaust) on a **`1F` exterior wall** (never `2F`), wrap the return chamber + corridor channel with cyan-teal `FP板 t=100mm` (`給気室`), and draw the blue double-line `(仮)床下ダクト経路` from `1F` `給気口` into `リタンガラリ`.
-7. Vertical chases: ensure `>= 0.08 m²` net interior area excluding 45 mm framing studs and pipes (`105 mm` depth for interior 軸組, **`120 mm` depth on exterior walls** to keep `>= 60 mm` throat past `t=50` interior foundation insulation per PPTX Slide 74, `89 mm` for 2×4, minimum `60 mm`). Do NOT add an exterior chase heat-loss node (removed to match the original Excel and avoid double-counting exterior wall UA). Triangular `PS` dual-use is valid when labeled with the exact `pipeSpaceNote` from `baqool_standards.json`. Add the red firestop warning box at 1F↔2F openings and the beam-clearance warning box (`100 mm`) on 2F.
-   Room subzones: divide each room horizontally into 3 equal-area (`A/3`) plan bands (`西/中央/東` or `南/中央/北`) with adjacent mixing (`0↔1↔2`) and report the arithmetic mean `(T0 + T1 + T2) / 3` (no window-sliver or upper/lower split).
-8. 2F cooling, exhaust, and `高気密パイプファン`: place `冷房メイン用エアコン` in `2Fホール` (`>= 2.8 kW` Hokkaido/Tohoku, `>= 4.0 kW` elsewhere). Place two `VB-GE150P` exhaust grilles in front of it with green exhaust duct arrows extending outside the exterior wall. Stack them vertically when corridor width `< 1,850 mm` (snow-duct clearance). Place at least one `高気密パイプファン` per floor (never in `トイレ`/`UB`). Mark 2F floor over `ポーチ`/`テラス`/exterior overhang (or uninsulated `玄関` strip) with blue-hatched `外気に接する床 (床ガラリ設置不可範囲)`. Emit `1F冷房AC (2.0 kW以上)` for hall-stair LDKs, LDK `>= 25 m²`, or `>= 132 m²` (`40坪`).
-9. Authentic CAD sheet layout (zero slop): render full-bleed A3 `1:50` CAD plans with NO right dashboard sidebar, NO fake zone badges (`①給気室`, `②熱源室`), NO arbitrary code tags (`G1-1`), and NO inside-room pill clutter. Use compact bottom-left symbol legends, bottom-center boxed sheet title (`1階平面詳細図 S=1/50`), outer-margin red/blue leader callout boxes, and a compact bottom-right `幾何検証 PASS` stamp (never fake customer names).
+1. **Protect originals & zero trace**: Never modify customer source drawings, `simul full auto/`, or Google Shared Drive files (`SHARED_DRIVE_ZERO_TRACE`). Run batch verification against local read-only copies and write outputs strictly outside shared drives / inside gitignored folders.
+2. **Zero PII**: Never write customer names, addresses, or project-specific coordinates into code, comments, tests, or skillbook docs.
+3. **Never guess inputs**: Require `inputGate.status == "VERIFIED_COMPLETE"` (all 6 mandatory inputs confirmed, zero unconfirmed window U-values) before issuing a final `SIM結果.pdf`. Use `"preview": true` strictly for draft/test verification.
+4. **PDF designer-review gate**: If any habitable room is `< 20.0℃` or habitable room spread is `> 3.5℃`, stop and report/consult the designer instead of silently shipping a final deliverable.
 
-## Plot deliverable (3 sheets, A3 landscape 1:50; 2 sheets for `平屋`)
+## Standard End-to-End CLI Workflow
 
-Never write one-off coordinate scripts. Always generate plots through the universal `sen loop` plugin (`plugins/sen_sim/plot_planner.py` + `plugins/sen_sim/plot_pdf.py`), which aligns every symbol to extracted `柱` bays, inner `壁` faces, and real `布基礎` footing-wall centerlines.
+Never write one-off coordinate scripts. Always run through the universal `sen loop` CLI and `plugins/sen_sim/cli_plugin.py`:
 
 ```bash
 ./target/release/sen loop 1f.jwc --extra 2f.jwc --extra elev.jwc \
@@ -31,39 +25,32 @@ Never write one-off coordinate scripts. Always generate plots through the univer
   --params '{"city":"札幌","mode":"both","heatSource":"floor_ac","plotJwwCompanion":true,"plotPdfOut":"01_BAQOOL_換気暖房プロット図.pdf","proofPdfOut":"02_外皮抽出エビデンス_Proof.pdf","pdfOut":"03_BAQOOL_SIM結果.pdf","xlsxOut":"03_BAQOOL_SIM結果.xlsx"}'
 ```
 
-1. `床下換気暖房図` (1F plan + translucent neon-green `布基礎` highlight): highlight ONLY structured `foundation.footingWalls` in translucent neon green (`#39E650`), draw connected cyan-teal `FP板 t=100mm` (`#00B5AD`) enclosing the return-grille supply chamber and supply-duct channel (excluding `階段下収納`), place red-X `基礎開口希望部` across ALL interior `布基礎` wall bay dividers strictly inside the `1F` enclosed building envelope (zero floating boxes outside the building and zero openings into `玄関・土間`), draw blue double-line `(仮)床下ダクト経路` from `1F` `給気口` to `リタンガラリ`, red-diagonal `床下暖房用エアコン`, and green-X `床下点検口 600角` directly in front of the AC.
-2. `1階換気暖房図` (1F plan): full-bleed CAD linework with `YV-15079` (solid red) / `YV-7560` (hollow red) grilles `50 mm` inside real wall faces (including `1F トイレ`), `リタンガラリ 600角` under the stair start (`300×1200` for `平屋`), `ふかし壁 105` (`120` on exterior walls per Slide 74) and triangular `PS` with outer-margin `0.08㎡` box, red firestop oval + top callout box, `1F` exterior `給気口 150Φ×2`, `1F補助冷房AC (2.0kW+)` + nearest-margin blue callout box, `高気密パイプファン`, and `床下点検口 600角` in front of AC only.
-3. `2階換気暖房図` (2F plan, 2-story only): full-bleed `2F` CAD linework with `2F` `YV-15079` / `YV-7560` grilles aligned with `1F` chases, `冷房メイン用エアコン` in `ホール`, two `VB-GE150P` exhaust grilles with green exhaust duct arrows extending outside the exterior wall (`vertical` stack when corridor `< 1,850 mm`), `高気密パイプファン`, red `梁下100mm` oval + top callout box, blue-hatched `外気に接する床 (床ガラリ設置不可範囲)` + bottom-right leader box, and top-left `パラペット/軒の出` box when extracted.
+- **Strict gate pass**: run with `"preview": false` first to record `strictStatus` (`VERIFIED_COMPLETE` vs `INPUT_INCOMPLETE`) and `proofPdfOut`.
+- **Stage 1 (`Stage1_Recommend_ABC`)**: generates `床ガラリ` candidates `A`/`B`/`C` and companion sheet `sim_recommend_abc.jww` without modifying originals.
+- **Stage 2 (`Stage2_Applied_<opt>`)**: after designer selection, drafts grilles in Pass 1, verifies committed grilles in Pass 2, and emits final `SIM結果.jww` / `検算.xlsx` / `SIM結果.pdf`.
 
-## Universal `plotPlan.qa` gate
+## Skillbook Reference Chapters
 
-Require `results.plotPlan.qa.passed == true` in `report.json` before shipping any plot:
+Read the relevant chapter before executing each phase:
 
-- `columnCollisions == 0` (no floor grille, AC, return grille, or supply duct overlapping `105×105` `柱`).
-- `wallSnapMaxErrMm <= 5.0` (independently recomputed against `walls_by_story` for every grounded item).
-- `footingOpeningOffWallCount == 0` (`footingOpeningCheckedCount > 0` whenever footing walls exist; every red-X straddles a real footing centerline).
-- `forbiddenGrilleCount == 0` (`YV-7530`, `YV-9027`, `90x274` banned).
-- `outOfHeatedFloorCount == 0` (no grille inside `玄関`, `土間`, `ポーチ`, `浴室`, `UB`, `バルコニー`, or outside heated footing envelope).
-- `chasePass008All == true`, `hasInspectionHatchFrontOfAc == true`, `noUtilityFloorHatch == true`, `noCeilingInspectionHatch == true`.
+1. **[Block Zoning (`ブロック付け`), Crawlspace, and Bold-Border PDF](references/block_zuke_and_crawlspace.md)**
+   - Crawlspace hierarchy: `① 給気室` (`910×910mm`, `0.83 m²`, `FP板 t=100mm`, `ext=None`, 0 mm plot↔sim parity), `② 熱源室` (localized `4.3〜8.5 m²`), `③〜k 床下` (2-level openings, BFS connectivity, zero `①` leak).
+   - Exact Rust polygon serialization (`assembly.rs`), oversized/L-shaped `1F` `LDK` splitting into up to 3 compact zones linked by 4-strip doorless `開放境界`, corner room separation (`洋室A` etc.) ignoring parenthetical notes, `玄関・ホール` sub-polygon preservation (no union-bbox bloat or grey X over `① 給気室`).
+   - Opaque bold block-division borders drawn ON TOP of CAD underlay matching legend (`1F` blue `width=6`, `2F` green `width=6`, `③〜k 床下` red `width=6`, `① 給気室` blue `width=7`, `② 熱源室` red `width=7`).
+2. **[Physics, Envelope, and Harsh-Condition Verification](references/physics_and_envelope.md)**
+   - Strict 6-input manifest, YKK sash decoder, `基礎A/B` 10% guard, `下屋`/`外気床` separation.
+   - Excel-parity coupled thermal/airflow model: **no exterior chase heat-loss node**, **horizontal 3-equal-area (`A/3`) room subzones** (`(T0+T1+T2)/3`, no vertical/window-sliver split).
+   - Vertical chases `>= 0.08 m²` net interior area (`D105` interior, `D120` exterior per PPTX Slide 74, `D60`, triangular `PS` dual-use).
+   - Underfloor cooling/dry strictly forbidden; `2F` main AC + `1F` aux AC (`2.0 kW+`) thermostat clamp; 4-case winter/summer stress matrix.
+3. **[Plot Drafting, Legend Standards, and QA Gates](references/plot_drafting_and_qa.md)**
+   - 4 legend profiles (`floor_radiator_2f`, `floor_radiator_1f`, `floor_ac_2f`, `floor_ac_1f`), allowed/banned grilles (`YV-15079`/`YV-7560` only), inspection hatches, `リタンガラリ 600角` + `1F` exterior `給気口 150Φ×2`, `2F` `VB-GE150P` snow-duct vertical stacking, `外気に接する床`.
+   - Authentic full-bleed A3 `1:50` CAD sheet layout (zero AI dashboard slop), `plotPlan.qa` hard thresholds, and mandatory PDF visual inspection.
 
-## Simulation and harsh-condition verification
+## Mandatory Release & QA Gate
 
-Run `./target/release/sen loop` with `--plugin "python3 plugins/sen_sim/cli_plugin.py"`. Require `inputGate.status == "VERIFIED_COMPLETE"` (all 6 inputs confirmed, 0 unconfirmed windows) before delivering final `SIM結果.pdf` (use `"preview": true` only for draft verification).
+Never report a task complete until ALL checks pass:
 
-Verify these cases on every real project:
-
-1. Regional design winter (`heatSourceTempC: 26.0` baseline). Record `heatSourceGuidance` if habitable rooms fall below `23.0℃`.
-2. Recommended winter heat-source run (confirm habitable `>= 23.0℃` and non-habitable `>= 20.0℃`).
-3. Extreme cold stress (`-15.0℃` or design `-5℃` with `grilleFilter: true`, verifying `×0.47` resistance, zero NaN, and residual `0.0 W`).
-4. Peak summer (`+35.0℃`): compare 2F-only cooling vs `2F + 1F補助 (auxCooling1FW: 2000)`. Verify `1F` thermostat clamping holds `LDK` near `coolingSetpointC` (`26.0℃`) and underfloor cooling remains blocked.
-
-## Visual QA gate
-
-Render every page of `01_BAQOOL_換気暖房プロット図.pdf` to PNG (on macOS via `PDFKit`) and open each PNG with `read_file` before replying. Check:
-
-1. Real CAD architectural linework is visible on every page (never blank white backdrop).
-2. Zero Japanese tofu glyphs, zero clipped pill labels, and zero overlapping symbols.
-3. Every `YV-15079` / `YV-7560` sits cleanly between real left/right `柱`, `50 mm` inside the wall face, and never overlaps `床下暖房用AC` or `床下点検口 600角`.
-4. Every symbol matches `baqool_standards.json` legend color and shape, with green `幾何検証 PASS` badge in the right panel.
-5. Every red-X `基礎開口希望部` straddles a real neon-green `布基礎` wall centerline; `FP板 t=100mm` encloses only the return-grille supply chamber.
-6. Zero customer PII (`名前`, `住所`, project-specific coordinates) in any tracked file.
+1. **Automated checks**: `cargo clippy --workspace --all-targets -- -D warnings` (when Rust touched), `cargo test --workspace`, `python3 -m unittest discover -s plugins/sen_sim -p "test_*.py" -v`, and Tier-2 solver regression.
+2. **`plotPlan.qa.passed == true`** for shipping plots (`columnCollisions == 0`, `wallSnapMaxErrMm <= 5.0`, `footingOpeningOffWallCount == 0`, `forbiddenGrilleCount == 0`, `outOfHeatedFloorCount == 0`, `chasePass008All == true`).
+3. **Visual PDF QA (`read_file`)**: open rendered PDF pages and verify real CAD linework visible, zero tofu/clipping/overlaps, exact wall-hugging block polygons, crisp bold block borders over CAD lines, clean `①給気室`/`②熱源室`, and zero grey X-hatch over `①給気室` or `ホール`.
+4. **Hygiene**: confirm zero customer PII in tracked files and zero writes on Google Shared Drive.

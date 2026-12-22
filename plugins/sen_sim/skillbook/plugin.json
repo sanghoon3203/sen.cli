@@ -1,0 +1,9 @@
+{
+  "name": "sen-baqool-pro",
+  "description": "BAQOOL passive ventilation/heating/cooling plot drafting, block zoning (ブロック付け), coupled sen_sim simulation, and visual QA skillbook plugin.",
+  "suggestedPrompts": [
+    "Run BAQOOL plot drafting and coupled winter/summer simulation on this JWW/JWC drawing set with full QA gates.",
+    "Audit crawlspace (①給気室/②熱源室/③〜k床下), 1F/2F block zoning (ブロック付け), and bold-border SIM PDF output.",
+    "Verify strict 6-input envelope gate and harsh winter (-15°C + filter clog) / peak summer (+35°C) simulation matrix."
+  ]
+}
