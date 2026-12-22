@@ -1029,11 +1029,13 @@ class TestSenSimPhysics(unittest.TestCase):
         self.assertIn("LDK", f1_names)
         self.assertNotIn("ダイニング", f1_names)
         self.assertIn("ランドリースペース", f1_names)
-        # 2. 布基礎 compartments stay small & faithful (>= 8 crawlspace blocks) and ② 熱源室 is compact (<= 14.5 m2)
+        # 2. Real 布基礎 compartments from 07.基礎伏図 are obeyed 1-to-1:
+        #    NEVER invent fake cuts inside the open 19.87m2 east AC bay or 13.25m2 west LDK bay!
         b_rooms = [r for r in spec["rooms"] if r["floor"] == "B"]
-        self.assertGreaterEqual(len(b_rooms), 8)
+        self.assertIn(len(b_rooms), (8, 9))
         hs = next(r for r in b_rooms if r["no"] == 2)
-        self.assertLessEqual(float(hs["area_m2"]), 14.5)
+        self.assertAlmostEqual(float(hs["area_m2"]), 19.87, delta=0.4)
+        self.assertTrue(any(abs(float(r["area_m2"]) - 13.25) <= 0.4 for r in b_rooms if r["no"] >= 3))
         # 3. ① 給気室 is an independent block (0.72..2.4 m2) discharging directly to ② 熱源室
         sup = next(r for r in b_rooms if r["no"] == 1)
         self.assertGreaterEqual(float(sup["area_m2"]), 0.72)

@@ -1127,8 +1127,8 @@ def build_hashira_grid_zoning(
 
     hs_cells: set[tuple[int, int]] = set()
     hs_leftover: list[set[tuple[int, int]]] = []
-    if comp_hs_a <= 14.5:
-        # Real 布基礎 compartment is already compact (<= 14.5 m²): use the exact compartment!
+    # When real `07.基礎伏図` compartments exist, obey the exact `布基礎` compartment 1-to-1 (NEVER invent fake cuts inside it!).
+    if (has_real_fnd_comps and comp_hs_a <= 24.5) or comp_hs_a <= 14.5:
         hs_cells = set(comp_hs)
     else:
         # Large open bay (> 14.5 m²): carve a crisp FULL-WIDTH rectangle (7.0 ~ 13.5 m²) strictly inside `comp_hs`
@@ -1246,11 +1246,13 @@ def build_hashira_grid_zoning(
         else:
             break
 
-    # Subdivide any oversized bay (> 10.5 m²) OR ensure adequate granularity (>= 6 peripheral bays on >= 50m² Beta houses)
-    min_periph = 5 if tot_crawl_a <= 52.0 else (6 if tot_crawl_a <= 75.0 else 7)
+    # When real `07.基礎伏図` compartments exist, preserve EVERY `布基礎` compartment 1-to-1 (never invent fake walls!).
+    # Only subdivide an undivided mega-slab (> 24.5 m²), or subdivide to ~10.5 m² when NO foundation drawing was provided.
+    bay_split_thresh = 24.5 if has_real_fnd_comps else 10.5
+    min_periph = 0 if has_real_fnd_comps else (5 if tot_crawl_a <= 52.0 else (6 if tot_crawl_a <= 75.0 else 7))
     max_bays = 11  # Total crawlspace blocks <= 13 (① + ② + up to 11 peripheral = fits standard 25-room BAQOOL sheet!)
     while len(bays) < max_bays:
-        oversized = [(i, b) for i, b in enumerate(bays) if _cells_area_m2(b, xs, ys) > 10.5 and len(b) >= 2]
+        oversized = [(i, b) for i, b in enumerate(bays) if _cells_area_m2(b, xs, ys) > bay_split_thresh and len(b) >= 2]
         if oversized:
             idx_big, big = max(oversized, key=lambda ib: _cells_area_m2(ib[1], xs, ys))
         elif len(bays) < min_periph:
