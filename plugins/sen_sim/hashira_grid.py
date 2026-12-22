@@ -362,7 +362,14 @@ def build_hashira_grid_zoning(
     nx = len(xs) - 1
     ny = len(ys) - 1
 
-    def _assign_story_cells(rooms: list[RoomZone], st_meta: dict[str, Any] | None) -> dict[str, set[tuple[int, int]]]:
+    def _assign_story_cells(
+        rooms: list[RoomZone],
+        st_meta: dict[str, Any] | None,
+        *,
+        is_upper_story: bool = False,
+        stair_bbs: list[list[float]] | None = None,
+        hall_points: list[tuple[float, float]] | None = None,
+    ) -> dict[str, set[tuple[int, int]]]:
         """Assign every conditioned 柱芯 cell on a story to a single RoomZone (0mm gap, 0mm overlap)."""
         if not rooms:
             return {}
@@ -378,6 +385,13 @@ def build_hashira_grid_zoning(
                 if bb and len(bb) == 4:
                     excl_bbs.append([float(v) for v in bb])
 
+        # Identify 2F Hall/Stair block ref so stairwell & enclosed corridor cells belong seamlessly to it
+        hall_ref = next(
+            (rz.ref for rz in rooms if any(k in rz.name for k in ("階段・ホール", "ホール", "廊下", "階段"))),
+            None,
+        )
+        toilet_refs = {rz.ref for rz in rooms if any(k in rz.name.upper() for k in ("トイレ", "WC"))}
+
         cell_owner: dict[tuple[int, int], str] = {}
         for ix in range(nx):
             for iy in range(ny):
@@ -390,11 +404,88 @@ def build_hashira_grid_zoning(
                 best_ov = 0.0
                 for rz in rooms:
                     ov = _room_cell_overlap_m2(cbb, rz)
-                    if ov > best_ov:
-                        best_ov = ov
+                    # Protect standalone トイレ from losing its dedicated cell to a larger adjacent hall
+                    eff_ov = ov * (1.25 if rz.ref in toilet_refs else 1.0)
+                    if eff_ov > best_ov:
+                        best_ov = eff_ov
                         best_ref = rz.ref
-                if best_ref is not None and (best_ov / ca) >= 0.18:
+                raw_best = _room_cell_overlap_m2(cbb, next(r for r in rooms if r.ref == best_ref)) if best_ref else 0.0
+                if best_ref is not None and (raw_best / ca) >= 0.18:
                     cell_owner[(ix, iy)] = best_ref
+
+        # On 2F, unconditionally claim stairwell & corridor cells into `2F 階段・ホール` (gap-free 2F hall!)
+        if is_upper_story and hall_ref is not None and cell_owner:
+            # Compute 2F structural column envelope per X-slice & Y-slice to avoid bleeding onto 1F lower roofs (下屋)
+            col_pts_2f = [
+                (float(c["at"][0]), float(c["at"][1]))
+                for c in ((st_meta.get("columns") or []) if st_meta else [])
+                if len(c.get("at") or []) >= 2
+            ]
+            # 1. Assign any unassigned cell inside the 2F outer bbox that overlaps a 1F/2F stair bbox or 2F DN/ホール text
+            f2_ix0 = min(c[0] for c in cell_owner)
+            f2_ix1 = max(c[0] for c in cell_owner)
+            f2_iy0 = min(c[1] for c in cell_owner)
+            f2_iy1 = max(c[1] for c in cell_owner)
+            for ix in range(f2_ix0, f2_ix1 + 1):
+                for iy in range(f2_iy0, f2_iy1 + 1):
+                    if (ix, iy) in cell_owner:
+                        continue
+                    cbb = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
+                    ca = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]) / 1e6)
+                    if any(_bbox_ov_m2(cbb, eb) / ca >= 0.45 for eb in excl_bbs):
+                        continue
+                    hit_stair = any(_bbox_ov_m2(cbb, sb) / ca >= 0.22 for sb in (stair_bbs or []))
+                    hit_hpt = any(cbb[0] - 120.0 <= px <= cbb[2] + 120.0 and cbb[1] - 120.0 <= py <= cbb[3] + 120.0 for px, py in (hall_points or []))
+                    if hit_stair or hit_hpt:
+                        cell_owner[(ix, iy)] = hall_ref
+
+            # 2. 4-Ray Interior Enclosure Flood on 2F:
+            #    Any unassigned cell bounded left & right by 2F rooms AND bounded vertically (both up & down, OR
+            #    one vertical side hits a 2F room while the opposite edge has 2F structural columns — never a 下屋 notch!)
+            #    is part of the 2F stairwell/hall interior and filled into `2F 階段・ホール`.
+            def _has_col_on_edge(x_a: float, x_b: float, y_line: float) -> bool:
+                return any(x_a - 220.0 <= cx <= x_b + 220.0 and abs(cy - y_line) <= 220.0 for cx, cy in col_pts_2f)
+
+            def _has_col_on_vert(x_line: float, y_a: float, y_b: float) -> bool:
+                return any(abs(cx - x_line) <= 220.0 and y_a - 220.0 <= cy <= y_b + 220.0 for cx, cy in col_pts_2f)
+
+            for _ in range(6):
+                added_2f: dict[tuple[int, int], str] = {}
+                for ix in range(f2_ix0, f2_ix1 + 1):
+                    for iy in range(f2_iy0, f2_iy1 + 1):
+                        if (ix, iy) in cell_owner:
+                            continue
+                        cbb = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
+                        ca = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]) / 1e6)
+                        if any(_bbox_ov_m2(cbb, eb) / ca >= 0.45 for eb in excl_bbs):
+                            continue
+                        has_l = any((kx, iy) in cell_owner for kx in range(f2_ix0, ix))
+                        has_r = any((kx, iy) in cell_owner for kx in range(ix + 1, f2_ix1 + 1))
+                        has_d = any((ix, ky) in cell_owner for ky in range(f2_iy0, iy))
+                        has_u = any((ix, ky) in cell_owner for ky in range(iy + 1, f2_iy1 + 1))
+                        horiz_ok = (has_l and has_r) or (
+                            (has_l and _has_col_on_vert(xs[ix + 1], ys[iy], ys[iy + 1]))
+                            or (has_r and _has_col_on_vert(xs[ix], ys[iy], ys[iy + 1]))
+                        )
+                        vert_ok = (has_d and has_u) or (
+                            (has_d and _has_col_on_edge(xs[ix], xs[ix + 1], ys[iy + 1]))
+                            or (has_u and _has_col_on_edge(xs[ix], xs[ix + 1], ys[iy]))
+                        )
+                        # Require at least 3 of 4 rays enclosed (or 2 opposite + column wall on 3rd side) and touching an assigned cell
+                        adj_owners = [cell_owner[nb] for nb in ((ix - 1, iy), (ix + 1, iy), (ix, iy - 1), (ix, iy + 1)) if nb in cell_owner]
+                        if not adj_owners:
+                            continue
+                        if (has_l and has_r and vert_ok) or (has_d and has_u and horiz_ok):
+                            # Prefer assigning interior stairwell/corridor voids to `2F 階段・ホール` whenever hall touches it
+                            if hall_ref in adj_owners:
+                                added_2f[(ix, iy)] = hall_ref
+                            elif len(set(adj_owners)) >= 2:
+                                added_2f[(ix, iy)] = hall_ref
+                            else:
+                                added_2f[(ix, iy)] = adj_owners[0]
+                if not added_2f:
+                    break
+                cell_owner.update(added_2f)
 
         # Fill enclosed interior voids (wall-thickness slits, stair cores, hidden chases surrounded on >=3 sides or opposite sides)
         for _ in range(3):
@@ -413,7 +504,9 @@ def build_hashira_grid_zoning(
                     u_own = cell_owner.get((ix, iy + 1))
                     nbs = [x for x in (l_own, r_own, d_own, u_own) if x is not None]
                     if len(nbs) >= 3 or (l_own is not None and r_own is not None) or (d_own is not None and u_own is not None):
-                        # Pick neighbor with longest shared edge
+                        if is_upper_story and hall_ref and hall_ref in nbs:
+                            added[(ix, iy)] = hall_ref
+                            continue
                         edge_votes: dict[str, float] = defaultdict(float)
                         if l_own:
                             edge_votes[l_own] += ys[iy + 1] - ys[iy]
@@ -444,8 +537,47 @@ def build_hashira_grid_zoning(
             by_ref[rz.ref].add(best_c)
         return by_ref
 
-    f1_cells_by_ref = _assign_story_cells(r1_rooms, story_1f)
-    f2_cells_by_ref = _assign_story_cells(r2_rooms, story_2f) if r2_rooms else {}
+    # Collect stair bboxes (1F + 2F stairs & 階段 rooms) and 2F hall/DN markers for gap-free 2F 階段・ホール
+    stair_bbs_all: list[list[float]] = []
+    for st in (story_1f, story_2f):
+        if not st:
+            continue
+        for st_obj in st.get("stairs") or []:
+            sbb = st_obj.get("bbox")
+            if sbb and len(sbb) == 4:
+                stair_bbs_all.append([float(v) for v in sbb])
+        for rm in st.get("rooms") or []:
+            nms = "".join(str(x) for x in (rm.get("names") or []))
+            if rm.get("zoneKind") == "stair" or "階段" in nms:
+                rbb = rm.get("bbox")
+                if rbb and len(rbb) == 4:
+                    stair_bbs_all.append([float(v) for v in rbb])
+    hall_pts_2f: list[tuple[float, float]] = []
+    if story_2f:
+        s2_off = ((story_2f.get("registration") or {}).get("offset")) or [0.0, 0.0]
+        s2_src = str(story_2f.get("sourceFile") or "")
+        for tv in (building_ir.get("texts") or []):
+            t = str(tv.get("text") or "").strip()
+            tu = t.upper()
+            if not (tu in ("DN", "UP") or tu.startswith("DN ") or "階段" in t or t in ("ホール", "ホールB", "廊下")):
+                continue
+            sf = str(tv.get("sourceFile") or "")
+            if s2_src and sf and sf.split("/")[-1] != s2_src.split("/")[-1]:
+                continue
+            at = tv.get("at") or []
+            if len(at) >= 2:
+                hall_pts_2f.append((float(at[0]) + float(s2_off[0]), float(at[1]) + float(s2_off[1])))
+
+    f1_cells_by_ref = _assign_story_cells(r1_rooms, story_1f, is_upper_story=False)
+    f2_cells_by_ref = (
+        _assign_story_cells(r2_rooms, story_2f, is_upper_story=True, stair_bbs=stair_bbs_all, hall_points=hall_pts_2f)
+        if r2_rooms
+        else {}
+    )
+    hall_2f_ref = next(
+        (rz.ref for rz in r2_rooms if any(k in rz.name for k in ("階段・ホール", "ホール", "廊下", "階段"))),
+        None,
+    ) if r2_rooms else None
     all_1f_cells: set[tuple[int, int]] = set().union(*f1_cells_by_ref.values()) if f1_cells_by_ref else set()
     all_2f_cells: set[tuple[int, int]] = set().union(*f2_cells_by_ref.values()) if f2_cells_by_ref else set()
     if not all_1f_cells:
@@ -691,12 +823,44 @@ def build_hashira_grid_zoning(
             sup_cells = {best_sup}
             rem_crawl = crawl_pool - sup_cells
 
-    # 5. Partition remaining crawlspace cells (`crawl_pool - sup_cells - hs_cells`) into 3 ~ 5 clean 柱芯 bays
+    # 5. Partition remaining crawlspace cells along structural 柱芯 / foundation footing & 1F girder lines
+    # Collect interior structural footing & major 1F wall X/Y indices so crawlspace splits align with real girders
+    fnd_x_scores: dict[int, float] = defaultdict(float)
+    fnd_y_scores: dict[int, float] = defaultdict(float)
+    # 1F room boundary edges give major structural girder lines
+    for rz in r1_rooms:
+        cs_r = f1_cells_by_ref.get(rz.ref) or set()
+        for ix, iy in cs_r:
+            if (ix + 1, iy) not in cs_r and (ix + 1, iy) in all_1f_cells:
+                fnd_x_scores[ix + 1] += (ys[iy + 1] - ys[iy]) / 1000.0
+            if (ix, iy + 1) not in cs_r and (ix, iy + 1) in all_1f_cells:
+                fnd_y_scores[iy + 1] += (xs[ix + 1] - xs[ix]) / 1000.0
+    # Add registered foundation footing wall / zone boundary hits when foundation story exists
+    asm_fnd = (building_ir.get("assembly") or {}).get("foundation") or {}
+    fnd_st = next((s for s in ((building_ir.get("assembly") or {}).get("stories") or []) if s.get("kind") == "foundation"), None)
+    if fnd_st and story_1f:
+        f_off = (fnd_st.get("registration") or {}).get("offset") or [0.0, 0.0]
+        s1_o = (story_1f.get("registration") or {}).get("offset") or [0.0, 0.0]
+        dx_f = float(s1_o[0]) - float(f_off[0])
+        dy_f = float(s1_o[1]) - float(f_off[1])
+        for zf in asm_fnd.get("zones") or []:
+            zbb = zf.get("bbox")
+            if not zbb or len(zbb) != 4:
+                continue
+            for zx in (float(zbb[0]) + dx_f, float(zbb[2]) + dx_f):
+                best_k = min(range(len(xs)), key=lambda k: abs(xs[k] - zx))
+                if abs(xs[best_k] - zx) <= 220.0:
+                    fnd_x_scores[best_k] += 2.0
+            for zy in (float(zbb[1]) + dy_f, float(zbb[3]) + dy_f):
+                best_k = min(range(len(ys)), key=lambda k: abs(ys[k] - zy))
+                if abs(ys[best_k] - zy) <= 220.0:
+                    fnd_y_scores[best_k] += 2.0
+
     leftover = crawl_pool - sup_cells - hs_cells
     target_periph = 3 if tot_crawl_a <= 55.0 else (4 if tot_crawl_a <= 78.0 else 5)
     bays: list[set[tuple[int, int]]] = _connected_components(leftover)
 
-    # Split largest bay along its longest 柱芯 axis until reaching target_periph (each bay >= 6.5 m²)
+    # Split largest bay along its longest 柱芯 axis, preferring real footing/girder lines
     while len(bays) < target_periph:
         splittable = [
             (i, b) for i, b in enumerate(bays)
@@ -714,10 +878,10 @@ def build_hashira_grid_zoning(
             uniq_coords = sorted({c[0] if split_x else c[1] for c in big})
         if len(uniq_coords) < 2:
             break
-        # Choose balanced 柱芯 split index giving closest to 50/50 area split
         tot_b_a = _cells_area_m2(big, xs, ys)
         best_split = None
-        best_diff = 1e9
+        best_cost = 1e9
+        line_scores = fnd_x_scores if split_x else fnd_y_scores
         for cut_k in uniq_coords[1:]:
             part1 = {c for c in big if (c[0] if split_x else c[1]) < cut_k}
             part2 = big - part1
@@ -727,9 +891,11 @@ def build_hashira_grid_zoning(
             a2 = _cells_area_m2(part2, xs, ys)
             if min(a1, a2) < 4.5:
                 continue
-            diff = abs(a1 - tot_b_a * 0.5)
-            if diff < best_diff:
-                best_diff = diff
+            # Balance 50/50 split while rewarding real footing/girder alignment!
+            girder_bonus = min(4.0, line_scores.get(cut_k, 0.0) * 0.45)
+            cost = abs(a1 - tot_b_a * 0.5) - girder_bonus
+            if cost < best_cost:
+                best_cost = cost
                 best_split = (part1, part2)
         if best_split is None:
             break
@@ -926,10 +1092,46 @@ def build_hashira_grid_zoning(
 
     excluded_polys = _cells_to_outer_polygons(excluded_genkan_cells, xs, ys) if excluded_genkan_cells else []
 
+    # Build human-readable crawlspace block decision trace for designer review
+    r1_name_by_ref = {rz.ref: rz.name for rz in r1_rooms}
+    crawlspace_decisions: list[dict[str, Any]] = []
+    for cb in crawl_blocks:
+        bno = int(cb["no"])
+        bb = cb["bbox"]
+        w_m = round((bb[2] - bb[0]) / 1000.0, 2)
+        d_m = round((bb[3] - bb[1]) / 1000.0, 2)
+        above = [
+            f"{r1_name_by_ref.get(rref, rref)}({ov_a:.1f}m²)"
+            for b_i, rref, ov_a in b_1f_overlaps
+            if b_i == bno
+        ]
+        fops_b = [
+            f"↔床下{int(f['to']) if int(f['from']) == bno else int(f['from'])}({f['width']}m)"
+            for f in fnd_openings_spec
+            if bno in (int(f["from"]), int(f["to"]))
+        ]
+        if bno == 1:
+            rationale = "階段リタン(1〜5段)直下に910mmモジュールFP板気密囲いとして配置し、②熱源室のみへ接続"
+        elif bno == 2:
+            rationale = f"図面の床下AC位置({round(ac_anchor[0])},{round(ac_anchor[1])})を起点に、LDK直下の柱芯グリッドに沿って床下全体の約{round(cb['area_m2']/max(tot_crawl_a,1)*100)}%を確保"
+        else:
+            rationale = "基礎立上り・1F主要間仕切りの柱芯ラインに沿って玄関土間以外の全床下を隙間なく分割（浴室・脱衣室下も包含）"
+        crawlspace_decisions.append({
+            "no": bno,
+            "name": cb["name"],
+            "span_m": f"{w_m}×{d_m}m",
+            "area_m2": cb["area_m2"],
+            "outer_perim_m": cb["perim_m"],
+            "above_1f_rooms": above,
+            "openings": (["↔②熱源室(0.65m)"] if bno == 1 else fops_b),
+            "rationale": rationale,
+        })
+
     return {
         "xs": xs,
         "ys": ys,
         "crawl_blocks": crawl_blocks,
+        "crawlspace_decisions": crawlspace_decisions,
         "fnd_openings": fnd_openings_spec,
         "sup_room_op": sup_room_op,
         "b_shared_edges": b_shared_edges,
@@ -938,7 +1140,9 @@ def build_hashira_grid_zoning(
         "f1_shared": f1_shared,
         "f2_shared": f2_shared,
         "room_geom_by_ref": room_geom_by_ref,
+        "hall_2f_ref": hall_2f_ref,
         "excluded_genkan_polys": excluded_polys,
+        "excluded_genkan_area_m2": round(_cells_area_m2(excluded_genkan_cells, xs, ys), 2),
         "ac_anchor": list(ac_anchor),
         "total_1f_grid_area_m2": round(_cells_area_m2(all_1f_cells, xs, ys), 2),
         "total_2f_grid_area_m2": round(_cells_area_m2(all_2f_cells, xs, ys), 2),

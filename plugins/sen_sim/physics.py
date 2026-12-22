@@ -211,11 +211,15 @@ def _is_small_absorbable_storage(name: str, area_m2: float) -> bool:
     if any(k in s for k in ("埋込収納", "階段下収納", "玄関収納")):
         return area_m2 < 4.5
     if any(k in s for k in ("パントリー", "食品庫")):
-        return area_m2 < 4.5
+        return area_m2 < 3.0
     if any(k in s for k in ("土間収納",)) or any(k in up for k in ("SCL", "SIC")):
         return area_m2 < 4.0
-    if any(k in s for k in ("収納", "物入", "押入", "納戸")):
-        return area_m2 < 5.0
+    # Door-enclosed rooms like 納戸 / WIC / WCL / 書斎 / トイレ must remain standalone blocks;
+    # only built-in reach-in storage (収納 / 物入 / 押入 / クローゼット / CL) is absorbed.
+    if "納戸" in s or "トイレ" in s or "WC" in up:
+        return False
+    if any(k in s for k in ("収納", "物入", "押入")):
+        return area_m2 < 4.5
     if "クローゼット" in s or up == "CL":
         return area_m2 < 5.5
     return False
@@ -966,14 +970,51 @@ def _consolidate_story_rooms(
                 ent_r["zoneKind"] = "non-habitable"
                 items.pop(hall_i)
 
-    # Re-ensure primaryName -> zoneKind consistency (e.g. merged `L・D・K` becomes habitable!)
+    # 3b. Merge adjacent `浴室` + `脱衣室` into a single wet-zone block `浴室・脱衣室` (matches official BAQOOL shinkawa/sai/office plots)
+    if len(items) > 1:
+        bath_i = next((i for i, it in enumerate(items) if it["zoneKind"] == "bath" or any(k in it["primaryName"] for k in ("浴室", "UB"))), None)
+        if bath_i is not None:
+            bath_r = items[bath_i]
+            datsui_i = next(
+                (
+                    i for i, it in enumerate(items)
+                    if i != bath_i
+                    and any(k in it["primaryName"] for k in ("脱衣", "洗面脱衣", "脱衣洗面"))
+                    and "トイレ" not in it["primaryName"]
+                    and (
+                        _shared_edge_len_bbox(bath_r["bbox"], it["bbox"]) >= 400.0
+                        or it["ref"] in bath_r["openRefs"]
+                        or bath_r["ref"] in it["openRefs"]
+                    )
+                ),
+                None,
+            )
+            if datsui_i is not None:
+                _merge_into(bath_r, items[datsui_i], new_name="浴室・脱衣室")
+                bath_r["zoneKind"] = "non-habitable"
+                items.pop(datsui_i)
+
+    # 3c. On 2F, always include adjacent `階段` into `2F ホール` -> `階段・ホール` (gap-free stairwell + hall block)
+    if story_id != "1F" and len(items) > 1:
+        hall2_i = next((i for i, it in enumerate(items) if any(k in it["primaryName"] for k in ("ホール", "廊下"))), None)
+        stair2_i = next((i for i, it in enumerate(items) if i != hall2_i and (it["zoneKind"] == "stair" or "階段" in it["primaryName"])), None)
+        if hall2_i is not None and stair2_i is not None:
+            _merge_into(items[hall2_i], items[stair2_i], new_name="階段・ホール")
+            items[hall2_i]["zoneKind"] = "non-habitable"
+            items.pop(stair2_i)
+
+    # Re-ensure primaryName -> zoneKind consistency (e.g. merged `L・D・K` becomes habitable; `トイレ` stays standalone non-habitable)
     for it in items:
         pn = it["primaryName"]
-        if any(k in pn for k in ("LDK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "主寝室", "寝室", "書斎", "フリースペース")):
+        if any(k in pn for k in ("トイレ", "WC")):
+            it["zoneKind"] = "non-habitable"
+        elif any(k in pn for k in ("LDK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "主寝室", "寝室", "書斎", "フリースペース")):
             it["zoneKind"] = "habitable"
+        elif "浴室・脱衣室" in pn:
+            it["zoneKind"] = "non-habitable"
         elif any(k in pn for k in ("浴室", "UB")):
             it["zoneKind"] = "bath"
-        elif "階段" in pn:
+        elif "階段" in pn and "ホール" not in pn:
             it["zoneKind"] = "stair"
     return items
 

@@ -1126,6 +1126,8 @@ def build_baqool_spec_from_ir(
             "hashira1FAreaM2": hg["total_1f_grid_area_m2"],
             "hashira2FAreaM2": hg["total_2f_grid_area_m2"],
             "hashiraPerimM": hg["total_crawl_perim_m"],
+            "excludedGenkanAreaM2": hg.get("excluded_genkan_area_m2", 0.0),
+            "crawlspaceDecisions": hg.get("crawlspace_decisions") or [],
         }
     else:
         crawl_blocks, fnd_openings_spec, sup_room_op, foundation_audit = _build_baqool_crawlspace_blocks(
@@ -1149,11 +1151,14 @@ def build_baqool_spec_from_ir(
         })
 
     cur_no = len(crawl_blocks) + 1
+    hall_2f_ref_hg = hg.get("hall_2f_ref") if hg is not None else None
     for rz in r1_rooms + r2_rooms:
         room_no_by_ref[rz.ref] = cur_no
         rg = hashira_room_geom.get(rz.ref)
         r_area = round(float(rg["area_m2"]), 2) if rg else round(rz.area_m2, 2)
         r_at = [round(float(rg["centroid"][0]), 1), round(float(rg["centroid"][1]), 1)] if rg else [round(rz.centroid_mm[0], 1), round(rz.centroid_mm[1], 1)]
+        if hall_2f_ref_hg and rz.ref == hall_2f_ref_hg and "階段" not in rz.name:
+            rz.name = "階段・ホール"
         rooms_spec.append({
             "no": cur_no,
             "name": rz.name,

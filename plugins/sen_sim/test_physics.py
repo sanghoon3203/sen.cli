@@ -878,11 +878,12 @@ class TestSenSimPhysics(unittest.TestCase):
         self.assertEqual(audit["foundationAudit"]["source"], "hashira_centerline_grid")
         # 1F grid area matches full 7.28 x 5.46 = 39.75 m2 (0mm wall gap!)
         self.assertAlmostEqual(audit["hashiraGrid"]["total1FM2"], 39.75, delta=0.2)
-        # 浴室 & 脱衣室 MUST be covered by crawlspace B<->1F pairs; only 玄関 excluded
+        # 浴室・脱衣室 merged cleanly into 1 wet-zone block and MUST be covered by crawlspace B<->1F pairs; only 玄関 excluded
         r_by_no = {r["no"]: r for r in spec["rooms"]}
-        bath_no = next(r["no"] for r in spec["rooms"] if r["name"] == "浴室")
+        bath_no = next(r["no"] for r in spec["rooms"] if "浴室" in r["name"])
+        self.assertEqual(r_by_no[bath_no]["name"], "浴室・脱衣室")
         b_pairs_bath = [p for p in spec["heat"]["pairs"] if bath_no in (p["a"], p["b"]) and "B" in (r_by_no[p["a"]]["floor"], r_by_no[p["b"]]["floor"])]
-        self.assertTrue(b_pairs_bath, "浴室 must sit over crawlspace (only 玄関 土間 is excluded)")
+        self.assertTrue(b_pairs_bath, "浴室・脱衣室 must sit over crawlspace (only 玄関 土間 is excluded)")
         self.assertTrue(audit["excludedGenkanPolys"])
 
 
