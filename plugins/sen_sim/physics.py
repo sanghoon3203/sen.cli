@@ -1735,7 +1735,10 @@ def _solve_energy(
         ]
         upper_rooms = [r for r in model.rooms if r.story != "1F" and r.zone_kind == "habitable"]
         pool = upper_hall or upper_rooms or [r for r in model.rooms if r.zone_kind == "habitable"] or model.rooms
-        ac_room = max(pool, key=lambda r: r.area_m2) if pool else model.rooms[0]
+        det_main_ref = hvac_cfg.get("coolingMainRoomRef")
+        ac_room = next((r for r in model.rooms if r.ref == det_main_ref), None) if det_main_ref else None
+        if ac_room is None:
+            ac_room = max(pool, key=lambda r: r.area_m2) if pool else model.rooms[0]
         src_node = ac_room.idx
         ctrl_node = src_node
         target_set = setpoint_c
@@ -1746,17 +1749,21 @@ def _solve_energy(
         aux_node: int | None = None
         aux_cap_w = 0.0
         if aux_1f_w > 0.0:
-            hab_1f = [r for r in model.rooms if r.story == "1F" and r.zone_kind == "habitable"]
-            if hab_1f:
-                ldk_aux = max(hab_1f, key=lambda r: r.area_m2)
+            det_aux_ref = hvac_cfg.get("coolingAux1FRoomRef")
+            ldk_aux = next((r for r in model.rooms if r.ref == det_aux_ref), None) if det_aux_ref else None
+            if ldk_aux is None:
+                hab_1f = [r for r in model.rooms if r.story == "1F" and r.zone_kind == "habitable"]
+                ldk_aux = max(hab_1f, key=lambda r: r.area_m2) if hab_1f else None
+            if ldk_aux is not None and ldk_aux.idx != src_node:
                 aux_node = ldk_aux.idx
                 aux_cap_w = aux_1f_w * shf
         guard_blocked = model.has_underfloor and str(hvac_cfg.get("coolingZone", "")).lower() == "underfloor"
         # Summer circulation + downward cold-air sinking across 吹抜 / open doorways
+        void_sink_mult = 1.25 if hvac_cfg.get("coolingOverVoid") else 1.0
         for r in model.rooms:
             if r.idx != src_node:
-                d_m = _dist(r.centroid_mm, ac_room.centroid_mm) / 1000.0 + (1.6 if r.story != ac_room.story else 0.0)
-                mix_ua = 35.0 * math.exp(-d_m / 9.0)
+                d_m = _dist(r.centroid_mm, ac_room.centroid_mm) / 1000.0 + (1.4 if (r.story != ac_room.story and hvac_cfg.get("coolingOverVoid")) else (1.6 if r.story != ac_room.story else 0.0))
+                mix_ua = 35.0 * void_sink_mult * math.exp(-d_m / 9.0)
                 add_cond(src_node, r.idx, mix_ua)
         for r1_idx, r2_idx, va in model.void_pairs:
             add_cond(r1_idx, r2_idx, 22.0 * va)

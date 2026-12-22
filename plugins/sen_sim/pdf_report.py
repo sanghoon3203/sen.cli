@@ -564,7 +564,23 @@ def _auto_build_notes_lines(
 
     if summer_res:
         lines.append(f"4）夏季冷房最大居住域温度: {summer_res.get('habitableMaxCoreC', '-')}℃（床下冷房結露ガード有効）。")
-    return lines[:5]
+
+    u_ac = (winter_res or {}).get("upperCoolingAcAudit") or (summer_res or {}).get("upperCoolingAcAudit") or {}
+    m_ac = u_ac.get("mainCoolingAc")
+    if m_ac:
+        st_m = m_ac.get("story", "2F")
+        rm_m = m_ac.get("roomName") or "-"
+        kw_m = m_ac.get("ratedCoolingKw") or "-"
+        th_m = float(m_ac.get("unobstructedBlowMm") or 0.0) / 1000.0
+        tag_m = "検出" if m_ac.get("detected") else "推奨仮設定"
+        mod_s = f" {m_ac['modelCode']}" if m_ac.get("modelCode") else ""
+        aux_s = ""
+        a_ac = u_ac.get("auxCoolingAc1F")
+        if a_ac and a_ac.get("detected"):
+            aux_s = f" + 1F {a_ac.get('roomName', 'LDK')} サブAC({a_ac.get('ratedCoolingKw', 2.2)}kW)"
+        ok_s = "OK" if (m_ac.get("blowClearanceOk") and m_ac.get("placementGrade") != "warning_closed_room") else "要確認"
+        lines.append(f"5）上階冷房AC({tag_m}): {st_m} {rm_m}{mod_s} {kw_m}kW・吹出{th_m:.1f}m({ok_s}){aux_s}。")
+    return lines[:6]
 
 
 def _generate_pil_pdf(
@@ -806,6 +822,32 @@ def _generate_pil_pdf(
                 gx, gy = map_pt(opt_a["xy"])
                 d1.rectangle([(gx - 15, gy - 7), (gx + 15, gy + 7)], fill=(255, 232, 232), outline=COLORS["red"], width=2)
                 occ.rects.append((gx - 15, gy - 7, gx + 15, gy + 7))
+
+        # Draw empirically detected upper/wall-mounted cooling AC markers (2F main AC / 1F aux or bungalow AC)
+        upper_ac_info = (winter_res or {}).get("upperCoolingAcAudit") or (summer_res or {}).get("upperCoolingAcAudit") or {}
+        for u_key in ("mainCoolingAc", "auxCoolingAc1F"):
+            u_item = upper_ac_info.get(u_key)
+            if not u_item or not u_item.get("detected") or u_item.get("story") != sid or not u_item.get("xy"):
+                continue
+            ax_px, ay_px = map_pt(u_item["xy"])
+            if not (px0 + 14 <= ax_px <= px0 + pw_cur - 14 and py0 + 48 <= ay_px <= py0 + ph_cur - 14):
+                continue
+            wside = str(u_item.get("wallSide") or "N")
+            bdir = str(u_item.get("blowDir") or "S")
+            # Indoor AC box oriented parallel to mounting wall
+            bw_px, bh_px = (22, 8) if wside in ("N", "S") else (8, 22)
+            ac_col = (0, 102, 204)
+            d1.rectangle([(ax_px - bw_px, ay_px - bh_px), (ax_px + bw_px, ay_px + bh_px)], fill=(216, 238, 255), outline=ac_col, width=3)
+            occ.rects.append((ax_px - bw_px, ay_px - bh_px, ax_px + bw_px, ay_px + bh_px))
+            # Blow-direction blue indicator arrow from unit face
+            bvec = {"N": (0, -22), "S": (0, 22), "E": (22, 0), "W": (-22, 0)}.get(bdir, (0, 22))
+            _draw_office_block_arrow(d1, (ax_px, ay_px), (ax_px + bvec[0], ay_px + bvec[1]), ac_col, shaft_px=2.2, head_len_px=8.0, head_w_px=6.5)
+            ac_tag = f"冷房AC {u_item.get('ratedCoolingKw', 2.8)}kW" if u_key == "mainCoolingAc" else f"サブAC {u_item.get('ratedCoolingKw', 2.2)}kW"
+            tw_a, th_a = _text_size(d1, _safe_text(ac_tag), f_cad)
+            vp_b_ac = (px0 + 12.0, py0 + 50.0, px0 + pw_cur - 12.0, py0 + ph_cur - 12.0)
+            lx_a, ly_a, _ = occ.place_clear(ax_px, ay_px - bh_px - th_a * 0.6 - 6.0, tw_a + 10, th_a + 6, align="center", bounds=vp_b_ac)
+            a_rect = _draw_text_badge(d1, lx_a, ly_a, ac_tag, f_cad, ac_col, align="center", border_rgb=ac_col, pad_x=4, pad_y=2)
+            occ.rects.append(a_rect)
 
         r_by_ref = {r.ref: r for r in s_rooms}
         flow_labels_pending: list[tuple[float, float, str, tuple[int, int, int]]] = []

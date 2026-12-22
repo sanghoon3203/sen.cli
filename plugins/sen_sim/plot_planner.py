@@ -925,7 +925,12 @@ def plan_baqool_plot(
 
     ac_1f_tokens = ("床下エアコン", "床下AC", "床下暖房用AC") if is_two_story else ("床下エアコン", "床下AC", "床下暖房用AC", "エアコン取付位置")
     ac_hints_1f = _scan_story_texts(floor_1f, ac_1f_tokens, clip_bb=f1_env_clip)
-    ac_hints_2f = _scan_story_texts(floor_2f, ("2Fエアコン", "冷房AC", "エアコン"))
+    ac_hints_2f = _scan_story_texts(floor_2f, ("冷房メイン", "2Fエアコン", "冷房AC", "エアコン予定", "エアコン取付", "エアコン"))
+    upper_ac_audit_sim = (winter_res or {}).get("upperCoolingAcAudit") or {}
+    det_main_ac = upper_ac_audit_sim.get("mainCoolingAc") or {}
+    det_aux_ac = upper_ac_audit_sim.get("auxCoolingAc1F") or {}
+    if det_main_ac.get("detected") and det_main_ac.get("story") == "2F" and det_main_ac.get("xy"):
+        ac_hints_2f = [{"text": str(det_main_ac.get("rawText") or "冷房メインAC"), "xy": list(det_main_ac["xy"])}] + ac_hints_2f
     parapet_notes: list[str] = []
     seen_pn: set[str] = set()
     for st_m in (floor_2f, floor_1f):
@@ -1791,10 +1796,15 @@ def plan_baqool_plot(
                 triggers.append("LDK25㎡以上")
             if total_area_m2 >= float(stds["hvacRules"]["largeHouseThresholdM2"]):
                 triggers.append("延床132㎡(40坪)以上")
-            if ac_hints_1f:
+            if det_aux_ac.get("detected") and det_aux_ac.get("xy"):
+                triggers.append(f"図面記載あり({det_aux_ac.get('rawText')})")
+            elif ac_hints_1f:
                 triggers.append("図面記載あり")
             if triggers:
-                hint_1f_xy = tuple(float(v) for v in ac_hints_1f[0]["xy"]) if ac_hints_1f else (float(_room_bbox(ldk_r)[0]) + 250.0, float((_room_bbox(ldk_r)[1] + _room_bbox(ldk_r)[3]) * 0.5))
+                if det_aux_ac.get("detected") and det_aux_ac.get("xy"):
+                    hint_1f_xy = (float(det_aux_ac["xy"][0]), float(det_aux_ac["xy"][1]))
+                else:
+                    hint_1f_xy = tuple(float(v) for v in ac_hints_1f[0]["xy"]) if ac_hints_1f else (float(_room_bbox(ldk_r)[0]) + 250.0, float((_room_bbox(ldk_r)[1] + _room_bbox(ldk_r)[3]) * 0.5))
                 res_aux = snapper_1f.snap_to_wall_face(
                     hint_1f_xy,
                     item_w=800.0,

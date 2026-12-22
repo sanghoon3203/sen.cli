@@ -1041,6 +1041,93 @@ class TestSenSimPhysics(unittest.TestCase):
         self.assertGreaterEqual(float(sup["area_m2"]), 0.72)
         self.assertLessEqual(float(sup["area_m2"]), 2.40)
 
+    def test_upper_cooling_ac_detection_model_decode_and_blow_clearance(self) -> None:
+        from sen_sim.physics import extract_building_model, solve_scenario
+        from sen_sim.upper_ac import detect_upper_cooling_acs
+        from sen_sim.uvalue import compute_envelope
+
+        ir = {
+            "schema": "sen-building-ir/1",
+            "fileName": "upper_ac_test.jww",
+            "texts": [
+                {"text": "床下暖房用AC", "at": [6500.0, 2700.0], "sourceFile": "1f.jww"},
+                {"text": "冷房サブAC", "at": [6900.0, 1200.0], "sourceFile": "1f.jww"},
+                {"text": "冷房メインAC", "at": [2730.0, 5200.0], "sourceFile": "2f.jww"},
+                {"text": "エアコンCS-K285D-W", "at": [1000.0, -3000.0], "sourceFile": "04.平面図凡例.jww"},
+                {"text": "床下エアコンMSZ-NXV4026S-W", "at": [1000.0, -3300.0], "sourceFile": "04.平面図凡例.jww"},
+            ],
+            "assembly": {
+                "stories": [
+                    {
+                        "id": "1F",
+                        "kind": "floor",
+                        "elevationFlMm": 545.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [0.0, 0.0, 7280.0, 5460.0],
+                        "sourceFile": "1f.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "walls": [
+                            {"a": [0.0, 0.0], "b": [7280.0, 0.0]},
+                            {"a": [7280.0, 0.0], "b": [7280.0, 5460.0]},
+                            {"a": [0.0, 5460.0], "b": [7280.0, 5460.0]},
+                            {"a": [0.0, 0.0], "b": [0.0, 5460.0]},
+                        ],
+                        "rooms": [
+                            {"ref": "1F:room:1", "names": ["LDK"], "zoneKind": "habitable", "areaM2": 28.0, "bbox": [1820.0, 0.0, 7280.0, 5460.0]},
+                            {"ref": "1F:room:2", "names": ["玄関", "ホール"], "zoneKind": "non-habitable", "areaM2": 9.5, "bbox": [0.0, 0.0, 1820.0, 5460.0]},
+                        ],
+                    },
+                    {
+                        "id": "2F",
+                        "kind": "floor",
+                        "elevationFlMm": 3475.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [0.0, 0.0, 7280.0, 5460.0],
+                        "sourceFile": "2f.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "walls": [
+                            {"a": [0.0, 5460.0], "b": [7280.0, 5460.0]},
+                            {"a": [0.0, 0.0], "b": [7280.0, 0.0]},
+                            {"a": [0.0, 0.0], "b": [0.0, 5460.0]},
+                            {"a": [7280.0, 0.0], "b": [7280.0, 5460.0]},
+                        ],
+                        "rooms": [
+                            {"ref": "2F:room:1", "names": ["階段", "ホール"], "zoneKind": "stair", "areaM2": 8.0, "bbox": [1820.0, 2730.0, 3640.0, 5460.0]},
+                            {"ref": "2F:room:2", "names": ["主寝室"], "zoneKind": "habitable", "areaM2": 14.0, "bbox": [3640.0, 0.0, 7280.0, 5460.0]},
+                            {"ref": "2F:room:3", "names": ["洋室A"], "zoneKind": "habitable", "areaM2": 10.0, "bbox": [0.0, 0.0, 3640.0, 2730.0]},
+                        ],
+                    },
+                ]
+            },
+        }
+        uv = compute_envelope(ir, {"city": "札幌"})
+        m = extract_building_model(ir, uv)
+        res = detect_upper_cooling_acs(ir, m, uv)
+        self.assertEqual(res["detectedCount"], 2)
+        self.assertEqual(res["modelCode"], "CS-K285D-W")
+        self.assertAlmostEqual(res["ratedCoolingKw"], 2.8, delta=0.05)
+        m_ac = res["mainCoolingAc"]
+        a_ac = res["auxCoolingAc1F"]
+        self.assertTrue(m_ac["detected"])
+        self.assertEqual(m_ac["story"], "2F")
+        self.assertEqual(m_ac["roomRef"], "2F:room:1")
+        self.assertEqual(m_ac["wallSide"], "N")
+        self.assertEqual(m_ac["blowDir"], "S")
+        self.assertTrue(m_ac["blowClearanceOk"])
+        self.assertEqual(m_ac["placementGrade"], "optimal_stair_hall")
+        self.assertTrue(a_ac["detected"])
+        self.assertEqual(a_ac["story"], "1F")
+        self.assertEqual(a_ac["roomRef"], "1F:room:1")
+        # Verify summer cooling solver uses detected 2F main + 1F aux AC cleanly
+        cool_no_aux = solve_scenario(m, "cooling", {}, {"coolingMainRoomRef": m_ac["roomRef"], "coolingCapacityW": 3400.0})
+        cool_with_aux = solve_scenario(
+            m, "cooling", {},
+            {"coolingMainRoomRef": m_ac["roomRef"], "coolingCapacityW": 3400.0, "coolingAux1FRoomRef": a_ac["roomRef"], "auxCooling1FW": 2200.0},
+        )
+        ldk_no = next(r for r in cool_no_aux["rooms"] if r["ref"] == "1F:room:1")
+        ldk_wi = next(r for r in cool_with_aux["rooms"] if r["ref"] == "1F:room:1")
+        self.assertLessEqual(ldk_wi["macroTempC"], ldk_no["macroTempC"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,7 @@ from sen_sim.plot_pdf import build_plot_jww_ops, generate_plot_pdf
 from sen_sim.plot_planner import plan_baqool_plot
 from sen_sim.proof_pdf import generate_extraction_proof_pdf
 from sen_sim.recommender import build_stage1_companion_ops, build_stage2_draft_ops, recommend_grilles
+from sen_sim.upper_ac import detect_upper_cooling_acs
 from sen_sim.uvalue import compute_envelope
 
 
@@ -149,7 +150,33 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
         return optimize_baqool_v2(building_ir, uval, model, params, xy_map or {})
 
     winter_base = _run_heating({}) if run_heat else None
-    summer_base = solve_scenario(model, "cooling", {}, params) if run_cool else None
+    upper_ac_audit = detect_upper_cooling_acs(
+        building_ir,
+        model,
+        uval,
+        room_geom_by_ref=(winter_base or {}).get("hashiraRoomGeom"),
+    )
+
+    def _build_cooling_params() -> dict[str, Any]:
+        cp = dict(params)
+        m_ac = upper_ac_audit.get("mainCoolingAc")
+        a_ac = upper_ac_audit.get("auxCoolingAc1F")
+        if m_ac:
+            if m_ac.get("roomRef") and "coolingMainRoomRef" not in cp:
+                cp["coolingMainRoomRef"] = m_ac["roomRef"]
+            if m_ac.get("overVoid"):
+                cp["coolingOverVoid"] = True
+            if "coolingCapacityW" not in cp and m_ac.get("ratedCoolingKw"):
+                cp["coolingCapacityW"] = max(3400.0, float(m_ac["ratedCoolingKw"]) * 1000.0)
+        if a_ac and a_ac.get("detected"):
+            if a_ac.get("roomRef") and "coolingAux1FRoomRef" not in cp:
+                cp["coolingAux1FRoomRef"] = a_ac["roomRef"]
+            if "auxCooling1FW" not in cp:
+                cp["auxCooling1FW"] = float(a_ac.get("ratedCoolingKw") or 2.2) * 1000.0
+        return cp
+
+    cool_params = _build_cooling_params()
+    summer_base = solve_scenario(model, "cooling", {}, cool_params) if run_cool else None
 
     # 4. 2.5D Sub-Zone A/B/C Floor Grille Recommendations
     recs = recommend_grilles(model, winter_base or _run_heating({}), summer_base)
@@ -183,7 +210,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
         stage = f"Stage2_Applied_{apply_option}"
         d_ops, chosen_xy = build_stage2_draft_ops(apply_option, recs, story_offsets, target_story=target_story, overlay_target=overlay_target)
         winter_final = _run_heating(chosen_xy) if run_heat else None
-        summer_final = solve_scenario(model, "cooling", chosen_xy, params) if run_cool else None
+        summer_final = solve_scenario(model, "cooling", chosen_xy, cool_params) if run_cool else None
 
         if iteration == 1 and not committed_grilles and d_ops:
             converged = False
@@ -240,6 +267,11 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
                     "ops": c_ops,
                 })
             diagnostics.append({"level": "info", "message": f"Stage 2 Pass {iteration}: 作図済み床ガラリ({len(committed_grilles)}件)を検証し最終結果・図面を確定"})
+
+    if winter_final is not None:
+        winter_final["upperCoolingAcAudit"] = upper_ac_audit
+    if summer_final is not None:
+        summer_final["upperCoolingAcAudit"] = upper_ac_audit
 
     review_gate = _evaluate_review_gate(winter_final, summer_final, params)
     if review_gate["requiresDesignerReview"]:
@@ -330,6 +362,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             "committedGrilles": committed_grilles,
             "foundationAudit": (winter_final or {}).get("foundationAudit"),
             "chaseAudit": (winter_final or {}).get("chaseAudit"),
+            "upperCoolingAcAudit": upper_ac_audit,
             "heatSourceGuidance": (winter_final or {}).get("heatSourceGuidance"),
             "reviewGate": review_gate,
             "plotPlan": plot_plan,
