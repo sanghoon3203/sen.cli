@@ -702,23 +702,24 @@ def _generate_pil_pdf(
         def make_mapper(ox_=ox, oy_=oy, bx0_=bx0, by1_=by1, sc_=scale):
             return lambda pt: (ox_ + (float(pt[0]) - bx0_) * sc_, oy_ + (by1_ - float(pt[1])) * sc_)
 
+        def _room_render_polys(rm: Any) -> list[list[list[float]]]:
+            if len(rm.polygon_mm) >= 3:
+                return [rm.polygon_mm]
+            if getattr(rm, "sub_polygons_mm", None):
+                sps = [p for p in rm.sub_polygons_mm if len(p) >= 3]
+                if sps:
+                    return sps
+            sbs = getattr(rm, "sub_bboxes_mm", None) or [rm.bbox_mm]
+            return [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]] for b in sbs]
+
         map_pt = make_mapper()
         for r in s_rooms:
             sr = sim_by_ref.get(r.ref, {})
             tc = float(sr.get("macroTempC", sr.get("coreLowerTempC", 21.0)))
             tint = _temp_tint(tc, t_min, t_max)
-            if len(r.polygon_mm) >= 3:
-                polys_r = [r.polygon_mm]
-            elif getattr(r, "sub_polygons_mm", None):
-                polys_r = [p for p in r.sub_polygons_mm if len(p) >= 3]
-            else:
-                sbs = getattr(r, "sub_bboxes_mm", None) or [r.bbox_mm]
-                polys_r = [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]] for b in sbs]
-            for pr in polys_r:
+            for pr in _room_render_polys(r):
                 pts_px = [map_pt(p) for p in pr]
-                tdraw.polygon(pts_px, fill=(*tint, 44), outline=(*tint, 135))
-                if len(pts_px) >= 3:
-                    tdraw.line(pts_px + [pts_px[0]], fill=(*tint, 135), width=2)
+                tdraw.polygon(pts_px, fill=(*tint, 40))
 
         vp_data.append({
             "sid": sid,
@@ -763,6 +764,14 @@ def _generate_pil_pdf(
                 if r.has_exterior:
                     wx, wy = map_pt(r.window_pt_mm)
                     d1.rectangle([(wx - 18, wy - 4), (wx + 18, wy + 4)], fill=(220, 244, 255), outline=(14, 124, 188), width=2)
+
+        # Draw bold opaque block-division borders on top of CAD underlay (matches legend: 1F=blue, 2F=green)
+        blk_col = COLORS["blue"] if sid == "1F" else (COLORS["green"] if sid == "2F" else COLORS["slate"])
+        for r in s_rooms:
+            for pr in _room_render_polys(r):
+                pts_px = [map_pt(p) for p in pr]
+                if len(pts_px) >= 3:
+                    d1.line(pts_px + [pts_px[0]], fill=blk_col, width=6, joint="curve")
 
         for r in s_rooms:
             rec = recs_by_ref.get(r.ref)
@@ -928,13 +937,13 @@ def _generate_pil_pdf(
                 continue
             ptl = map_b((bb[0], bb[3]))
             pbr = map_b((bb[2], bb[1]))
-            col = COLORS["blue"] if bno == 1 else (COLORS["red"] if bno == 2 else (40, 140, 75))
+            col = COLORS["blue"] if bno == 1 else (COLORS["red"] if bno == 2 else (196, 36, 36))
             if bno == 1:
-                d1.rectangle([ptl, pbr], fill=(226, 242, 255), outline=col, width=4)
+                d1.rectangle([ptl, pbr], fill=(226, 242, 255), outline=col, width=7)
             elif bno == 2:
-                d1.rectangle([ptl, pbr], fill=(255, 238, 238), outline=col, width=4)
+                d1.rectangle([ptl, pbr], fill=(255, 238, 238), outline=col, width=7)
             else:
-                d1.rectangle([ptl, pbr], outline=col, width=2)
+                d1.rectangle([ptl, pbr], outline=col, width=6)
             b_cen_px[bno] = ((ptl[0] + pbr[0]) * 0.5, (ptl[1] + pbr[1]) * 0.5)
 
         # Draw crawlspace-to-crawlspace airflow arrows from baqoolRawResult
