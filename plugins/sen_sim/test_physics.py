@@ -725,6 +725,111 @@ class TestSenSimPhysics(unittest.TestCase):
         self.assertGreater(y_rooms[0].area_m2, 4.5)
         self.assertTrue(all(r.virtual_open_peers for r in m_c.rooms))
 
+    def test_block_zuke_topology_and_isoperimetric_guard(self) -> None:
+        from sen_sim.model_builder import build_baqool_spec_from_ir
+        from sen_sim.physics import extract_building_model
+        from sen_sim.uvalue import compute_envelope
+
+        # Two-story house with truncated CAD foundation perimeter (8.8m for 50m2!),
+        # fragmented 6-bay crawlspace, 4.3m2 closet, and enclosed 2.0m2 2F 書斎.
+        ir = {
+            "schema": "sen-building-ir/1",
+            "fileName": "bz_regression.jww",
+            "texts": [],
+            "assembly": {
+                "envelope": {
+                    "totalConditionedFloorAreaM2": 100.0,
+                    "totalConditionedVolumeM3": 240.0,
+                    "foundationAreaM2": 50.0,
+                    "upperRoofAreaM2": 50.0,
+                    "lowerRoofAreaM2": 0.0,
+                    "overhangFloorAreaM2": 0.0,
+                    "exteriorWallsByOrientation": {
+                        "S": {"netWallAreaM2": 22.0, "openingAreaM2": 6.0, "lengthMm": 8000.0},
+                        "N": {"netWallAreaM2": 24.0, "openingAreaM2": 4.0, "lengthMm": 8000.0},
+                        "E": {"netWallAreaM2": 18.0, "openingAreaM2": 3.0, "lengthMm": 6250.0},
+                        "W": {"netWallAreaM2": 18.0, "openingAreaM2": 3.0, "lengthMm": 6250.0},
+                    },
+                },
+                "foundation": {
+                    "outerPerimeterM": 8.84,  # Truncated single-edge extraction (impossible for 50m2)
+                    "zones": [
+                        {"no": 1, "name": "床下1", "role": "heat_source", "bbox": [0, 0, 3600, 3000], "areaM2": 10.8, "outerPerimeterM": 3.0},
+                        {"no": 2, "name": "床下2", "role": "crawlspace", "bbox": [3600, 0, 4800, 3000], "areaM2": 2.4, "outerPerimeterM": 1.2},
+                        {"no": 3, "name": "床下3", "role": "crawlspace", "bbox": [4800, 0, 6200, 3000], "areaM2": 2.8, "outerPerimeterM": 1.4},
+                        {"no": 4, "name": "床下4", "role": "crawlspace", "bbox": [6200, 0, 8000, 3000], "areaM2": 5.4, "outerPerimeterM": 3.2},
+                        {"no": 5, "name": "床下5", "role": "crawlspace", "bbox": [0, 3000, 4000, 6250], "areaM2": 13.0, "outerPerimeterM": 4.0},
+                        {"no": 6, "name": "床下6", "role": "crawlspace", "bbox": [4000, 3000, 8000, 6250], "areaM2": 13.0, "outerPerimeterM": 4.0},
+                    ],
+                    "openings": [
+                        {"fromZone": 1, "toZone": 2, "netWidthMm": 760},
+                        {"fromZone": 2, "toZone": 3, "netWidthMm": 760},
+                        {"fromZone": 3, "toZone": 4, "netWidthMm": 760},
+                        {"fromZone": 1, "toZone": 5, "netWidthMm": 760},
+                        {"fromZone": 5, "toZone": 6, "netWidthMm": 760},
+                    ],
+                },
+                "stories": [
+                    {
+                        "id": "1F",
+                        "kind": "floor",
+                        "elevationFlMm": 545.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [0.0, 0.0, 8000.0, 6250.0],
+                        "sourceFile": "1f.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "walls": [],
+                        "rooms": [
+                            {"ref": "1F:room:1", "names": ["LDK"], "zoneKind": "habitable", "areaM2": 26.0, "bbox": [0.0, 0.0, 4500.0, 6250.0]},
+                            {"ref": "1F:room:2", "names": ["洋室A"], "zoneKind": "habitable", "areaM2": 12.0, "bbox": [4500.0, 0.0, 8000.0, 3400.0]},
+                            {"ref": "1F:room:3", "names": ["ホール"], "zoneKind": "non-habitable", "areaM2": 12.0, "bbox": [4500.0, 3400.0, 8000.0, 6250.0]},
+                        ],
+                    },
+                    {
+                        "id": "2F",
+                        "kind": "floor",
+                        "elevationFlMm": 3475.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [0.0, 0.0, 8000.0, 6250.0],
+                        "sourceFile": "2f.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "walls": [],
+                        "rooms": [
+                            {"ref": "2F:room:1", "names": ["主寝室"], "zoneKind": "habitable", "areaM2": 16.0, "bbox": [0.0, 0.0, 4000.0, 4000.0]},
+                            {"ref": "2F:room:2", "names": ["クローゼット"], "zoneKind": "non-habitable", "areaM2": 4.3, "bbox": [0.0, 4000.0, 4000.0, 5100.0]},
+                            {"ref": "2F:room:3", "names": ["書斎"], "zoneKind": "habitable", "areaM2": 2.0, "bbox": [4000.0, 0.0, 5400.0, 1500.0]},
+                            {"ref": "2F:room:4", "names": ["洋室B"], "zoneKind": "habitable", "areaM2": 12.0, "bbox": [5400.0, 0.0, 8000.0, 4600.0]},
+                            {"ref": "2F:room:5", "names": ["ホール"], "zoneKind": "non-habitable", "areaM2": 8.0, "bbox": [4000.0, 1500.0, 5400.0, 6250.0]},
+                        ],
+                    },
+                ],
+            },
+        }
+        uv = compute_envelope(ir, {"city": "札幌"})
+        # 1. Isoperimetric perimeter guard prevents psi_b_eff blowup (>0.75) from truncated 8.84m perimeter
+        self.assertGreaterEqual(uv["foundationComparison"]["outerPerimeterM"], 28.0)
+        self.assertLess(uv["foundationComparison"]["selectedPsiWMK"], 0.65)
+
+        m = extract_building_model(ir, uv)
+        # 2. 4.3m2 クローゼット absorbed into adjacent 2F bedroom (no detached frozen closet block)
+        self.assertFalse(any(r.name == "クローゼット" for r in m.rooms))
+
+        spec, _ = build_baqool_spec_from_ir(ir, uv, m, {"outdoorTempC": -5.0, "heatSourceTempC": 26.0})
+        rooms_by_no = {int(r["no"]): r for r in spec["rooms"]}
+        pairs = spec["heat"]["pairs"]
+        f12_cnt = sum(1 for p in pairs if {rooms_by_no[p["a"]]["floor"], rooms_by_no[p["b"]]["floor"]} == {"1F", "2F"})
+        bb_cnt = sum(1 for p in pairs if rooms_by_no[p["a"]]["floor"] == "B" and rooms_by_no[p["b"]]["floor"] == "B")
+        # 3. Inter-story 1F<->2F and crawlspace B<->B thermal pairs are generated
+        self.assertGreaterEqual(f12_cnt, 3)
+        self.assertGreaterEqual(bb_cnt, 3)
+        # 4. Crawlspace consolidated cleanly (<= 5 blocks for 50m2 footprint) with wide openings (>= 1.6m)
+        b_cnt = sum(1 for r in spec["rooms"] if r["floor"] == "B")
+        self.assertLessEqual(b_cnt, 5)
+        self.assertTrue(all(float(f["width"]) >= 1.6 for f in spec["openings"]["foundation"]))
+        # 5. Enclosed 2F 2.0m2 書斎 receives its own vertical chase duct
+        duct_names = {d.get("room_name") for d in spec["openings"]["ducts"]}
+        self.assertIn("書斎", duct_names)
+
 
 if __name__ == "__main__":
     unittest.main()

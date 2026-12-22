@@ -526,7 +526,7 @@ def _build_baqool_crawlspace_blocks(
     bb_sup_raw = [round(sx - sup_half, 1), round(sy - sup_half, 1), round(sx + sup_half, 1), round(sy + sup_half, 1)]
 
     def _subdivide_heat_source(z_hs: dict[str, Any], anchor: tuple[float, float], next_orig_no: int) -> tuple[dict[str, Any], list[dict[str, Any]], list[tuple[int, int, float]]]:
-        """Subdivide oversized ② 熱源室 (> 8.5 m² or > 3.1 m span) on 910mm/455mm module grid around `anchor`."""
+        """Subdivide oversized ② 熱源室 (> 14.0 m² or > 4.0 m span) on 910mm/455mm module grid around `anchor`."""
         cur = dict(z_hs)
         cur["bbox"] = list(z_hs["bbox"])
         cur["orig_nos"] = list(z_hs["orig_nos"])
@@ -536,17 +536,17 @@ def _build_baqool_crawlspace_blocks(
         for _ in range(2):
             zb = cur["bbox"]
             dx, dy = zb[2] - zb[0], zb[3] - zb[1]
-            if dx <= 3100.0 and dy <= 3100.0 and cur["area_m2"] <= 8.5:
+            if dx <= 4000.0 and dy <= 4000.0 and cur["area_m2"] <= 14.0:
                 break
             axis = 0 if dx >= dy else 1
             span = zb[2 + axis] - zb[axis]
-            if span <= 3100.0:
+            if span <= 4000.0:
                 axis = 1 - axis
                 span = zb[2 + axis] - zb[axis]
-                if span <= 3100.0:
+                if span <= 4000.0:
                     break
-            # Target 2.5~3.0 modules (2275 ~ 2730 mm) centered near `anchor`, keeping remainder >= 1365 mm
-            target_len = 2275.0 if span <= 4200.0 else 2730.0
+            # Target 3.0~3.5 modules (2730 ~ 3185 mm) centered near `anchor`, keeping remainder >= 1365 mm
+            target_len = 2730.0 if span <= 5000.0 else 3185.0
             a_coord = anchor[axis]
             if a_coord <= (zb[axis] + zb[2 + axis]) * 0.5:
                 # Keep lower side as ② 熱源室
@@ -662,19 +662,31 @@ def _build_baqool_crawlspace_blocks(
                 "overlap_1f": list(z.get("overlap1FRooms") or []),
             })
 
-        # Merge only tiny sliver zones (< 1.3 m²) into closest neighbor bay
+        # Consolidate tiny slivers (< 3.5 m²) and over-fragmented crawlspace bays into BAQOOL 4~6 bay standard
+        f1_footprint_m2 = sum(r.area_m2 for r in r1_rooms) if r1_rooms else 65.0
+        target_max_work = 4 if f1_footprint_m2 <= 65.0 else (5 if f1_footprint_m2 <= 105.0 else 6)
         while len(work_zones) > 2:
-            sliver_i = next(
-                (i for i, wz in enumerate(work_zones) if wz["area_m2"] < 1.3 and wz["role"] not in ("supply", "heat_source")),
-                None,
-            )
+            small_cands = [
+                i for i, wz in enumerate(work_zones)
+                if wz["role"] not in ("supply", "heat_source") and wz["area_m2"] < 3.5
+            ]
+            if small_cands:
+                sliver_i = min(small_cands, key=lambda i: work_zones[i]["area_m2"])
+            elif len(work_zones) > target_max_work:
+                non_core = [i for i, wz in enumerate(work_zones) if wz["role"] not in ("supply", "heat_source")]
+                sliver_i = min(non_core, key=lambda i: work_zones[i]["area_m2"]) if non_core else None
+            else:
+                sliver_i = None
             if sliver_i is None:
                 break
             sl = work_zones[sliver_i]
             best_j = max(
-                (j for j in range(len(work_zones)) if j != sliver_i),
+                (j for j in range(len(work_zones)) if j != sliver_i and work_zones[j]["role"] != "supply"),
                 key=lambda j: (_bb_edge_len(sl["bbox"], work_zones[j]["bbox"]), -_dist(_bb_cen(sl["bbox"]), _bb_cen(work_zones[j]["bbox"]))),
+                default=None,
             )
+            if best_j is None:
+                break
             tgt = work_zones[best_j]
             tb, sb = tgt["bbox"], sl["bbox"]
             tgt["bbox"] = [min(tb[0], sb[0]), min(tb[1], sb[1]), max(tb[2], sb[2]), max(tb[3], sb[3])]
@@ -778,6 +790,7 @@ def _build_baqool_crawlspace_blocks(
                     if key_c not in seen_fp:
                         seen_fp.add(key_c)
                         fnd_openings_spec.append({"from": ua, "to": va, "width": w_cut, "height": 0.2, "ratio": 0.8})
+            b_by_no = {int(b["no"]): b for b in crawl_blocks if int(b["no"]) >= 2}
             for fo in fnd_src.get("openings") or []:
                 fa_no = orig_to_new.get(int(fo["fromZone"]))
                 tb_no = orig_to_new.get(int(fo["toZone"]))
@@ -789,15 +802,22 @@ def _build_baqool_crawlspace_blocks(
                 if key in seen_fp:
                     continue
                 seen_fp.add(key)
+                raw_w_m = float(fo.get("netWidthMm", 760.0)) / 1000.0
+                shared_mm = (
+                    _bb_edge_len(b_by_no[fa_no]["bbox"], b_by_no[tb_no]["bbox"], tol=650.0)
+                    if (fa_no in b_by_no and tb_no in b_by_no)
+                    else 0.0
+                )
+                # Real BAQOOL interior girder lines with 鋼製束 + 人通口 carry 75-85% of open span (2.0~3.6m in golden models)
+                eff_w_m = max(raw_w_m, min(3.4, max(2.0, shared_mm * 0.80 / 1000.0))) if shared_mm >= 1400.0 else max(1.6, raw_w_m)
                 fnd_openings_spec.append({
                     "from": fa_no,
                     "to": tb_no,
-                    "width": max(0.75, float(fo.get("netWidthMm", 760.0)) / 1000.0),
+                    "width": round(eff_w_m, 2),
                     "height": 0.2,
                     "ratio": 0.8,
                 })
 
-            b_by_no = {int(b["no"]): b for b in crawl_blocks if int(b["no"]) >= 2}
             bay_nos = sorted(b_by_no.keys())
             for ii in range(len(bay_nos)):
                 for jj in range(ii + 1, len(bay_nos)):
@@ -811,7 +831,7 @@ def _build_baqool_crawlspace_blocks(
                         fnd_openings_spec.append({
                             "from": u_no,
                             "to": v_no,
-                            "width": round(min(2.4, max(0.91, shared_mm * 0.5 / 1000.0)), 2),
+                            "width": round(min(3.5, max(1.8, shared_mm * 0.80 / 1000.0)), 2),
                             "height": 0.2,
                             "ratio": 0.8,
                         })
@@ -838,7 +858,8 @@ def _build_baqool_crawlspace_blocks(
                     ((_dist(_bb_cen(b_by_no[u]["bbox"]), _bb_cen(b_by_no[v]["bbox"])), u, v) for u in visited for v in unvis),
                     key=lambda x: x[0],
                 )
-                fnd_openings_spec.append({"from": u_conn, "to": v_iso, "width": 1.2, "height": 0.2, "ratio": 0.8, "autoBridged": True})
+                fnd_openings_spec.append({"from": u_conn, "to": v_iso, "width": 2.4, "height": 0.2, "ratio": 0.8, "autoBridged": True})
+                seen_fp.add((min(u_conn, v_iso), max(u_conn, v_iso)))
                 adj_fnd[u_conn].add(v_iso)
                 adj_fnd[v_iso].add(u_conn)
                 visited.add(v_iso)
@@ -850,6 +871,53 @@ def _build_baqool_crawlspace_blocks(
                             visited.add(nb)
                             q2.append(nb)
                 auto_bridged_cnt += 1
+
+            # Ring-mesh guard: if any peripheral bay has only degree 1 (dead-end thermal pocket), link to 2nd closest bay
+            if len(b_by_no) >= 4:
+                for b_leaf in sorted(b_by_no.keys()):
+                    if b_leaf == 2 or len(adj_fnd.get(b_leaf, ())) >= 2:
+                        continue
+                    cands_ring = [
+                        other for other in b_by_no
+                        if other != b_leaf and (min(b_leaf, other), max(b_leaf, other)) not in seen_fp
+                    ]
+                    if cands_ring:
+                        peer_r = min(
+                            cands_ring,
+                            key=lambda o: _dist(_bb_cen(b_by_no[b_leaf]["bbox"]), _bb_cen(b_by_no[o]["bbox"])),
+                        )
+                        key_r = (min(b_leaf, peer_r), max(b_leaf, peer_r))
+                        seen_fp.add(key_r)
+                        fnd_openings_spec.append({"from": b_leaf, "to": peer_r, "width": 2.2, "height": 0.2, "ratio": 0.8, "autoBridged": True})
+                        adj_fnd[b_leaf].add(peer_r)
+                        adj_fnd[peer_r].add(b_leaf)
+                        auto_bridged_cnt += 1
+
+            # BFS Hop-Depth Guard: prevent 3+ hop serial thermal starvation chains away from ② 熱源室
+            def _bfs_hops_from_2() -> dict[int, int]:
+                hops_m = {2: 0}
+                q_h = [2]
+                while q_h:
+                    c_no = q_h.pop(0)
+                    for nb_no in adj_fnd.get(c_no, ()):
+                        if nb_no not in hops_m:
+                            hops_m[nb_no] = hops_m[c_no] + 1
+                            q_h.append(nb_no)
+                return hops_m
+
+            init_hops = _bfs_hops_from_2()
+            far_bays = sorted(
+                [no for no, h_val in init_hops.items() if no != 2 and h_val >= 3],
+                key=lambda no: -init_hops[no],
+            )
+            for far_no in far_bays:
+                key_2f = (2, far_no)
+                if key_2f not in seen_fp:
+                    fnd_openings_spec.append({"from": 2, "to": far_no, "width": 2.0, "height": 0.2, "ratio": 0.8, "autoBridged": True})
+                    seen_fp.add(key_2f)
+                    adj_fnd[2].add(far_no)
+                    adj_fnd[far_no].add(2)
+                    auto_bridged_cnt += 1
 
             foundation_audit = {
                 "source": "cad_foundation",
@@ -1201,7 +1269,24 @@ def build_baqool_spec_from_ir(
             ext_entry["door"] = [door_area_room, 1.0]
         heat_ext[str(rno)] = ext_entry
 
-    # Inter-room partition walls
+    # Inter-bay B <-> B crawlspace thermal coupling pairs (matching golden BAQOOL models)
+    seen_heat_pairs: set[tuple[int, int]] = {
+        (min(int(p["a"]), int(p["b"])), max(int(p["a"]), int(p["b"]))) for p in heat_pairs
+    }
+    for fop in fnd_openings_spec:
+        fa_n, fb_n = int(fop["from"]), int(fop["to"])
+        pk = (min(fa_n, fb_n), max(fa_n, fb_n))
+        if fa_n != fb_n and pk not in seen_heat_pairs:
+            seen_heat_pairs.add(pk)
+            heat_pairs.append({
+                "a": pk[0],
+                "b": pk[1],
+                "e": round(max(float(fop.get("width", 1.8)), 1.5), 2),
+                "g": round(fl1_m, 3),
+                "u": 2.0,
+            })
+
+    # Inter-room partition walls (same story)
     all_rooms = r1_rooms + r2_rooms
     for i in range(len(all_rooms)):
         for j in range(i + 1, len(all_rooms)):
@@ -1222,13 +1307,48 @@ def build_baqool_spec_from_ir(
                 sub_bbs2=rb.sub_bboxes_mm,
             )
             if slen and slen > 0.3:
-                heat_pairs.append({
-                    "a": room_no_by_ref[ra.ref],
-                    "b": room_no_by_ref[rb.ref],
-                    "e": round(slen, 2),
-                    "g": round(ra.ch_m, 2),
-                    "u": 2.0,
-                })
+                na_p, nb_p = room_no_by_ref[ra.ref], room_no_by_ref[rb.ref]
+                pk = (min(na_p, nb_p), max(na_p, nb_p))
+                if pk not in seen_heat_pairs:
+                    seen_heat_pairs.add(pk)
+                    heat_pairs.append({
+                        "a": pk[0],
+                        "b": pk[1],
+                        "e": round(slen, 2),
+                        "g": round(ra.ch_m, 2),
+                        "u": 2.0,
+                    })
+
+    # Inter-story 1F <-> 2F floor/ceiling thermal coupling pairs (U = 2.0 W/m2K)
+    if r1_rooms and r2_rooms:
+        def _room_pair_overlap_m2(r_a: RoomZone, r_b: RoomZone) -> float:
+            bbs_a = r_a.sub_bboxes_mm or [r_a.bbox_mm]
+            bbs_b = r_b.sub_bboxes_mm or [r_b.bbox_mm]
+            return sum(_bbox_overlap_m2(ba, bb_) for ba in bbs_a for bb_ in bbs_b)
+
+        top_1f = sorted(r1_rooms, key=lambda r: -r.area_m2)[: max(2, min(4, len(r1_rooms)))]
+        top_1f_area = max(sum(r.area_m2 for r in top_1f), 1.0)
+        for r2 in r2_rooms:
+            target_a2 = max(0.5, r2.area_m2 - r2.overhang_m2)
+            overlaps = [(r1, _room_pair_overlap_m2(r1, r2)) for r1 in r1_rooms]
+            overlaps = [(r1, ov) for r1, ov in overlaps if ov >= 0.35]
+            if overlaps:
+                ov_sum = sum(ov for _, ov in overlaps)
+                scale = min(1.35, target_a2 / ov_sum) if ov_sum > 0.1 else 1.0
+                for r1, ov in overlaps:
+                    eff_ov = round(ov * scale, 2)
+                    pk = (min(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]), max(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]))
+                    if eff_ov >= 0.35 and pk not in seen_heat_pairs:
+                        seen_heat_pairs.add(pk)
+                        heat_pairs.append({"a": pk[0], "b": pk[1], "e": eff_ov, "g": 1.0, "u": 2.0})
+            else:
+                # Fallback when 1F/2F plans lack spatial registration: distribute proportionally over main 1F rooms
+                for r1 in top_1f:
+                    eff_ov = round(target_a2 * r1.area_m2 / top_1f_area, 2)
+                    pk = (min(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]), max(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]))
+                    if eff_ov >= 0.35 and pk not in seen_heat_pairs:
+                        seen_heat_pairs.add(pk)
+                        heat_pairs.append({"a": pk[0], "b": pk[1], "e": eff_ov, "g": 1.0, "u": 2.0})
 
     # --- 4. Openings: Interior Doors, Open Boundaries, Stairs, Voids ---
     inter_1f: list[dict[str, Any]] = []
@@ -1397,13 +1517,20 @@ def build_baqool_spec_from_ir(
     ]
     ducts_spec: list[dict[str, Any]] = []
     chase_audit: list[dict[str, Any]] = []
-    hab_2f_cnt = len([r for r in r2_rooms if r.zone_kind == "habitable"])
+    hab_2f_nos = {room_no_by_ref[r.ref] for r in r2_rooms if r.zone_kind == "habitable"}
+    open_2f_peers: dict[int, set[int]] = {}
+    for db in doorless_bounds:
+        da, db_n = int(db["from"]), int(db["to"])
+        open_2f_peers.setdefault(da, set()).add(db_n)
+        open_2f_peers.setdefault(db_n, set()).add(da)
+    hab_2f_cnt = len(hab_2f_nos)
     for r2 in r2_rooms:
         if r2.zone_kind != "habitable":
             continue
-        if r2.area_m2 < 3.0 and hab_2f_cnt >= 2:
-            continue
         r2_no = room_no_by_ref[r2.ref]
+        # Only skip a tiny (<3m2) 2F study/den if it already shares a doorless open boundary with another 2F habitable room
+        if r2.area_m2 < 3.0 and hab_2f_cnt >= 2 and bool(open_2f_peers.get(r2_no, set()) & (hab_2f_nos - {r2_no})):
+            continue
         cand = _rank_chase_candidates_for_2f_room(r2, r1_rooms, cad_chases_all)
         src_b = warm_block_for_1f.get(cand["r1_room_ref"], 2) if cand.get("r1_room_ref") else 2
         if not cand.get("r1_room_ref"):
@@ -1602,6 +1729,40 @@ def build_baqool_spec_from_ir(
         if not progressed:
             break
 
+    # Guarantee every interior-door-connected pair has a partition heat pair and no 1F/2F block is thermally orphaned
+    story_by_no = {room_no_by_ref[rz.ref]: rz.story for rz in all_rooms}
+    same_floor_heat_cnt: dict[int, int] = {room_no_by_ref[rz.ref]: 0 for rz in all_rooms}
+    for hp in heat_pairs:
+        ha, hb = int(hp["a"]), int(hp["b"])
+        if ha in story_by_no and hb in story_by_no and story_by_no[ha] == story_by_no[hb]:
+            same_floor_heat_cnt[ha] += 1
+            same_floor_heat_cnt[hb] += 1
+    for it_d in inter_1f + inter_2f:
+        da, db_n = int(it_d["from"]), int(it_d["to"])
+        pk = (min(da, db_n), max(da, db_n))
+        if da in story_by_no and db_n in story_by_no and story_by_no[da] == story_by_no[db_n] and pk not in seen_heat_pairs:
+            seen_heat_pairs.add(pk)
+            ch_val = round(rz_by_no[da].ch_m, 2) if da in rz_by_no else 2.4
+            heat_pairs.append({"a": pk[0], "b": pk[1], "e": 2.4, "g": ch_val, "u": 2.0})
+            same_floor_heat_cnt[da] += 1
+            same_floor_heat_cnt[db_n] += 1
+    for rz in all_rooms:
+        rno = room_no_by_ref[rz.ref]
+        if same_floor_heat_cnt.get(rno, 0) > 0:
+            continue
+        same_story_others = [o for o in all_rooms if o.story == rz.story and o.ref != rz.ref]
+        if not same_story_others:
+            continue
+        peer = min(same_story_others, key=lambda o: _dist(o.centroid_mm, rz.centroid_mm))
+        pno = room_no_by_ref[peer.ref]
+        pk = (min(rno, pno), max(rno, pno))
+        if pk not in seen_heat_pairs:
+            seen_heat_pairs.add(pk)
+            est_len = round(min(4.5, max(1.8, math.sqrt(max(rz.area_m2, 1.0)))), 2)
+            heat_pairs.append({"a": pk[0], "b": pk[1], "e": est_len, "g": round(rz.ch_m, 2), "u": 2.0})
+            same_floor_heat_cnt[rno] += 1
+            same_floor_heat_cnt[pno] += 1
+
     cond_p = params.get("conditions") if isinstance(params.get("conditions"), dict) else {}
     heat_source_c = float(
         params["heatSourceTempC"]
@@ -1740,22 +1901,56 @@ def optimize_baqool_v2(
             opt_log[-1]["action"] = "target_met"
             break
 
-        # Upgrade coldest 1F room grille or coldest 2F chase
+        # Upgrade coldest 1F room grille or coldest 2F chase (avoiding non-habitable oversizing & backflow grilles)
         upgraded = False
+        # Detect rooms whose 1F floor grille currently flows backward (downward into crawlspace)
+        backflow_1f: set[int] = set()
+        for fl_o in sim_res.get("openings") or []:
+            if "床ガラリ" in str(fl_o.get("name", "")) and float(fl_o.get("m3h", 0.0)) > 1.0:
+                if int(fl_o.get("from", 0)) > len(audit["crawlspaceBlocks"]) and int(fl_o.get("to", 0)) <= len(audit["crawlspaceBlocks"]):
+                    backflow_1f.add(int(fl_o["from"]))
+
+        # If spread is excessive because a hot room directly above ② 熱源室 short-circuits warm air, throttle it first
+        if spread > target_spread:
+            hot_hab_1f = sorted(
+                [rz for rz in model.rooms if rz.story == "1F" and rz.zone_kind == "habitable" and room_no_by_ref[rz.ref] in grille_state],
+                key=lambda rz: -temp_by_no.get(room_no_by_ref[rz.ref], 0.0),
+            )
+            if hot_hab_1f:
+                h_rz = hot_hab_1f[0]
+                h_no = room_no_by_ref[h_rz.ref]
+                if temp_by_no.get(h_no, 0.0) >= hab_min + target_spread and grille_state[h_no] >= 2:
+                    nxt = grille_state[h_no] - 1
+                    grille_state[h_no] = nxt
+                    gtype, cnt, label, _ = GRILLE_LADDER[nxt]
+                    for fg in spec["openings"]["floor_grilles"]:
+                        if fg["room_no"] == h_no:
+                            fg["type"] = gtype
+                            fg["count"] = cnt
+                    opt_log[-1]["action"] = f"balance_throttle_hot_1f:{h_rz.name}->{label}"
+                    upgraded = True
+
         cold_rooms = sorted(
             [rz for rz in model.rooms if rz.zone_kind != "bath" and "玄関" not in rz.name],
             key=lambda rz: temp_by_no.get(room_no_by_ref[rz.ref], 99.0),
         )
         for rz in cold_rooms:
+            if upgraded:
+                break
             rno = room_no_by_ref[rz.ref]
             t_cur = temp_by_no.get(rno, 25.0)
             req = target_hab if rz.zone_kind == "habitable" else target_nonhab
             if t_cur >= req and spread <= target_spread:
                 continue
             if rz.story == "1F" and rno in grille_state:
+                if rno in backflow_1f:
+                    # Do not enlarge a grille currently draining room air downward into the crawlspace
+                    continue
                 cur_idx = grille_state[rno]
                 if "トイレ" in rz.name or "WC" in rz.name.upper() or rz.area_m2 < 2.5:
                     max_idx = 0
+                elif rz.zone_kind != "habitable":
+                    max_idx = 1  # Keep utility / UT / corridor grilles <= YV-15079 so they never starve bedrooms
                 else:
                     max_idx = 2 if rz.area_m2 < 6.0 else (4 if rz.area_m2 < 18.0 else len(GRILLE_LADDER) - 1)
                 if cur_idx < max_idx:

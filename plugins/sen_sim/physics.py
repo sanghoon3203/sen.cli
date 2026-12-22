@@ -215,9 +215,9 @@ def _is_small_absorbable_storage(name: str, area_m2: float) -> bool:
     if any(k in s for k in ("土間収納",)) or any(k in up for k in ("SCL", "SIC")):
         return area_m2 < 4.0
     if any(k in s for k in ("収納", "物入", "押入", "納戸")):
-        return area_m2 < 4.0
+        return area_m2 < 5.0
     if "クローゼット" in s or up == "CL":
-        return area_m2 < 3.5
+        return area_m2 < 5.5
     return False
 
 

@@ -1103,8 +1103,9 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
             perim_est *= 0.55
         if perim_est > 8.0:
             fnd_perim_hint = perim_est
-    if fnd_perim_hint <= 0.0:
-        fnd_perim_hint = 4.0 * math.sqrt(max(fnd_area_hint, 10.0))
+    min_rect_perim_hint = 4.0 * math.sqrt(max(fnd_area_hint, 10.0))
+    if fnd_perim_hint < 0.88 * min_rect_perim_hint:
+        fnd_perim_hint = round(min_rect_perim_hint * 1.05, 2)
     fnd_cfg = dict(u_spec.get("foundation") or {})
     if "wall_mat" not in fnd_cfg and "wall_m" not in fnd_cfg:
         for dk, dv in DEFAULT_FOUNDATION_SPEC.items():
@@ -1284,6 +1285,11 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         vol_m3 = floor_area_m2 * 2.4
 
     # Recompute foundation A/B comparison on exact foundation_m2 & perimeter
+    # Isoperimetric guard: a rectilinear foundation of area A cannot have outer perimeter < 4*sqrt(A).
+    # Partial CAD footing extractions (e.g. 8.8m for 44m2) otherwise blow up legacy Foundation B psi > 1.1 W/mK.
+    min_rect_perim = 4.0 * math.sqrt(max(foundation_m2, 10.0))
+    if fnd_perim_hint < 0.88 * min_rect_perim:
+        fnd_perim_hint = round(min_rect_perim * 1.05, 2)
     center_a = max(0.0, foundation_m2 - fnd_perim_hint + 4.0)
     fnd_cmp = calc_foundation_a_and_b(fnd_cfg, fnd_perim_hint, center_a, max(foundation_m2, 10.0), fnd_method_ov)
     if "foundation" not in direct_u and "foundation" not in jww_u_vals:
