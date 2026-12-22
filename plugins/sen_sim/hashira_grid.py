@@ -745,125 +745,472 @@ def build_hashira_grid_zoning(
             hcx, hcy = _cells_centroid(crawl_pool, xs, ys)
             sup_anchor = (hcx, hcy)
 
-    # Pick exact 1 cell (closest to 0.83 ~ 1.8 m²) in crawl_pool for ① 給気室
     def _cell_cen(c: tuple[int, int]) -> tuple[float, float]:
         return ((xs[c[0]] + xs[c[0] + 1]) * 0.5, (ys[c[1]] + ys[c[1] + 1]) * 0.5)
 
     def _cell_a(c: tuple[int, int]) -> float:
         return (xs[c[0] + 1] - xs[c[0]]) * (ys[c[1] + 1] - ys[c[1]]) / 1.0e6
 
-    # Pick ① 給気室 cell closest to sup_anchor that NEVER creates a corridor pinch or disconnects crawl_pool
-    def _crawl_choke_penalty(c: tuple[int, int]) -> float:
-        rem_test = crawl_pool - {c}
-        if len(_connected_components(rem_test)) > 1:
-            return 100000.0
-        # Penalize throat cells sandwiched between two opposite non-crawlspace boundaries (e.g. north wall & 玄関)
-        h_open = ((c[0] - 1, c[1]) in crawl_pool) and ((c[0] + 1, c[1]) in crawl_pool)
-        v_open = ((c[0], c[1] - 1) in crawl_pool) and ((c[0], c[1] + 1) in crawl_pool)
-        h_blocked = ((c[0] - 1, c[1]) not in crawl_pool) and ((c[0] + 1, c[1]) not in crawl_pool)
-        v_blocked = ((c[0], c[1] - 1) not in crawl_pool) and ((c[0], c[1] + 1) not in crawl_pool)
-        # If cell is on a 1-cell-thick or 2-cell-thick horizontal/vertical bridge between house halves, strongly avoid it!
-        if (h_open and v_blocked) or (v_open and h_blocked):
-            return 25000.0
-        # Also penalize interior cells (4 crawlspace neighbors) over clean corner/edge cells against exterior wall
-        nb_cnt = sum(1 for nb in ((c[0] + 1, c[1]), (c[0] - 1, c[1]), (c[0], c[1] + 1), (c[0], c[1] - 1)) if nb in crawl_pool)
-        return 2500.0 if nb_cnt >= 4 else (900.0 if nb_cnt == 3 else 0.0)
-
-    sup_cands = sorted(
-        crawl_pool,
-        key=lambda c: (
-            _crawl_choke_penalty(c)
-            + math.hypot(_cell_cen(c)[0] - sup_anchor[0], _cell_cen(c)[1] - sup_anchor[1])
-            + abs(_cell_a(c) - 1.1) * 400.0
-        ),
-    )
-    sup_cell = sup_cands[0]
-    sup_cells = {sup_cell}
-    # Ensure ① 給気室 is at least ~0.83 m² (910x910 FP板): if a 455mm half-module cell is < 0.70 m², pair 1 adjacent cell
-    if _cells_area_m2(sup_cells, xs, ys) < 0.70:
-        adj_sup = [
-            nb for nb in ((sup_cell[0] + 1, sup_cell[1]), (sup_cell[0] - 1, sup_cell[1]), (sup_cell[0], sup_cell[1] + 1), (sup_cell[0], sup_cell[1] - 1))
-            if nb in crawl_pool and len(_connected_components(crawl_pool - (sup_cells | {nb}))) == 1
-        ]
-        if adj_sup:
-            pair_c = min(
-                adj_sup,
-                key=lambda nb: abs(_cells_area_m2(sup_cells | {nb}, xs, ys) - 0.83) * 1000.0 + _crawl_choke_penalty(nb) * 0.2,
-            )
-            if _cells_area_m2(sup_cells | {pair_c}, xs, ys) <= 1.9:
-                sup_cells.add(pair_c)
-    rem_crawl = crawl_pool - sup_cells
-
-    # 4. Grow `② 熱源室` as a clean 柱芯 rectangle (24% ~ 38% of crawlspace, ~12 ~ 24 m²) around `ac_anchor`
-    tot_crawl_a = _cells_area_m2(rem_crawl, xs, ys)
-    target_hs_a = max(8.5, min(24.0, tot_crawl_a * 0.34))
-    seed_hs = min(
-        rem_crawl,
-        key=lambda c: math.hypot(_cell_cen(c)[0] - ac_anchor[0], _cell_cen(c)[1] - ac_anchor[1]),
-    )
-    # Grow an axis-aligned rectangle [rx0..rx1] x [ry0..ry1] strictly inside rem_crawl
-    rx0, rx1, ry0, ry1 = seed_hs[0], seed_hs[0], seed_hs[1], seed_hs[1]
-
     def _rect_cells(a0: int, a1: int, b0: int, b1: int) -> set[tuple[int, int]]:
         return {(x, y) for x in range(a0, a1 + 1) for y in range(b0, b1 + 1)}
 
-    for _ in range(30):
-        cur_cells = _rect_cells(rx0, rx1, ry0, ry1)
-        cur_a = _cells_area_m2(cur_cells, xs, ys)
-        if cur_a >= target_hs_a:
-            break
-        # Try expanding in each of the 4 directions if all added cells exist in rem_crawl
-        expansions: list[tuple[float, tuple[int, int, int, int]]] = []
-        ldk_cells = f1_cells_by_ref.get(ldk_room.ref, set())
-        for cand_rect in (
-            (rx0 - 1, rx1, ry0, ry1),
-            (rx0, rx1 + 1, ry0, ry1),
-            (rx0, rx1, ry0 - 1, ry1),
-            (rx0, rx1, ry0, ry1 + 1),
-        ):
-            a0, a1, b0, b1 = cand_rect
-            if a0 < 0 or a1 >= nx or b0 < 0 or b1 >= ny:
-                continue
-            rc = _rect_cells(a0, a1, b0, b1)
-            if not rc.issubset(rem_crawl):
-                continue
-            new_a = _cells_area_m2(rc, xs, ys)
-            if new_a > target_hs_a * 1.25 and cur_a >= target_hs_a * 0.65:
-                continue
-            # Prefer expanding toward LDK cells and toward ① 給気室 (so ①↔② are adjacent!) & keeping compact aspect ratio
-            w_m = (xs[a1 + 1] - xs[a0]) / 1000.0
-            h_m = (ys[b1 + 1] - ys[b0]) / 1000.0
-            aspect = max(w_m, h_m) / max(min(w_m, h_m), 0.3)
-            added_c = rc - cur_cells
-            ldk_frac = sum(1 for c in added_c if c in ldk_cells) / max(len(added_c), 1)
-            touches_sup = 1.0 if _shared_boundary_m(rc, sup_cells, xs, ys) > 0.0 else 0.0
-            sc = ldk_frac * 3.0 + touches_sup * 2.5 - aspect * 0.6 - abs(new_a - target_hs_a) * 0.05
-            expansions.append((sc, cand_rect))
-        if not expansions:
-            break
-        expansions.sort(key=lambda x: -x[0])
-        rx0, rx1, ry0, ry1 = expansions[0][1]
+    # 3b. Extract & register REAL `布基礎` (`07.基礎伏図`) compartments onto `crawl_pool`!
+    asm_fnd = (building_ir.get("assembly") or {}).get("foundation") or {}
+    fnd_method = str(asm_fnd.get("method") or "beta").lower()
+    fnd_st = next((s for s in ((building_ir.get("assembly") or {}).get("stories") or []) if s.get("kind") == "foundation"), None)
+    fnd_compartments: list[set[tuple[int, int]]] = []
+    cell_fnd_zid: dict[tuple[int, int], int] = {}
 
-    hs_cells = _rect_cells(rx0, rx1, ry0, ry1)
-    # If ① 給気室 does not yet touch ② 熱源室, expand ② by 1 step toward ① or relocate ① to adjacent cell toward sup_anchor
-    if _shared_boundary_m(hs_cells, sup_cells, xs, ys) <= 0.0:
-        adj_to_hs = [
-            c for c in (crawl_pool - hs_cells)
-            if _shared_boundary_m({c}, hs_cells, xs, ys) > 0.0
-        ]
-        if adj_to_hs:
-            best_sup = min(
-                adj_to_hs,
-                key=lambda c: _crawl_choke_penalty(c) + math.hypot(_cell_cen(c)[0] - sup_anchor[0], _cell_cen(c)[1] - sup_anchor[1]),
-            )
-            sup_cells = {best_sup}
-            rem_crawl = crawl_pool - sup_cells
+    if fnd_st and story_1f and (asm_fnd.get("zones") or []):
+        raw_fzones = []
+        for zf in asm_fnd.get("zones") or []:
+            zbb = zf.get("bbox")
+            zar = float(zf.get("areaM2") or 0.0)
+            if not zbb or len(zbb) != 4 or zar < 0.6:
+                continue
+            zbba = (float(zbb[2]) - float(zbb[0])) * (float(zbb[3]) - float(zbb[1])) / 1.0e6
+            # Drop thin outer perimeter frame rings (bb area >> actual area)
+            if zbba > max(zar * 3.2, zar + 15.0):
+                continue
+            raw_fzones.append(zf)
+        # Cluster valid zones by bbox proximity (<= 900mm) and keep dominant building cluster (drops title-block tables)
+        f_clusters: list[list[dict[str, Any]]] = []
+        rem_fz = list(raw_fzones)
+        while rem_fz:
+            cl = [rem_fz.pop(0)]
+            changed = True
+            while changed:
+                changed = False
+                for zf in list(rem_fz):
+                    zb = zf["bbox"]
+                    if any(
+                        not (
+                            float(zb[2]) + 900.0 < float(c["bbox"][0])
+                            or float(zb[0]) - 900.0 > float(c["bbox"][2])
+                            or float(zb[3]) + 900.0 < float(c["bbox"][1])
+                            or float(zb[1]) - 900.0 > float(c["bbox"][3])
+                        )
+                        for c in cl
+                    ):
+                        cl.append(zf)
+                        rem_fz.remove(zf)
+                        changed = True
+            f_clusters.append(cl)
+        main_fz = max(f_clusters, key=lambda cl: sum(float(z.get("areaM2") or 0.0) for z in cl)) if f_clusters else []
+        if len(main_fz) >= 3:
+            f_reg = fnd_st.get("registration") or {}
+            f_off = f_reg.get("offset") or [0.0, 0.0]
+            s1_o = (story_1f.get("registration") or {}).get("offset") or [0.0, 0.0]
+            dx_f = float(s1_o[0]) - float(f_off[0])
+            dy_f = float(s1_o[1]) - float(f_off[1])
+            # Refine residual Y/X offset if FND used inferred axes rather than exact same-file-origin
+            if str(f_reg.get("method") or "") != "same-file-origin":
+                fe = [
+                    min(float(z["bbox"][0]) for z in main_fz) - 75.0,
+                    min(float(z["bbox"][1]) for z in main_fz) - 75.0,
+                    max(float(z["bbox"][2]) for z in main_fz) + 75.0,
+                    max(float(z["bbox"][3]) for z in main_fz) + 75.0,
+                ]
+                f1_h = f1_bb[3] - f1_bb[1]
+                fe_h = fe[3] - fe[1]
+                if abs(fe_h - f1_h) <= 380.0 and abs(f1_bb[3] - (fe[3] + dy_f)) <= 420.0:
+                    dy_f = 0.5 * ((f1_bb[3] - fe[3]) + (f1_bb[1] - fe[1]))
+                f1_w = f1_bb[2] - f1_bb[0]
+                fe_w = fe[2] - fe[0]
+                if abs(fe_w - f1_w) <= 450.0 and abs(f1_bb[2] - (fe[2] + dx_f)) <= 420.0:
+                    dx_f = f1_bb[2] - fe[2]
 
-    # 5. Partition remaining crawlspace cells along structural 柱芯 / foundation footing & 1F girder lines
-    # Collect interior structural footing & major 1F wall X/Y indices so crawlspace splits align with real girders
+            # Snap each valid 布基礎 zone bbox (±75mm half stem-wall) to 柱芯 xs/ys and map crawl_pool cells
+            snapped_fzs: list[tuple[int, float, tuple[int, int, int, int]]] = []
+            for zidx, zf in enumerate(main_fz):
+                zb = [float(v) for v in zf["bbox"]]
+                rx0_m = zb[0] + dx_f - 75.0
+                ry0_m = zb[1] + dy_f - 75.0
+                rx1_m = zb[2] + dx_f + 75.0
+                ry1_m = zb[3] + dy_f + 75.0
+                ix0 = min(range(len(xs)), key=lambda k: abs(xs[k] - rx0_m))
+                ix1 = min(range(len(xs)), key=lambda k: abs(xs[k] - rx1_m))
+                iy0 = min(range(len(ys)), key=lambda k: abs(ys[k] - ry0_m))
+                iy1 = min(range(len(ys)), key=lambda k: abs(ys[k] - ry1_m))
+                if ix1 > ix0 and iy1 > iy0:
+                    za = (xs[ix1] - xs[ix0]) * (ys[iy1] - ys[iy0]) / 1.0e6
+                    snapped_fzs.append((zidx, za, (ix0, iy0, ix1, iy1)))
+            # Assign each cell to smallest containing 布基礎 zone (so small boxes like エコキュート / パントリー stay distinct!)
+            snapped_fzs.sort(key=lambda item: item[1])
+            for c in crawl_pool:
+                for zidx, _za, (ix0, iy0, ix1, iy1) in snapped_fzs:
+                    if ix0 <= c[0] < ix1 and iy0 <= c[1] < iy1:
+                        cell_fnd_zid[c] = zidx
+                        break
+            # Fill any unassigned wall-thickness boundary cell from longest shared neighbor
+            for _ in range(6):
+                unassigned_c = [c for c in crawl_pool if c not in cell_fnd_zid]
+                if not unassigned_c:
+                    break
+                added_fz: dict[tuple[int, int], int] = {}
+                for ix, iy in unassigned_c:
+                    votes: dict[int, float] = defaultdict(float)
+                    for nb, el in (
+                        ((ix - 1, iy), ys[iy + 1] - ys[iy]),
+                        ((ix + 1, iy), ys[iy + 1] - ys[iy]),
+                        ((ix, iy - 1), xs[ix + 1] - xs[ix]),
+                        ((ix, iy + 1), xs[ix + 1] - xs[ix]),
+                    ):
+                        if nb in cell_fnd_zid:
+                            votes[cell_fnd_zid[nb]] += el
+                    if votes:
+                        added_fz[(ix, iy)] = max(votes.items(), key=lambda kv: kv[1])[0]
+                if not added_fz:
+                    break
+                cell_fnd_zid.update(added_fz)
+
+            # Group into connected 布基礎 compartments; also split 浴室 vs 脱衣室 if a stem-wall opening merged them
+            by_fz: dict[int, set[tuple[int, int]]] = defaultdict(set)
+            for c, zid in cell_fnd_zid.items():
+                by_fz[zid].add(c)
+            # Detect raw 浴室 CAD bbox on 1F (before 浴室・脱衣室 merge) so 浴室 foundation box stays faithful
+            raw_bath_bbs = [
+                [float(v) for v in rm["bbox"]]
+                for rm in ((story_1f or {}).get("rooms") or [])
+                if rm.get("bbox") and (
+                    str(rm.get("zoneKind") or "") == "bath"
+                    or any("浴室" in str(n) or "UB" in str(n).upper() for n in (rm.get("names") or []))
+                )
+            ]
+            bath_cells_raw: set[tuple[int, int]] = set()
+            for ix, iy in crawl_pool:
+                cbb = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
+                ca = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]) / 1e6)
+                if any(_bbox_ov_m2(cbb, bbb) / ca >= 0.45 for bbb in raw_bath_bbs):
+                    bath_cells_raw.add((ix, iy))
+            for _zid, zcs in by_fz.items():
+                for comp in _connected_components(zcs):
+                    b_in = comp & bath_cells_raw
+                    b_out = comp - bath_cells_raw
+                    if b_in and b_out and _cells_area_m2(b_in, xs, ys) >= 2.0 and _cells_area_m2(b_out, xs, ys) >= 1.5:
+                        fnd_compartments.extend(_connected_components(b_in))
+                        fnd_compartments.extend(_connected_components(b_out))
+                    else:
+                        fnd_compartments.append(comp)
+            # Re-index cell_fnd_zid to match final fnd_compartments
+            cell_fnd_zid = {}
+            for ci, comp in enumerate(fnd_compartments):
+                for c in comp:
+                    cell_fnd_zid[c] = ci
+
+    has_real_fnd_comps = len(fnd_compartments) >= 3
+    if not has_real_fnd_comps:
+        fnd_compartments = _connected_components(crawl_pool)
+        cell_fnd_zid = {}
+        for ci, comp in enumerate(fnd_compartments):
+            for c in comp:
+                cell_fnd_zid[c] = ci
+
+    # 4. Identify target compartment `comp_hs` around `ac_anchor` FIRST so `① 給気室` can align cleanly with it!
+    def _comp_dist_to_pt(comp: set[tuple[int, int]], pt: tuple[float, float]) -> float:
+        return min(math.hypot(_cell_cen(c)[0] - pt[0], _cell_cen(c)[1] - pt[1]) for c in comp)
+
+    ldk_cells = f1_cells_by_ref.get(ldk_room.ref, set())
+    hs_comp_cands = [i for i, comp in enumerate(fnd_compartments) if _cells_area_m2(comp, xs, ys) >= 5.0]
+    if not hs_comp_cands:
+        hs_comp_cands = list(range(len(fnd_compartments)))
+    comp_hs_idx = min(
+        hs_comp_cands,
+        key=lambda i: (
+            _comp_dist_to_pt(fnd_compartments[i], ac_anchor)
+            - (1200.0 if (fnd_compartments[i] & ldk_cells) else 0.0)
+        ),
+    )
+    comp_hs_orig = set(fnd_compartments[comp_hs_idx])
+
+    # 5. Place `① 給気室` as a 100% INDEPENDENT COMPARTMENT (`독립된 개체`, NEVER floating inside another room!)
+    def _is_crawl_connected_without(cells_out: set[tuple[int, int]]) -> bool:
+        rem_t = crawl_pool - cells_out
+        return bool(rem_t) and len(_connected_components(rem_t)) == 1
+
+    # Prefer a narrow 布基礎 corridor/bay near `sup_anchor` (like 階段下 corridor!) or edge/corner flush against a wall
+    comp_sup_idx = min(
+        range(len(fnd_compartments)),
+        key=lambda i: (
+            _comp_dist_to_pt(fnd_compartments[i], sup_anchor)
+            - (600.0 if min(
+                (_cells_bbox(fnd_compartments[i], xs, ys)[2] - _cells_bbox(fnd_compartments[i], xs, ys)[0]) / 1000.0,
+                (_cells_bbox(fnd_compartments[i], xs, ys)[3] - _cells_bbox(fnd_compartments[i], xs, ys)[1]) / 1000.0,
+            ) <= 1.95 else 0.0)
+        ),
+    )
+    comp_sup = set(fnd_compartments[comp_sup_idx])
+    cs_ix0 = min(c[0] for c in comp_sup)
+    cs_ix1 = max(c[0] for c in comp_sup)
+    cs_iy0 = min(c[1] for c in comp_sup)
+    cs_iy1 = max(c[1] for c in comp_sup)
+    cs_w_m = (xs[cs_ix1 + 1] - xs[cs_ix0]) / 1000.0
+    cs_d_m = (ys[cs_iy1 + 1] - ys[cs_iy0]) / 1000.0
+
+    sup_cells: set[tuple[int, int]] = set()
+    # Generate clean wall-to-wall / edge-flush rectangular candidates for ① 給気室 inside comp_sup
+    sup_rect_cands: list[tuple[float, set[tuple[int, int]]]] = []
+    # Case A: Narrow corridor (depth <= 1.95m -> span full Y depth!)
+    if cs_d_m <= 1.95:
+        for ax0 in range(cs_ix0, cs_ix1 + 1):
+            for ax1 in range(ax0, cs_ix1 + 1):
+                rc = {(x, y) for x in range(ax0, ax1 + 1) for y in range(cs_iy0, cs_iy1 + 1)} & comp_sup
+                if not rc:
+                    continue
+                ra = _cells_area_m2(rc, xs, ys)
+                if not (0.72 <= ra <= 2.35):
+                    continue
+                if not _is_crawl_connected_without(rc):
+                    continue
+                rcen = _cells_centroid(rc, xs, ys)
+                touches_hs = _shared_boundary_m(rc, comp_hs_orig - rc, xs, ys) > 0.30
+                on_end = (ax0 == cs_ix0 or ax1 == cs_ix1)
+                sc = (
+                    math.hypot(rcen[0] - sup_anchor[0], rcen[1] - sup_anchor[1])
+                    + abs(ra - 1.35) * 650.0
+                    - (2200.0 if touches_hs else 0.0)
+                    - (800.0 if on_end else 0.0)
+                )
+                sup_rect_cands.append((sc, rc))
+    # Case B: Narrow vertical corridor (width <= 1.95m -> span full X width!)
+    if cs_w_m <= 1.95:
+        for ay0 in range(cs_iy0, cs_iy1 + 1):
+            for ay1 in range(ay0, cs_iy1 + 1):
+                rc = {(x, y) for x in range(cs_ix0, cs_ix1 + 1) for y in range(ay0, ay1 + 1)} & comp_sup
+                if not rc:
+                    continue
+                ra = _cells_area_m2(rc, xs, ys)
+                if not (0.72 <= ra <= 2.35):
+                    continue
+                if not _is_crawl_connected_without(rc):
+                    continue
+                rcen = _cells_centroid(rc, xs, ys)
+                touches_hs = _shared_boundary_m(rc, comp_hs_orig - rc, xs, ys) > 0.30
+                on_end = (ay0 == cs_iy0 or ay1 == cs_iy1)
+                sc = (
+                    math.hypot(rcen[0] - sup_anchor[0], rcen[1] - sup_anchor[1])
+                    + abs(ra - 1.35) * 650.0
+                    - (2200.0 if touches_hs else 0.0)
+                    - (800.0 if on_end else 0.0)
+                )
+                sup_rect_cands.append((sc, rc))
+    # Case C: Wide bay -> flush against at least 2 boundary walls of comp_sup (corner or edge, NEVER interior island!)
+    if not sup_rect_cands:
+        for ax0 in range(cs_ix0, cs_ix1 + 1):
+            for ax1 in range(ax0, min(cs_ix1 + 1, ax0 + 4)):
+                if (xs[ax1 + 1] - xs[ax0]) > 1950.0:
+                    continue
+                for ay0 in range(cs_iy0, cs_iy1 + 1):
+                    for ay1 in range(ay0, min(cs_iy1 + 1, ay0 + 4)):
+                        if (ys[ay1 + 1] - ys[ay0]) > 1950.0:
+                            continue
+                        # Must touch at least one outer edge of comp_sup (prefer corner = 2 edges)
+                        edges_touched = int(ax0 == cs_ix0) + int(ax1 == cs_ix1) + int(ay0 == cs_iy0) + int(ay1 == cs_iy1)
+                        if edges_touched < 1:
+                            continue
+                        rc = _rect_cells(ax0, ax1, ay0, ay1)
+                        if not rc.issubset(comp_sup):
+                            continue
+                        ra = _cells_area_m2(rc, xs, ys)
+                        if not (0.72 <= ra <= 2.10):
+                            continue
+                        if not _is_crawl_connected_without(rc):
+                            continue
+                        rcen = _cells_centroid(rc, xs, ys)
+                        touches_hs = _shared_boundary_m(rc, comp_hs_orig - rc, xs, ys) > 0.30
+                        sc = (
+                            math.hypot(rcen[0] - sup_anchor[0], rcen[1] - sup_anchor[1])
+                            + abs(ra - 1.15) * 650.0
+                            - edges_touched * 1100.0
+                            - (1800.0 if touches_hs else 0.0)
+                        )
+                        sup_rect_cands.append((sc, rc))
+
+    if sup_rect_cands:
+        sup_rect_cands.sort(key=lambda item: item[0])
+        sup_cells = sup_rect_cands[0][1]
+    else:
+        # Fallback: single cell on boundary closest to sup_anchor
+        sup_cands = sorted(
+            crawl_pool,
+            key=lambda c: (
+                (100000.0 if not _is_crawl_connected_without({c}) else 0.0)
+                + math.hypot(_cell_cen(c)[0] - sup_anchor[0], _cell_cen(c)[1] - sup_anchor[1])
+                + abs(_cell_a(c) - 1.0) * 400.0
+            ),
+        )
+        sup_cells = {sup_cands[0]}
+        if _cells_area_m2(sup_cells, xs, ys) < 0.70:
+            sc0 = sup_cands[0]
+            adj_sup = [
+                nb for nb in ((sc0[0] + 1, sc0[1]), (sc0[0] - 1, sc0[1]), (sc0[0], sc0[1] + 1), (sc0[0], sc0[1] - 1))
+                if nb in crawl_pool and _is_crawl_connected_without(sup_cells | {nb})
+            ]
+            if adj_sup:
+                pair_c = min(adj_sup, key=lambda nb: abs(_cells_area_m2(sup_cells | {nb}, xs, ys) - 0.90))
+                if _cells_area_m2(sup_cells | {pair_c}, xs, ys) <= 1.9:
+                    sup_cells.add(pair_c)
+
+    rem_crawl = crawl_pool - sup_cells
+    tot_crawl_a = _cells_area_m2(rem_crawl, xs, ys)
+
+    # Helper to cleanly slice any compartment along ① 給気室's extended wall line so NO block ever L/C-wraps ①!
+    s_ix0 = min(c[0] for c in sup_cells)
+    s_ix1 = max(c[0] for c in sup_cells)
+    s_iy0 = min(c[1] for c in sup_cells)
+    s_iy1 = max(c[1] for c in sup_cells)
+
+    def _split_l_wrap_around_sup(bay: set[tuple[int, int]]) -> list[set[tuple[int, int]]]:
+        """If `bay` touches `sup_cells` on >=2 orthogonal sides (L/C-wrapping ①), slice cleanly along ①'s straight edge."""
+        t_left = any((s_ix0 - 1, y) in bay for y in range(s_iy0, s_iy1 + 1))
+        t_right = any((s_ix1 + 1, y) in bay for y in range(s_iy0, s_iy1 + 1))
+        t_bot = any((x, s_iy0 - 1) in bay for x in range(s_ix0, s_ix1 + 1))
+        t_top = any((x, s_iy1 + 1) in bay for x in range(s_ix0, s_ix1 + 1))
+        if not ((t_left or t_right) and (t_bot or t_top)):
+            return [bay]
+        # Try clean straight cuts along ①'s 4 grid lines; pick the cut that yields the most rectangular pieces
+        cuts = []
+        for cx_k in (s_ix0, s_ix1 + 1):
+            p1 = {c for c in bay if c[0] < cx_k}
+            p2 = bay - p1
+            if p1 and p2:
+                cuts.append((p1, p2))
+        for cy_k in (s_iy0, s_iy1 + 1):
+            p1 = {c for c in bay if c[1] < cy_k}
+            p2 = bay - p1
+            if p1 and p2:
+                cuts.append((p1, p2))
+        if not cuts:
+            return [bay]
+        def _rect_fill(cs: set[tuple[int, int]]) -> float:
+            bb = _cells_bbox(cs, xs, ys)
+            bba = max(0.05, (bb[2] - bb[0]) * (bb[3] - bb[1]) / 1.0e6)
+            return _cells_area_m2(cs, xs, ys) / bba
+        best_p1, best_p2 = max(
+            cuts,
+            key=lambda pr: (
+                min(_rect_fill(pr[0]), _rect_fill(pr[1]))
+                + 0.25 * (min(_cells_area_m2(pr[0], xs, ys), _cells_area_m2(pr[1], xs, ys)) >= 1.2)
+            ),
+        )
+        out: list[set[tuple[int, int]]] = []
+        for pt in (best_p1, best_p2):
+            for cc in _connected_components(pt):
+                out.append(cc)
+        return out
+
+    # Remove `sup_cells` from `fnd_compartments` and immediately eliminate any L-wrap around ①!
+    clean_comps: list[set[tuple[int, int]]] = []
+    for comp in fnd_compartments:
+        rem_c = comp - sup_cells
+        if not rem_c:
+            continue
+        for cc in _connected_components(rem_c):
+            clean_comps.extend(_split_l_wrap_around_sup(cc))
+
+    # 6. Grow COMPACT `② 熱源室` (`7.0 ~ 13.5 m²`, ~15~22% of crawlspace) STRICTLY INSIDE its `布基礎` compartment!
+    #    NEVER smash across a concrete `布基礎` wall!
+    target_hs_a = max(7.0, min(13.5, tot_crawl_a * 0.20))
+    hs_cands_clean = [i for i, comp in enumerate(clean_comps) if _cells_area_m2(comp, xs, ys) >= 4.5]
+    if not hs_cands_clean:
+        hs_cands_clean = list(range(len(clean_comps)))
+    hs_ci = min(
+        hs_cands_clean,
+        key=lambda i: (
+            _comp_dist_to_pt(clean_comps[i], ac_anchor)
+            - (1200.0 if (clean_comps[i] & ldk_cells) else 0.0)
+            - (900.0 if _shared_boundary_m(clean_comps[i], sup_cells, xs, ys) > 0.30 else 0.0)
+        ),
+    )
+    comp_hs = clean_comps.pop(hs_ci)
+    comp_hs_a = _cells_area_m2(comp_hs, xs, ys)
+
+    hs_cells: set[tuple[int, int]] = set()
+    hs_leftover: list[set[tuple[int, int]]] = []
+    if comp_hs_a <= 14.5:
+        # Real 布基礎 compartment is already compact (<= 14.5 m²): use the exact compartment!
+        hs_cells = set(comp_hs)
+    else:
+        # Large open bay (> 14.5 m²): carve a crisp FULL-WIDTH rectangle (7.0 ~ 13.5 m²) strictly inside `comp_hs`
+        # so BOTH ② 熱源室 and the leftover of `comp_hs` are 100% straight rectangles!
+        ch_ix0 = min(c[0] for c in comp_hs)
+        ch_ix1 = max(c[0] for c in comp_hs)
+        ch_iy0 = min(c[1] for c in comp_hs)
+        ch_iy1 = max(c[1] for c in comp_hs)
+        hs_slice_cands: list[tuple[float, set[tuple[int, int]]]] = []
+        # Try full-width Y-slices (horizontal cuts) and full-height X-slices (vertical cuts)
+        for ay0 in range(ch_iy0, ch_iy1 + 1):
+            for ay1 in range(ay0, ch_iy1 + 1):
+                rc = {c for c in comp_hs if ay0 <= c[1] <= ay1}
+                ra = _cells_area_m2(rc, xs, ys)
+                if not (6.5 <= ra <= 14.2):
+                    continue
+                rem_h = comp_hs - rc
+                if rem_h and _cells_area_m2(rem_h, xs, ys) < 2.5:
+                    continue
+                if rem_h and len(_connected_components(rem_h)) > 1:
+                    continue
+                w_m = (xs[ch_ix1 + 1] - xs[ch_ix0]) / 1000.0
+                d_m = (ys[ay1 + 1] - ys[ay0]) / 1000.0
+                asp = max(w_m, d_m) / max(min(w_m, d_m), 0.3)
+                d_ac = _comp_dist_to_pt(rc, ac_anchor)
+                t_sup = 1.0 if _shared_boundary_m(rc, sup_cells, xs, ys) > 0.30 else 0.0
+                sc = -abs(ra - target_hs_a) * 0.45 - d_ac / 1000.0 * 1.4 - asp * 0.6 + t_sup * 3.5
+                hs_slice_cands.append((sc, rc))
+        for ax0 in range(ch_ix0, ch_ix1 + 1):
+            for ax1 in range(ax0, ch_ix1 + 1):
+                rc = {c for c in comp_hs if ax0 <= c[0] <= ax1}
+                ra = _cells_area_m2(rc, xs, ys)
+                if not (6.5 <= ra <= 14.2):
+                    continue
+                rem_h = comp_hs - rc
+                if rem_h and _cells_area_m2(rem_h, xs, ys) < 2.5:
+                    continue
+                if rem_h and len(_connected_components(rem_h)) > 1:
+                    continue
+                w_m = (xs[ax1 + 1] - xs[ax0]) / 1000.0
+                d_m = (ys[ch_iy1 + 1] - ys[ch_iy0]) / 1000.0
+                asp = max(w_m, d_m) / max(min(w_m, d_m), 0.3)
+                d_ac = _comp_dist_to_pt(rc, ac_anchor)
+                t_sup = 1.0 if _shared_boundary_m(rc, sup_cells, xs, ys) > 0.30 else 0.0
+                sc = -abs(ra - target_hs_a) * 0.45 - d_ac / 1000.0 * 1.4 - asp * 0.6 + t_sup * 3.5
+                hs_slice_cands.append((sc, rc))
+        if hs_slice_cands:
+            hs_slice_cands.sort(key=lambda item: -item[0])
+            hs_cells = hs_slice_cands[0][1]
+            rem_h = comp_hs - hs_cells
+            if rem_h:
+                hs_leftover.extend(_connected_components(rem_h))
+        else:
+            # Fallback: grow compact rectangle strictly inside comp_hs
+            seed_hs = min(comp_hs, key=lambda c: math.hypot(_cell_cen(c)[0] - ac_anchor[0], _cell_cen(c)[1] - ac_anchor[1]))
+            rx0, rx1, ry0, ry1 = seed_hs[0], seed_hs[0], seed_hs[1], seed_hs[1]
+            for _ in range(25):
+                cur_c = _rect_cells(rx0, rx1, ry0, ry1)
+                if _cells_area_m2(cur_c, xs, ys) >= target_hs_a:
+                    break
+                exps = []
+                for cand in ((rx0 - 1, rx1, ry0, ry1), (rx0, rx1 + 1, ry0, ry1), (rx0, rx1, ry0 - 1, ry1), (rx0, rx1, ry0, ry1 + 1)):
+                    a0, a1, b0, b1 = cand
+                    if a0 < 0 or a1 >= nx or b0 < 0 or b1 >= ny:
+                        continue
+                    rc = _rect_cells(a0, a1, b0, b1)
+                    if not rc.issubset(comp_hs) or _cells_area_m2(rc, xs, ys) > 14.2:
+                        continue
+                    t_s = 1.0 if _shared_boundary_m(rc, sup_cells, xs, ys) > 0.3 else 0.0
+                    exps.append((t_s * 2.0 - abs(_cells_area_m2(rc, xs, ys) - target_hs_a) * 0.1, cand))
+                if not exps:
+                    break
+                exps.sort(key=lambda x: -x[0])
+                rx0, rx1, ry0, ry1 = exps[0][1]
+            hs_cells = _rect_cells(rx0, rx1, ry0, ry1)
+            rem_h = comp_hs - hs_cells
+            if rem_h:
+                hs_leftover.extend(_connected_components(rem_h))
+
+    # 7. Assemble remaining `布基礎` bays (`③..k`): keep real small compartments faithful, split oversized bays (>10.5 m²)!
     fnd_x_scores: dict[int, float] = defaultdict(float)
     fnd_y_scores: dict[int, float] = defaultdict(float)
-    # 1F room boundary edges give major structural girder lines
     for rz in r1_rooms:
         cs_r = f1_cells_by_ref.get(rz.ref) or set()
         for ix, iy in cs_r:
@@ -871,40 +1218,48 @@ def build_hashira_grid_zoning(
                 fnd_x_scores[ix + 1] += (ys[iy + 1] - ys[iy]) / 1000.0
             if (ix, iy + 1) not in cs_r and (ix, iy + 1) in all_1f_cells:
                 fnd_y_scores[iy + 1] += (xs[ix + 1] - xs[ix]) / 1000.0
-    # Add registered foundation footing wall / zone boundary hits when foundation story exists
-    asm_fnd = (building_ir.get("assembly") or {}).get("foundation") or {}
-    fnd_st = next((s for s in ((building_ir.get("assembly") or {}).get("stories") or []) if s.get("kind") == "foundation"), None)
-    if fnd_st and story_1f:
-        f_off = (fnd_st.get("registration") or {}).get("offset") or [0.0, 0.0]
-        s1_o = (story_1f.get("registration") or {}).get("offset") or [0.0, 0.0]
-        dx_f = float(s1_o[0]) - float(f_off[0])
-        dy_f = float(s1_o[1]) - float(f_off[1])
-        for zf in asm_fnd.get("zones") or []:
-            zbb = zf.get("bbox")
-            if not zbb or len(zbb) != 4:
-                continue
-            for zx in (float(zbb[0]) + dx_f, float(zbb[2]) + dx_f):
-                best_k = min(range(len(xs)), key=lambda k: abs(xs[k] - zx))
-                if abs(xs[best_k] - zx) <= 220.0:
-                    fnd_x_scores[best_k] += 2.0
-            for zy in (float(zbb[1]) + dy_f, float(zbb[3]) + dy_f):
-                best_k = min(range(len(ys)), key=lambda k: abs(ys[k] - zy))
-                if abs(ys[best_k] - zy) <= 220.0:
-                    fnd_y_scores[best_k] += 2.0
 
-    leftover = crawl_pool - sup_cells - hs_cells
-    target_periph = 3 if tot_crawl_a <= 55.0 else (4 if tot_crawl_a <= 78.0 else 5)
-    bays: list[set[tuple[int, int]]] = _connected_components(leftover)
+    bays: list[set[tuple[int, int]]] = list(clean_comps) + hs_leftover
+    # First merge thin wall-alignment slivers (< 1.0 m² OR width/depth < 0.70m and area < 2.2 m²) before splitting large bays
+    def _is_thin_sliver(b: set[tuple[int, int]]) -> bool:
+        a_b = _cells_area_m2(b, xs, ys)
+        if a_b < 1.0:
+            return True
+        if a_b < 2.2:
+            bb_t = _cells_bbox(b, xs, ys)
+            if min(bb_t[2] - bb_t[0], bb_t[3] - bb_t[1]) < 700.0:
+                return True
+        return False
 
-    # Split largest bay along its longest 柱芯 axis, preferring real footing/girder lines
-    while len(bays) < target_periph:
-        splittable = [
-            (i, b) for i, b in enumerate(bays)
-            if _cells_area_m2(b, xs, ys) >= 12.0 and len(b) >= 2
-        ]
-        if not splittable:
+    while len(bays) > 1:
+        tiny_i = next((i for i, b in enumerate(bays) if _is_thin_sliver(b)), None)
+        if tiny_i is None:
             break
-        idx_big, big = max(splittable, key=lambda ib: _cells_area_m2(ib[1], xs, ys))
+        tiny = bays[tiny_i]
+        best_j = max(
+            (j for j in range(len(bays)) if j != tiny_i),
+            key=lambda j: (_shared_boundary_m(tiny, bays[j], xs, ys), -_cells_area_m2(bays[j], xs, ys)),
+        )
+        if _shared_boundary_m(tiny, bays[best_j], xs, ys) > 0.0:
+            bays[best_j] |= tiny
+            bays.pop(tiny_i)
+        else:
+            break
+
+    # Subdivide any oversized bay (> 10.5 m²) OR ensure adequate granularity (>= 6 peripheral bays on >= 50m² Beta houses)
+    min_periph = 5 if tot_crawl_a <= 52.0 else (6 if tot_crawl_a <= 75.0 else 7)
+    max_bays = 11  # Total crawlspace blocks <= 13 (① + ② + up to 11 peripheral = fits standard 25-room BAQOOL sheet!)
+    while len(bays) < max_bays:
+        oversized = [(i, b) for i, b in enumerate(bays) if _cells_area_m2(b, xs, ys) > 10.5 and len(b) >= 2]
+        if oversized:
+            idx_big, big = max(oversized, key=lambda ib: _cells_area_m2(ib[1], xs, ys))
+        elif len(bays) < min_periph:
+            splittable = [(i, b) for i, b in enumerate(bays) if _cells_area_m2(b, xs, ys) >= 6.8 and len(b) >= 2]
+            if not splittable:
+                break
+            idx_big, big = max(splittable, key=lambda ib: _cells_area_m2(ib[1], xs, ys))
+        else:
+            break
         bb_b = _cells_bbox(big, xs, ys)
         dx_b, dy_b = bb_b[2] - bb_b[0], bb_b[3] - bb_b[1]
         split_x = dx_b >= dy_b
@@ -925,10 +1280,9 @@ def build_hashira_grid_zoning(
                 continue
             a1 = _cells_area_m2(part1, xs, ys)
             a2 = _cells_area_m2(part2, xs, ys)
-            if min(a1, a2) < 4.5:
+            if min(a1, a2) < 2.6:
                 continue
-            # Balance 50/50 split while rewarding real footing/girder alignment!
-            girder_bonus = min(4.0, line_scores.get(cut_k, 0.0) * 0.45)
+            girder_bonus = min(4.5, line_scores.get(cut_k, 0.0) * 0.55)
             cost = abs(a1 - tot_b_a * 0.5) - girder_bonus
             if cost < best_cost:
                 best_cost = cost
@@ -939,18 +1293,15 @@ def build_hashira_grid_zoning(
         for pt in best_split:
             bays.extend(_connected_components(pt))
 
-    # Merge any tiny disconnected sliver (< 3.5 m²) into its longest-shared-edge neighbor bay (or ②)
+    # Merge ONLY tiny sub-1.0 m² or thin (<0.70m) wall-thickness slivers (NEVER destroy real 1.2~3.5 m² 布基礎 boxes!)
     while len(bays) > 1:
-        tiny_i = next((i for i, b in enumerate(bays) if _cells_area_m2(b, xs, ys) < 3.5), None)
+        tiny_i = next((i for i, b in enumerate(bays) if _is_thin_sliver(b)), None)
         if tiny_i is None:
             break
         tiny = bays[tiny_i]
         best_j = max(
             (j for j in range(len(bays)) if j != tiny_i),
-            key=lambda j: (_shared_boundary_m(tiny, bays[j], xs, ys), -math.hypot(
-                _cells_centroid(tiny, xs, ys)[0] - _cells_centroid(bays[j], xs, ys)[0],
-                _cells_centroid(tiny, xs, ys)[1] - _cells_centroid(bays[j], xs, ys)[1],
-            )),
+            key=lambda j: (_shared_boundary_m(tiny, bays[j], xs, ys), -_cells_area_m2(bays[j], xs, ys)),
         )
         if _shared_boundary_m(tiny, bays[best_j], xs, ys) > 0.0:
             bays[best_j] |= tiny
@@ -958,11 +1309,28 @@ def build_hashira_grid_zoning(
         else:
             break
 
+    # Cap total peripheral bays at max_bays (<= 11 -> total crawlspace <= 13) by merging only the smallest adjacent pair
+    while len(bays) > max_bays:
+        best_pair = None
+        best_pair_a = 1e9
+        for i in range(len(bays)):
+            for j in range(i + 1, len(bays)):
+                if _shared_boundary_m(bays[i], bays[j], xs, ys) >= 0.35:
+                    comb_a = _cells_area_m2(bays[i], xs, ys) + _cells_area_m2(bays[j], xs, ys)
+                    if comb_a < best_pair_a:
+                        best_pair_a = comb_a
+                        best_pair = (i, j)
+        if best_pair is None:
+            break
+        i, j = best_pair
+        bays[i] |= bays[j]
+        bays.pop(j)
+
     # Order peripheral bays clockwise around house center for clean human-readable ③..k numbering
     h_cx, h_cy = _cells_centroid(crawl_pool, xs, ys)
     bays.sort(key=lambda b: math.atan2(_cells_centroid(b, xs, ys)[1] - h_cy, _cells_centroid(b, xs, ys)[0] - h_cx))
 
-    # 6. Assemble exact 柱芯 crawlspace blocks (`1..k`)
+    # 8. Assemble exact 柱芯 crawlspace blocks (`1..k`)
     crawl_cells_by_no: dict[int, set[tuple[int, int]]] = {1: sup_cells, 2: hs_cells}
     for b_idx, b_cells in enumerate(bays, start=3):
         crawl_cells_by_no[b_idx] = b_cells
@@ -973,7 +1341,6 @@ def build_hashira_grid_zoning(
         for bno, cs in crawl_cells_by_no.items()
     }
     raw_p_sum = sum(raw_perims.values())
-    # Use exact 柱芯 outer perimeter when total_fnd_perim is missing or wildly truncated; else scale gently
     target_perim = total_fnd_perim if (raw_p_sum > 0.5 and 0.85 * raw_p_sum <= total_fnd_perim <= 1.25 * raw_p_sum) else raw_p_sum
     p_scale = (target_perim / raw_p_sum) if raw_p_sum > 0.5 else 1.0
 
@@ -1001,8 +1368,17 @@ def build_hashira_grid_zoning(
             "overlap_1f": ov_1f,
         })
 
-    # 7. Build exact `B ↔ B` crawlspace foundation openings (open-span 柱芯 shared edges, guaranteed <= 2 hops from ②!)
+    # 9. Build PHYSICALLY HONEST `B ↔ B` crawlspace foundation openings (real adjacent walls ONLY; no fake teleport edges!)
+    # ① 給気室 ALWAYS discharges directly into ② 熱源室 (never dumping sub-zero outdoor air into an unheated peripheral bay!)
     sup_room_op = {"from": 1, "to": 2, "width": 0.65, "height": 0.2, "ratio": 0.7}
+
+    def _dom_fnd_zid(cs: set[tuple[int, int]]) -> int:
+        cnt: dict[int, int] = defaultdict(int)
+        for c in cs:
+            cnt[cell_fnd_zid.get(c, -1)] += 1
+        return max(cnt.items(), key=lambda kv: kv[1])[0] if cnt else -1
+
+    dom_zid_by_no = {bno: _dom_fnd_zid(cs) for bno, cs in crawl_cells_by_no.items()}
     fnd_openings_spec: list[dict[str, Any]] = []
     b_nos_warm = [bno for bno in sorted(crawl_cells_by_no.keys()) if bno >= 2]
     adj_b: dict[int, set[int]] = {bno: set() for bno in b_nos_warm}
@@ -1011,41 +1387,35 @@ def build_hashira_grid_zoning(
         for j in range(i + 1, len(b_nos_warm)):
             u, v = b_nos_warm[i], b_nos_warm[j]
             slen = _shared_boundary_m(crawl_cells_by_no[u], crawl_cells_by_no[v], xs, ys)
-            if slen >= 0.40:
+            if slen >= 0.35:
                 b_shared_edges[(u, v)] = slen
-                # Open-span crawlspace opening (85% of shared 柱芯 edge, capped 3.6m, matching golden koseki/shinkawa)
+                # Distinguish solid 布基礎 stem wall (between different fnd zones) vs open span inside same bay
+                crosses_nuno_wall = (
+                    has_real_fnd_comps
+                    and fnd_method in ("nuno", "mixed")
+                    and dom_zid_by_no.get(u, -1) != dom_zid_by_no.get(v, -2)
+                )
+                if crosses_nuno_wall:
+                    # Realistic 布基礎 基礎開口希望部 / 人通口 (0.65 ~ 1.80 m, J=0.7)
+                    op_w = round(min(1.80, max(0.65, slen * 0.50)), 2)
+                    op_r = 0.7
+                else:
+                    # Open span / ベタ基礎 / 地中梁 (85% of shared 柱芯 edge, up to 3.6 m, J=0.8)
+                    op_w = round(min(3.60, max(1.20, slen * 0.85)), 2)
+                    op_r = 0.8
                 fnd_openings_spec.append({
                     "from": u,
                     "to": v,
-                    "width": round(min(3.6, max(1.2, slen * 0.85)), 2),
+                    "width": op_w,
                     "height": 0.2,
-                    "ratio": 0.8,
+                    "ratio": op_r,
                 })
                 adj_b[u].add(v)
                 adj_b[v].add(u)
 
-    # Ring-mesh guard: if any peripheral bay is a dead-end (degree 1) on a >=4-bay crawlspace, link to its 2nd nearest neighbor
+    # True connectivity rescue ONLY (connect any isolated island to its nearest reachable warm bay; NO fake teleport edges!)
     seen_f = {(min(int(f["from"]), int(f["to"])), max(int(f["from"]), int(f["to"]))) for f in fnd_openings_spec}
-    if len(b_nos_warm) >= 4:
-        for b_leaf in b_nos_warm:
-            if b_leaf == 2 or len(adj_b.get(b_leaf, ())) >= 2:
-                continue
-            cands_r = [o for o in b_nos_warm if o != b_leaf and (min(b_leaf, o), max(b_leaf, o)) not in seen_f]
-            if cands_r:
-                peer_r = min(
-                    cands_r,
-                    key=lambda o: math.hypot(
-                        _cells_centroid(crawl_cells_by_no[b_leaf], xs, ys)[0] - _cells_centroid(crawl_cells_by_no[o], xs, ys)[0],
-                        _cells_centroid(crawl_cells_by_no[b_leaf], xs, ys)[1] - _cells_centroid(crawl_cells_by_no[o], xs, ys)[1],
-                    ),
-                )
-                kr = (min(b_leaf, peer_r), max(b_leaf, peer_r))
-                seen_f.add(kr)
-                fnd_openings_spec.append({"from": b_leaf, "to": peer_r, "width": 2.2, "height": 0.2, "ratio": 0.8, "autoBridged": True})
-                adj_b[b_leaf].add(peer_r)
-                adj_b[peer_r].add(b_leaf)
 
-    # Guarantee 100% reachability & <= 2 hops from ② 熱源室
     def _bfs_b() -> dict[int, int]:
         h = {2: 0}
         q = deque([2])
@@ -1059,14 +1429,23 @@ def build_hashira_grid_zoning(
 
     hops = _bfs_b()
     for bno in b_nos_warm:
-        if bno == 2:
+        if bno in hops:
             continue
-        if bno not in hops or hops[bno] >= 3:
-            if (2, bno) not in seen_f:
-                fnd_openings_spec.append({"from": 2, "to": bno, "width": 2.2, "height": 0.2, "ratio": 0.8, "autoBridged": True})
-                seen_f.add((2, bno))
-                adj_b[2].add(bno)
-                adj_b[bno].add(2)
+        reachable = [r for r in b_nos_warm if r in hops]
+        if reachable:
+            peer_r = min(
+                reachable,
+                key=lambda o: math.hypot(
+                    _cells_centroid(crawl_cells_by_no[bno], xs, ys)[0] - _cells_centroid(crawl_cells_by_no[o], xs, ys)[0],
+                    _cells_centroid(crawl_cells_by_no[bno], xs, ys)[1] - _cells_centroid(crawl_cells_by_no[o], xs, ys)[1],
+                ),
+            )
+            kr = (min(bno, peer_r), max(bno, peer_r))
+            if kr not in seen_f:
+                fnd_openings_spec.append({"from": bno, "to": peer_r, "width": 0.90, "height": 0.2, "ratio": 0.7, "autoBridged": True})
+                seen_f.add(kr)
+                adj_b[bno].add(peer_r)
+                adj_b[peer_r].add(bno)
                 hops = _bfs_b()
 
     # 8. Compute exact 柱芯 room geometries (updated polygons, bboxes, centroids, areas) + exact full-contact heat_pairs!

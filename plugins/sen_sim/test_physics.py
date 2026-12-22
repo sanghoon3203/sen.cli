@@ -943,6 +943,102 @@ class TestSenSimPhysics(unittest.TestCase):
         sup = next(r for r in spec["rooms"] if r["floor"] == "B" and "給気" in r["name"])
         self.assertGreaterEqual(float(sup["area_m2"]), 0.70)
 
+    def test_unified_ldk_nuno_compartments_and_independent_supply_chamber(self) -> None:
+        from sen_sim.model_builder import build_baqool_spec_from_ir
+        from sen_sim.physics import extract_building_model
+        from sen_sim.uvalue import compute_envelope
+
+        # Realistic 布基礎 1F plan (9100 x 7280 mm = 66.25 m2) with:
+        # - Regular open LDK (~34 m2) + half-width katakana ﾗﾝﾄﾞﾘｰｽﾍﾟｰｽ trapped inside LDK polygon
+        # - Real 布基礎 zones (small 1.6-3.3 m2 north boxes + east AC bay bounded by a solid 布基礎 stem wall)
+        cols_1f = [
+            {"at": [float(x), float(y)], "widthMm": 105, "depthMm": 105, "isThrough": True}
+            for x in (0, 1820, 3640, 4550, 5460, 7280, 9100)
+            for y in (0, 1820, 3640, 4550, 5460, 7280)
+        ]
+        ir = {
+            "schema": "sen-building-ir/1",
+            "fileName": "nuno_blocks_test.jww",
+            "texts": [
+                {"text": "床下暖房用AC", "at": [8900.0, 2730.0], "sourceFile": "1f.jww"},
+                {"text": "ﾗﾝﾄﾞﾘｰｽﾍﾟｰｽ", "at": [4550.0, 6370.0], "sourceFile": "1f.jww"},
+                {"text": "LDK", "at": [7000.0, 2730.0], "sourceFile": "1f.jww"},
+            ],
+            "assembly": {
+                "foundation": {
+                    "method": "nuno",
+                    "outerPerimeterM": 32.76,
+                    "zones": [
+                        {"no": 1, "name": "浴室下", "role": "crawlspace", "areaM2": 3.3, "bbox": [75, 5535, 1745, 7205]},
+                        {"no": 2, "name": "脱衣下", "role": "crawlspace", "areaM2": 3.3, "bbox": [1895, 5535, 3565, 7205]},
+                        {"no": 3, "name": "ランドリー下", "role": "crawlspace", "areaM2": 3.3, "bbox": [3715, 5535, 5385, 7205]},
+                        {"no": 4, "name": "パントリー下", "role": "crawlspace", "areaM2": 6.6, "bbox": [5535, 5535, 9025, 7205]},
+                        {"no": 5, "name": "階段廊下下", "role": "crawlspace", "areaM2": 6.6, "bbox": [1895, 3715, 5385, 5385]},
+                        {"no": 6, "name": "LDK西下", "role": "crawlspace", "areaM2": 13.2, "bbox": [1895, 75, 5385, 3565]},
+                        {"no": 7, "name": "LDK東下", "role": "crawlspace", "areaM2": 19.8, "bbox": [5535, 75, 9025, 5385]},
+                    ],
+                    "openings": [],
+                },
+                "stories": [
+                    {
+                        "id": "FND",
+                        "kind": "foundation",
+                        "elevationFlMm": 0.0,
+                        "bbox": [0.0, 0.0, 9100.0, 7280.0],
+                        "sourceFile": "fnd.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "same-file-origin"},
+                    },
+                    {
+                        "id": "1F",
+                        "kind": "floor",
+                        "elevationFlMm": 545.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [0.0, 0.0, 9100.0, 7280.0],
+                        "sourceFile": "1f.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "columns": cols_1f,
+                        "walls": [],
+                        "stairs": [{"bbox": [3640.0, 3640.0, 5460.0, 5460.0], "steps": 14, "widthMm": 800.0}],
+                        "rooms": [
+                            {"ref": "1F:room:1", "names": ["玄関"], "zoneKind": "non-habitable", "areaM2": 6.6, "bbox": [65.0, 65.0, 1755.0, 3575.0]},
+                            {"ref": "1F:room:2", "names": ["ホール"], "zoneKind": "non-habitable", "areaM2": 6.6, "bbox": [65.0, 3705.0, 3575.0, 5395.0]},
+                            {"ref": "1F:room:3", "names": ["浴室"], "zoneKind": "bath", "areaM2": 3.3, "bbox": [65.0, 5525.0, 1755.0, 7215.0]},
+                            {"ref": "1F:room:4", "names": ["脱衣室"], "zoneKind": "non-habitable", "areaM2": 3.3, "bbox": [1885.0, 5525.0, 3575.0, 7215.0]},
+                            {
+                                "ref": "1F:room:5",
+                                "names": ["ランドリースペース", "L・D・K"],
+                                "zoneKind": "habitable",
+                                "areaM2": 39.0,
+                                "bbox": [1885.0, 65.0, 9035.0, 7215.0],
+                                "polygon": [
+                                    [1885.0, 65.0], [9035.0, 65.0], [9035.0, 7215.0],
+                                    [3705.0, 7215.0], [3705.0, 5460.0], [5460.0, 5460.0],
+                                    [5460.0, 3640.0], [1885.0, 3640.0],
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            },
+        }
+        uv = compute_envelope(ir, {"city": "北広島"})
+        m = extract_building_model(ir, uv)
+        spec, audit = build_baqool_spec_from_ir(ir, uv, m, {"outdoorTempC": -5.0, "heatSourceTempC": 26.0})
+        f1_names = [r["name"] for r in spec["rooms"] if r["floor"] == "1F"]
+        # 1. Open LDK stays unified as ONE `LDK` block (never chopped into リビング/ダイニング/キッチン!)
+        self.assertIn("LDK", f1_names)
+        self.assertNotIn("ダイニング", f1_names)
+        self.assertIn("ランドリースペース", f1_names)
+        # 2. 布基礎 compartments stay small & faithful (>= 8 crawlspace blocks) and ② 熱源室 is compact (<= 14.5 m2)
+        b_rooms = [r for r in spec["rooms"] if r["floor"] == "B"]
+        self.assertGreaterEqual(len(b_rooms), 8)
+        hs = next(r for r in b_rooms if r["no"] == 2)
+        self.assertLessEqual(float(hs["area_m2"]), 14.5)
+        # 3. ① 給気室 is an independent block (0.72..2.4 m2) discharging directly to ② 熱源室
+        sup = next(r for r in b_rooms if r["no"] == 1)
+        self.assertGreaterEqual(float(sup["area_m2"]), 0.72)
+        self.assertLessEqual(float(sup["area_m2"]), 2.40)
+
 
 if __name__ == "__main__":
     unittest.main()

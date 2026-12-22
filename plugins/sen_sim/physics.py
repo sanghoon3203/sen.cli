@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -623,21 +624,25 @@ def _consolidate_story_rooms(
             did_sep = False
             if it["primaryName"] == "LDK" and it["areaM2"] >= 20.0:
                 sep_labels: list[str] = []
+                util_kws = ("ランドリースペース", "ランドリー", "ユーティリティー", "ユーティリティ")
                 for nm in it["names"]:
                     ns = nm.strip()
                     if ns.startswith(("(", "（")) or "使用しない" in ns or "寝室として" in ns:
                         continue
-                    if any(k in ns for k in ("洋室", "和室", "主寝室", "寝室", "書斎", "畳コーナー")) and ns not in sep_labels:
+                    if any(k in ns for k in ("洋室", "和室", "主寝室", "寝室", "書斎", "畳コーナー") + util_kws) and ns not in sep_labels:
                         sep_labels.append(ns)
                 if sep_labels:
                     sep_lbl = sep_labels[0]
-                    in_texts = _texts_in_bb(bb)
-                    sep_pts = [(tx, ty) for tt, tx, ty in in_texts if sep_lbl in tt or tt == sep_lbl]
+                    is_util_sep = any(k in sep_lbl for k in util_kws)
+                    min_sep_a = 2.0 if is_util_sep else 4.5
+                    target_sep_a = 3.5 if is_util_sep else 7.5
+                    in_texts = [(unicodedata.normalize("NFKC", tt), tx, ty) for tt, tx, ty in _texts_in_bb(bb)]
+                    sep_lbl_n = unicodedata.normalize("NFKC", sep_lbl)
+                    sep_pts = [(tx, ty) for tt, tx, ty in in_texts if sep_lbl_n in tt or tt == sep_lbl_n]
                     # Also include nearby 帖 cue for sep room; keep LDK/kitchen cues strictly separate
                     ldk_pts = [
                         (tx, ty) for tt, tx, ty in in_texts
-                        if any(k in _strip_mid_dots(tt).upper() for k in ("LDK", "リビング", "ダイニング", "キッチン"))
-                        or any(k in tt for k in ("ｷｯﾁﾝ", "ｷｯﾁﾝﾊﾟﾈﾙ", "食品庫", "パントリー", "ﾊﾟﾝﾄﾘｰ"))
+                        if any(k in _strip_mid_dots(tt).upper() for k in ("LDK", "リビング", "ダイニング", "キッチン", "食品庫", "パントリー"))
                         or ("帖" in tt and sep_pts and math.hypot(tx - sep_pts[0][0], ty - sep_pts[0][1]) > 1400.0)
                     ]
                     if sep_pts and ldk_pts:
@@ -674,20 +679,107 @@ def _consolidate_story_rooms(
                                 tot_p = a_lo + a_hi
                                 a_sep = a_lo if sep_is_lo else a_hi
                                 a_ldk = a_hi if sep_is_lo else a_lo
-                                if a_sep < 4.5 or a_ldk < 9.0 or tot_p < 1.0:
+                                if a_sep < min_sep_a or (is_util_sep and a_sep > 6.5) or a_ldk < 9.0 or tot_p < 1.0:
                                     continue
-                                # Prefer the tightest valid rectangle around sep_lbl (closest to ~4.5-9 m² alcove)
+                                # Prefer the tightest valid rectangle around sep_lbl
                                 b_sep = _poly_bbox(p_lo if sep_is_lo else p_hi)
                                 comp_sep = a_sep / max((b_sep[2] - b_sep[0]) * (b_sep[3] - b_sep[1]) / 1e6, 0.1)
                                 dist_bonus = min(abs(s_c - cut), 1800.0) / 1800.0 * 0.25
-                                tight_bonus = -abs(a_sep - 7.5) * 0.04
+                                tight_bonus = -abs(a_sep - target_sep_a) * 0.04
                                 sc = comp_sep + dist_bonus + tight_bonus
                                 if sc > best_sep_score:
                                     best_sep_score = sc
                                     best_sep = (axis, cut, sep_is_lo, p_lo, p_hi, a_lo, a_hi)
+                        # Corner-box peel for door-enclosed utility/laundry room (e.g. ランドリースペース tucked on north edge beside kitchen/pantry)
+                        if best_sep is None and is_util_sep:
+                            # Build candidate 2-cut corner box around (sx, sy) snapped to reflex vertices / 455mm module
+                            vx_cands = sorted({round(float(pt[0]), 1) for pt in poly_src} | {round(bb[0] + k * 455.0, 1) for k in range(int((bb[2] - bb[0]) / 455.0) + 1)})
+                            vy_cands = sorted({round(float(pt[1]), 1) for pt in poly_src} | {round(bb[1] + k * 455.0, 1) for k in range(int((bb[3] - bb[1]) / 455.0) + 1)})
+                            best_box = None
+                            best_box_sc = -1e9
+                            for cx_cut in vx_cands:
+                                if not (bb[0] + 900.0 <= cx_cut <= bb[2] - 900.0):
+                                    continue
+                                x_le = sx <= cx_cut
+                                if abs(sx - cx_cut) > 2200.0:
+                                    continue
+                                for cy_cut in vy_cands:
+                                    if not (bb[1] + 900.0 <= cy_cut <= bb[3] - 900.0):
+                                        continue
+                                    y_le = sy <= cy_cut
+                                    if abs(sy - cy_cut) > 2200.0:
+                                        continue
+                                    # Ensure no LDK/kitchen cue lies inside this corner box
+                                    if any(((px <= cx_cut) == x_le) and ((py <= cy_cut) == y_le) for px, py in ldk_pts):
+                                        continue
+                                    p_sub = _clip_poly_halfplane(poly_src, bb, 0, cx_cut, keep_le=x_le)
+                                    if len(p_sub) < 3:
+                                        continue
+                                    p_sub = _clip_poly_halfplane(p_sub, _poly_bbox(p_sub), 1, cy_cut, keep_le=y_le)
+                                    if len(p_sub) < 3:
+                                        continue
+                                    a_sub = _poly_area_mm2(p_sub) / 1e6
+                                    if not (2.0 <= a_sub <= 6.5):
+                                        continue
+                                    b_sub = _poly_bbox(p_sub)
+                                    w_s, h_s = (b_sub[2] - b_sub[0]) / 1000.0, (b_sub[3] - b_sub[1]) / 1000.0
+                                    if min(w_s, h_s) < 1.1:
+                                        continue
+                                    comp_s = a_sub / max(w_s * h_s, 0.1)
+                                    sc_b = comp_s - abs(a_sub - 3.3) * 0.12 - abs(w_s - h_s) * 0.08
+                                    if sc_b > best_box_sc:
+                                        best_box_sc = sc_b
+                                        best_box = (cx_cut, x_le, cy_cut, y_le, p_sub, a_sub)
+                            if best_box is not None:
+                                cx_cut, x_le, cy_cut, y_le, p_sub, a_sub = best_box
+                                # Partition remainder of LDK into two non-overlapping sub-polygons so LDK never claims corner cells
+                                rem_a = _clip_poly_halfplane(poly_src, bb, 1, cy_cut, keep_le=(not y_le))
+                                rem_b = _clip_poly_halfplane(
+                                    _clip_poly_halfplane(poly_src, bb, 1, cy_cut, keep_le=y_le),
+                                    bb, 0, cx_cut, keep_le=(not x_le),
+                                )
+                                rem_polys = [rp for rp in (rem_a, rem_b) if len(rp) >= 3 and _poly_area_mm2(rp) / 1e6 >= 0.5]
+                                if rem_polys:
+                                    rem_names = [n for n in it["names"] if n != sep_lbl] or ["LDK"]
+                                    ref_u = f"{it['ref']}_u"
+                                    ref_m = f"{it['ref']}_m"
+                                    c_util = _make_split_child(it, ref_u, sep_lbl, [sep_lbl], p_sub, a_sub, ref_m)
+                                    c_util["zoneKind"] = "non-habitable"
+                                    c_main = dict(it)
+                                    c_main["ref"] = ref_m
+                                    c_main["primaryName"] = "LDK"
+                                    c_main["names"] = rem_names
+                                    c_main["areaM2"] = max(10.0, it["areaM2"] - a_sub)
+                                    c_main["polygon"] = []
+                                    c_main["subPolygons"] = rem_polys
+                                    c_main["subBboxes"] = [_poly_bbox(rp) for rp in rem_polys]
+                                    c_main["bbox"] = [
+                                        min(sb[0] for sb in c_main["subBboxes"]),
+                                        min(sb[1] for sb in c_main["subBboxes"]),
+                                        max(sb[2] for sb in c_main["subBboxes"]),
+                                        max(sb[3] for sb in c_main["subBboxes"]),
+                                    ]
+                                    c_main["subEntries"] = [
+                                        {
+                                            "name": "LDK",
+                                            "names": rem_names,
+                                            "bbox": list(_poly_bbox(rp)),
+                                            "polygon": rp,
+                                            "areaM2": round(_poly_area_mm2(rp) / 1e6, 2),
+                                            "zoneKind": "habitable",
+                                        }
+                                        for rp in rem_polys
+                                    ]
+                                    c_main["virtualOpenPeers"] = list(dict.fromkeys(list(it.get("virtualOpenPeers") or []) + [ref_u]))
+                                    c_main["openRefs"] = set(it.get("openRefs") or ())
+                                    _rewrite_peer_refs(items + pending_ldk_sep, it["ref"], [ref_u, ref_m])
+                                    items.append(c_util)
+                                    items.append(c_main)
+                                    did_sep = True
+                                    continue
                         # Fallback: if no single cut isolates ALL ldk_pts (e.g. corner alcove with kitchen on north
                         # and living on west), split off the half isolating kitchen cues first, then re-queue!
-                        if best_sep is None:
+                        if best_sep is None and not is_util_sep:
                             k_only_pts = [
                                 (tx, ty) for tt, tx, ty in in_texts
                                 if any(k in tt for k in ("キッチン", "ｷｯﾁﾝ", "ｷｯﾁﾝﾊﾟﾈﾙ", "食品庫", "パントリー", "ﾊﾟﾝﾄﾘｰ"))
@@ -754,7 +846,8 @@ def _consolidate_story_rooms(
             if not did_sep:
                 items.append(it)
 
-    # 1b-ii. Subdivide oversized or strongly L-shaped 1F `LDK` / `ダイニング・キッチン` (up to 3 compact open-boundary zones)
+    # 1b-ii. Keep normal open LDK as ONE unified block (matching authentic BAQOOL block-zuke);
+    # only split ONCE (LD + K) when truly L-shaped and oversized (>= 38 m², fill_ratio < 0.72) or massive (>= 48 m²).
     if story_id == "1F":
         kitchen_kws = ("キッチン", "ｷｯﾁﾝ", "ｷｯﾁﾝﾊﾟﾈﾙ", "食品庫", "パントリー", "ﾊﾟﾝﾄﾘｰ", "食器棚")
         living_kws = ("リビング", "ﾘﾋﾞﾝｸﾞ", "CH=3000", "天井UP", "吹抜", "上部吹抜", "TV")
@@ -768,11 +861,11 @@ def _consolidate_story_rooms(
             fill_ratio = it["areaM2"] / bb_area_m2
             is_ldk_zone = it["primaryName"] in ("LDK", "ダイニング・キッチン", "LD")
             should_split = (
-                ldk_split_count < 2
+                ldk_split_count < 1
                 and is_ldk_zone
                 and (
-                    it["areaM2"] >= 26.0
-                    or (it["primaryName"] == "LDK" and it["areaM2"] >= 22.0 and fill_ratio < 0.78)
+                    (it["areaM2"] >= 38.0 and fill_ratio < 0.72)
+                    or it["areaM2"] >= 48.0
                 )
             )
             if should_split:
@@ -878,7 +971,9 @@ def _consolidate_story_rooms(
         parent["areaM2"] = round(parent["areaM2"] + child["areaM2"], 2)
         parent["names"] = list(dict.fromkeys(parent["names"] + child["names"]))
         parent["openRefs"] = (parent["openRefs"] | child["openRefs"]) - {parent["ref"], child["ref"]}
-        parent["subPolygons"] = list(parent.get("subPolygons") or []) + list(child.get("subPolygons") or [])
+        p_polys = list(parent.get("subPolygons") or ([parent["polygon"]] if parent.get("polygon") else []))
+        c_polys = list(child.get("subPolygons") or ([child["polygon"]] if child.get("polygon") else []))
+        parent["subPolygons"] = p_polys + c_polys
         parent["subBboxes"] = list(parent.get("subBboxes") or [list(pb)]) + list(child.get("subBboxes") or [list(cb)])
         parent["subEntries"] = list(parent.get("subEntries") or []) + list(child.get("subEntries") or [])
         parent["virtualOpenPeers"] = list(dict.fromkeys(list(parent.get("virtualOpenPeers") or []) + list(child.get("virtualOpenPeers") or [])))

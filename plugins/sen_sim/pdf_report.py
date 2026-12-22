@@ -955,9 +955,29 @@ def _generate_pil_pdf(
                         pbr = map_b((ebb[2], ebb[1]))
                         d1.rectangle([ptl, pbr], outline=(160, 165, 175), width=2)
 
-        # Draw crawlspace 柱芯 polygons: ③..k first, then ② 熱源室 (red tint), then ① 給気室 (blue tint) on top
+        # Draw crawlspace 柱芯 polygons: translucent tint for ① 給気室 (blue) and ② 熱源室 (red) so CAD plan stays crisp underneath!
         b_cen_px: dict[int, tuple[float, float]] = {}
         ordered_cb = sorted(crawl_blocks, key=lambda b: (2 if int(b["no"]) == 1 else (1 if int(b["no"]) == 2 else 0), int(b["no"])))
+        tint_ov = Image.new("RGBA", p1.size, (0, 0, 0, 0))
+        dtint = ImageDraw.Draw(tint_ov)
+        for cb in ordered_cb:
+            bno = int(cb["no"])
+            bb = cb.get("bbox")
+            c_polys = cb.get("sub_polygons") or ([cb["polygon"]] if cb.get("polygon") else None)
+            if not bb and not c_polys:
+                continue
+            if bno in (1, 2):
+                tfill = (160, 210, 255, 92) if bno == 1 else (255, 165, 165, 74)
+                if c_polys:
+                    for cp in c_polys:
+                        pts_cp = [map_b(p) for p in cp]
+                        if len(pts_cp) >= 3:
+                            dtint.polygon(pts_cp, fill=tfill)
+                else:
+                    dtint.rectangle([map_b((bb[0], bb[3])), map_b((bb[2], bb[1]))], fill=tfill)
+        p1 = Image.alpha_composite(p1.convert("RGBA"), tint_ov).convert("RGB")
+        d1 = ImageDraw.Draw(p1)
+
         for cb in ordered_cb:
             bno = int(cb["no"])
             bb = cb.get("bbox")
@@ -965,26 +985,18 @@ def _generate_pil_pdf(
             if not bb and not c_polys:
                 continue
             col = COLORS["blue"] if bno == 1 else (COLORS["red"] if bno == 2 else (196, 36, 36))
+            lw = 7 if bno in (1, 2) else (4 if len(crawl_blocks) >= 8 else 6)
             if c_polys:
                 for cp in c_polys:
                     pts_cp = [map_b(p) for p in cp]
                     if len(pts_cp) >= 3:
-                        if bno == 1:
-                            d1.polygon(pts_cp, fill=(226, 242, 255))
-                        elif bno == 2:
-                            d1.polygon(pts_cp, fill=(255, 238, 238))
-                        d1.line(pts_cp + [pts_cp[0]], fill=col, width=(7 if bno in (1, 2) else 6), joint="curve")
+                        d1.line(pts_cp + [pts_cp[0]], fill=col, width=lw, joint="curve")
                 cen_mm = cb.get("centroid") or [((bb[0] + bb[2]) * 0.5), ((bb[1] + bb[3]) * 0.5)]
                 b_cen_px[bno] = map_b(cen_mm)
             else:
                 ptl = map_b((bb[0], bb[3]))
                 pbr = map_b((bb[2], bb[1]))
-                if bno == 1:
-                    d1.rectangle([ptl, pbr], fill=(226, 242, 255), outline=col, width=7)
-                elif bno == 2:
-                    d1.rectangle([ptl, pbr], fill=(255, 238, 238), outline=col, width=7)
-                else:
-                    d1.rectangle([ptl, pbr], outline=col, width=6)
+                d1.rectangle([ptl, pbr], outline=col, width=lw)
                 b_cen_px[bno] = ((ptl[0] + pbr[0]) * 0.5, (ptl[1] + pbr[1]) * 0.5)
 
         # Office-style subtle grey ghost 1F room numbers inside 床下区割図 (verify B<->1F overlap at a glance!)
@@ -1024,19 +1036,27 @@ def _generate_pil_pdf(
                     occ.arrows.append(seg)
                     b_flow_lbls.append(((p0[0] + p1_pt[0]) * 0.5, (p0[1] + p1_pt[1]) * 0.5, f"{mv:.0f}m³", acol))
 
+        compact_b = len(crawl_blocks) >= 8
+        b_rad = 11.0 if compact_b else 13.0
+        b_font = f_small if compact_b else f_bold
         for cb in crawl_blocks:
             bno = int(cb["no"])
             if bno not in b_cen_px:
                 continue
             cx, cy = b_cen_px[bno]
             bt = raw_temp_by_no.get(bno, float((winter_res or {}).get("heatSourceTempC", 32.0)) if bno == 2 else 20.0)
-            m_rect = _draw_circled_room_marker(d1, cx, cy - 14.0, bno, "B", f_small, radius=13.0)
+            m_rect = _draw_circled_room_marker(d1, cx, cy - (11.0 if compact_b else 14.0), bno, "B", f_small, radius=b_rad)
             occ.rects.append(m_rect)
-            blbl = f"{cb.get('name', f'床下{bno}')} {bt:.1f}℃"
-            tw, th = _text_size(d1, _safe_text(blbl), f_bold)
-            lx, ly, _ = occ.place_clear(cx, cy + 16.0, tw + 10, th + 6, align="center", bounds=b_bounds)
+            blbl = (
+                f"{cb.get('name', f'床下{bno}')} {bt:.1f}℃"
+                if (bno in (1, 2) or not compact_b)
+                else f"{bt:.1f}℃"
+            )
+            use_f = f_bold if bno in (1, 2) else b_font
+            tw, th = _text_size(d1, _safe_text(blbl), use_f)
+            lx, ly, _ = occ.place_clear(cx, cy + (12.0 if compact_b else 16.0), tw + 8, th + 5, align="center", bounds=b_bounds)
             bcol = COLORS["blue"] if bno == 1 else (COLORS["red"] if bno == 2 else COLORS["black"])
-            b_rect = _draw_text_badge(d1, lx, ly, blbl, f_bold, bcol, align="center", border_rgb=(bcol if bno in (1, 2) else None), pad_x=5, pad_y=2)
+            b_rect = _draw_text_badge(d1, lx, ly, blbl, use_f, bcol, align="center", border_rgb=(bcol if bno in (1, 2) else None), pad_x=(5 if bno in (1, 2) else 3), pad_y=2)
             occ.rects.append(b_rect)
 
         for fx, fy, ftxt, fcol in b_flow_lbls:
