@@ -708,11 +708,17 @@ def _generate_pil_pdf(
             tc = float(sr.get("macroTempC", sr.get("coreLowerTempC", 21.0)))
             tint = _temp_tint(tc, t_min, t_max)
             if len(r.polygon_mm) >= 3:
-                tdraw.polygon([map_pt(p) for p in r.polygon_mm], fill=(*tint, 44))
+                polys_r = [r.polygon_mm]
+            elif getattr(r, "sub_polygons_mm", None):
+                polys_r = [p for p in r.sub_polygons_mm if len(p) >= 3]
             else:
-                p_tl = map_pt((r.bbox_mm[0], r.bbox_mm[3]))
-                p_br = map_pt((r.bbox_mm[2], r.bbox_mm[1]))
-                tdraw.rectangle([p_tl, p_br], fill=(*tint, 44))
+                sbs = getattr(r, "sub_bboxes_mm", None) or [r.bbox_mm]
+                polys_r = [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]] for b in sbs]
+            for pr in polys_r:
+                pts_px = [map_pt(p) for p in pr]
+                tdraw.polygon(pts_px, fill=(*tint, 44), outline=(*tint, 135))
+                if len(pts_px) >= 3:
+                    tdraw.line(pts_px + [pts_px[0]], fill=(*tint, 135), width=2)
 
         vp_data.append({
             "sid": sid,
@@ -746,9 +752,14 @@ def _generate_pil_pdf(
         else:
             for r in s_rooms:
                 if len(r.polygon_mm) >= 3:
-                    d1.polygon([map_pt(p) for p in r.polygon_mm], outline=(52, 62, 76), width=3)
+                    polys_fb = [r.polygon_mm]
+                elif getattr(r, "sub_polygons_mm", None):
+                    polys_fb = [p for p in r.sub_polygons_mm if len(p) >= 3]
                 else:
-                    d1.rectangle([map_pt((r.bbox_mm[0], r.bbox_mm[3])), map_pt((r.bbox_mm[2], r.bbox_mm[1]))], outline=(52, 62, 76), width=3)
+                    sbs = getattr(r, "sub_bboxes_mm", None) or [r.bbox_mm]
+                    polys_fb = [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]] for b in sbs]
+                for pf in polys_fb:
+                    d1.polygon([map_pt(p) for p in pf], outline=(52, 62, 76), width=3)
                 if r.has_exterior:
                     wx, wy = map_pt(r.window_pt_mm)
                     d1.rectangle([(wx - 18, wy - 4), (wx + 18, wy + 4)], fill=(220, 244, 255), outline=(14, 124, 188), width=2)
@@ -867,14 +878,45 @@ def _generate_pil_pdf(
                 continue
             d1.line([map_b(fa), map_b(fb)], fill=(60, 140, 80), width=3)
 
-        # Shade excluded 玄関/浴室 zones lightly
+        # Shade excluded 玄関/浴室 zones lightly using exact sub-entries/polygons (never union bbox over ① 給気室 or ホール)
+        sup_bb = next((cb.get("bbox") for cb in crawl_blocks if int(cb["no"]) == 1 and cb.get("bbox")), None)
         for r1 in s1_rooms:
-            if r1.zone_kind == "bath" or any(k in r1.name for k in ("玄関", "ポーチ", "土間", "浴室")):
-                ptl = map_b((r1.bbox_mm[0], r1.bbox_mm[3]))
-                pbr = map_b((r1.bbox_mm[2], r1.bbox_mm[1]))
-                d1.rectangle([ptl, pbr], outline=(160, 165, 175), width=2)
-                d1.line([ptl, pbr], fill=(185, 190, 198), width=1)
-                d1.line([(ptl[0], pbr[1]), (pbr[0], ptl[1])], fill=(185, 190, 198), width=1)
+            entries = getattr(r1, "sub_entries", None) or []
+            if not entries:
+                entries = [{"name": r1.name, "names": [r1.name], "bbox": r1.bbox_mm, "polygon": r1.polygon_mm, "zoneKind": r1.zone_kind}]
+            for ent in entries:
+                e_name = str(ent.get("name") or "")
+                e_names = [str(x) for x in (ent.get("names") or [])]
+                e_zk = str(ent.get("zoneKind") or "")
+                is_bath = e_zk == "bath" or any(k in e_name for k in ("浴室", "UB"))
+                is_genkan = any(k in e_name for k in ("玄関", "ポーチ", "土間")) or any(
+                    ("玄関" in x and "玄関収納" not in x) or "土間" in x or "ポーチ" in x for x in e_names
+                )
+                is_pure_hall = ("ホール" in e_name or "ホール" in "".join(e_names)) and not is_genkan
+                if not (is_bath or is_genkan) or is_pure_hall:
+                    continue
+                ebb = ent.get("bbox") or r1.bbox_mm
+                # Skip shading if a combined 玄関・ホール sub-entry encompasses ① 給気室
+                if sup_bb and ("ホール" in e_name or any("ホール" in x for x in e_names)):
+                    ox_s = max(0.0, min(float(ebb[2]), float(sup_bb[2])) - max(float(ebb[0]), float(sup_bb[0])))
+                    oy_s = max(0.0, min(float(ebb[3]), float(sup_bb[3])) - max(float(ebb[1]), float(sup_bb[1])))
+                    if ox_s > 250.0 and oy_s > 250.0:
+                        continue
+                epoly = ent.get("polygon") or []
+                if len(epoly) >= 3:
+                    pts_e = [map_b(p) for p in epoly]
+                    d1.polygon(pts_e, outline=(160, 165, 175))
+                    d1.line(pts_e + [pts_e[0]], fill=(160, 165, 175), width=2)
+                    xs_e = [p[0] for p in pts_e]
+                    ys_e = [p[1] for p in pts_e]
+                    d1.line([(min(xs_e), min(ys_e)), (max(xs_e), max(ys_e))], fill=(185, 190, 198), width=1)
+                    d1.line([(min(xs_e), max(ys_e)), (max(xs_e), min(ys_e))], fill=(185, 190, 198), width=1)
+                else:
+                    ptl = map_b((ebb[0], ebb[3]))
+                    pbr = map_b((ebb[2], ebb[1]))
+                    d1.rectangle([ptl, pbr], outline=(160, 165, 175), width=2)
+                    d1.line([ptl, pbr], fill=(185, 190, 198), width=1)
+                    d1.line([(ptl[0], pbr[1]), (pbr[0], ptl[1])], fill=(185, 190, 198), width=1)
 
         # Draw crawlspace blocks: ③..k first, then ② 熱源室 (red), then ① 給気室 (blue) on top
         b_cen_px: dict[int, tuple[float, float]] = {}

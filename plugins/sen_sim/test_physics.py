@@ -615,6 +615,116 @@ class TestSenSimPhysics(unittest.TestCase):
         ldk_aux = next(r for r in cool_aux["rooms"] if r["name"] == "LDK")
         self.assertLess(ldk_aux["macroTempC"], ldk_only["macroTempC"])
 
+    def test_large_ldk_split_corner_room_and_genkan_subpolygons(self) -> None:
+        # 1. L-shaped 41.6 m² LDK splits into compact zones with 4-strip doorless open boundaries
+        ir_l = {
+            "schema": "sen-building-ir/1",
+            "fileName": "l_shape_test.jww",
+            "texts": [
+                {"text": "キッチンパネル範囲", "at": [4500.0, 6200.0], "sourceFile": "l_shape_test.jww"},
+                {"text": "食品庫", "at": [1500.0, 6000.0], "sourceFile": "l_shape_test.jww"},
+                {"text": "CH=3000", "at": [6800.0, 1400.0], "sourceFile": "l_shape_test.jww"},
+            ],
+            "assembly": {
+                "stories": [{
+                    "id": "1F",
+                    "kind": "floor",
+                    "elevationFlMm": 500.0,
+                    "ceilingHeightMm": 2400.0,
+                    "bbox": [0.0, 0.0, 9000.0, 7200.0],
+                    "sourceFile": "l_shape_test.jww",
+                    "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                    "walls": [],
+                    "rooms": [
+                        {
+                            "ref": "1F:room:1",
+                            "names": ["玄関", "ホール"],
+                            "zoneKind": "non-habitable",
+                            "areaM2": 4.3,
+                            "bbox": [0.0, 2200.0, 1600.0, 5200.0],
+                            "polygon": [[0.0, 2200.0], [1600.0, 2200.0], [1600.0, 5200.0], [0.0, 5200.0]],
+                        },
+                        {
+                            "ref": "1F:room:2",
+                            "names": ["土間収納"],
+                            "zoneKind": "non-habitable",
+                            "areaM2": 0.9,
+                            "bbox": [1600.0, 2200.0, 2800.0, 3000.0],
+                            "polygon": [[1600.0, 2200.0], [2800.0, 2200.0], [2800.0, 3000.0], [1600.0, 3000.0]],
+                        },
+                        {
+                            "ref": "1F:room:3",
+                            "names": ["LDK", "食品庫"],
+                            "zoneKind": "habitable",
+                            "areaM2": 41.6,
+                            "bbox": [0.0, 0.0, 9000.0, 7200.0],
+                            "polygon": [
+                                [0.0, 3600.0], [5000.0, 3600.0], [5000.0, 0.0],
+                                [9000.0, 0.0], [9000.0, 7200.0], [0.0, 7200.0],
+                            ],
+                        },
+                    ],
+                }],
+            },
+        }
+        uv = compute_envelope(ir_l, {"city": "札幌"})
+        m = extract_building_model(ir_l, uv)
+        gh = next(r for r in m.rooms if r.name == "玄関・ホール")
+        self.assertEqual(gh.polygon_mm, [])
+        self.assertGreaterEqual(len(gh.sub_polygons_mm), 2)
+        hab_ldk = [r for r in m.rooms if r.zone_kind == "habitable"]
+        self.assertGreaterEqual(len(hab_ldk), 2)
+        self.assertLessEqual(max(r.area_m2 for r in hab_ldk), 26.5)
+        self.assertAlmostEqual(sum(r.area_m2 for r in hab_ldk), 41.6, delta=0.2)
+        self.assertTrue(all(r.virtual_open_peers for r in hab_ldk))
+
+        from sen_sim.model_builder import build_baqool_spec_from_ir
+        spec, _ = build_baqool_spec_from_ir(ir_l, uv, m)
+        dbounds = spec["openings"]["doorless_boundaries"]
+        self.assertTrue(dbounds)
+        self.assertTrue(all(db["strips"] == 4 and db["ratio"] == 0.8 for db in dbounds))
+
+        # 2. Corner room merged with LDK splits cleanly while ignoring parenthetical note
+        ir_c = {
+            "schema": "sen-building-ir/1",
+            "fileName": "corner_test.jww",
+            "texts": [
+                {"text": "LDK", "at": [2500.0, 3800.0], "sourceFile": "corner_test.jww"},
+                {"text": "キッチンパネル範囲", "at": [6800.0, 5200.0], "sourceFile": "corner_test.jww"},
+                {"text": "洋室A", "at": [5800.0, 1800.0], "sourceFile": "corner_test.jww"},
+                {"text": "(寝室として使用しない)", "at": [5800.0, 1500.0], "sourceFile": "corner_test.jww"},
+            ],
+            "assembly": {
+                "stories": [{
+                    "id": "1F",
+                    "kind": "floor",
+                    "elevationFlMm": 500.0,
+                    "ceilingHeightMm": 2400.0,
+                    "bbox": [0.0, 0.0, 7200.0, 7200.0],
+                    "sourceFile": "corner_test.jww",
+                    "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                    "walls": [],
+                    "rooms": [{
+                        "ref": "1F:room:1",
+                        "names": ["L・D・K", "洋室A", "(寝室として使用しない)"],
+                        "zoneKind": "habitable",
+                        "areaM2": 41.2,
+                        "bbox": [0.0, 0.0, 7200.0, 7200.0],
+                        "polygon": [
+                            [0.0, 0.0], [4500.0, 0.0], [4500.0, 3600.0], [4600.0, 3600.0],
+                            [4600.0, 900.0], [7200.0, 900.0], [7200.0, 7200.0], [0.0, 7200.0],
+                        ],
+                    }],
+                }],
+            },
+        }
+        m_c = extract_building_model(ir_c, compute_envelope(ir_c, {"city": "札幌"}))
+        y_rooms = [r for r in m_c.rooms if r.name == "洋室A"]
+        self.assertEqual(len(y_rooms), 1)
+        self.assertLess(y_rooms[0].area_m2, 10.5)
+        self.assertGreater(y_rooms[0].area_m2, 4.5)
+        self.assertTrue(all(r.virtual_open_peers for r in m_c.rooms))
+
 
 if __name__ == "__main__":
     unittest.main()

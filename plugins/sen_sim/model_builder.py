@@ -956,10 +956,20 @@ def build_baqool_spec_from_ir(
         r2_rooms = other_rooms
     has_2f = len(r2_rooms) > 0
 
-    ldk_room = next(
-        (r for r in r1_rooms if any(k in r.name.upper() for k in ("LDK", "リビング", "DK", "居間"))),
-        next((r for r in r1_rooms if r.zone_kind == "habitable"), r1_rooms[0] if r1_rooms else model.rooms[0]),
-    )
+    ldk_cands = [
+        r for r in r1_rooms
+        if any(k in r.name.upper() for k in ("LDK", "リビング", "ダイニング", "LD", "DK", "居間"))
+    ]
+    if ldk_cands:
+        ldk_room = max(
+            ldk_cands,
+            key=lambda r: (
+                1 if any(k in r.name.upper() for k in ("LDK", "リビング", "LD")) else 0,
+                r.area_m2,
+            ),
+        )
+    else:
+        ldk_room = next((r for r in r1_rooms if r.zone_kind == "habitable"), r1_rooms[0] if r1_rooms else model.rooms[0])
     stair_or_hall_1f = next(
         (r for r in r1_rooms if r.zone_kind == "stair" or any(k in r.name for k in ("階段", "ホール", "廊下"))),
         ldk_room,
@@ -1055,13 +1065,31 @@ def build_baqool_spec_from_ir(
     u_door = float((comp.get("door") or {}).get("u", 1.50))
     psi_fnd = float(fnd_comp.get("selectedPsiWMK") or 0.35)
 
-    # Index spatial sashes from `uval["sashes"]` by ownerRoomRef when available
+    # Index spatial sashes from `uval["sashes"]` by ownerRoomRef (remapping split rooms via origin_ref)
     sashes_by_room: dict[str, list[dict[str, Any]]] = {}
+    rooms_by_origin: dict[str, list[RoomZone]] = {}
+    for rz_all in r1_rooms + r2_rooms:
+        orig_r = getattr(rz_all, "origin_ref", "") or rz_all.ref
+        rooms_by_origin.setdefault(str(orig_r), []).append(rz_all)
+    all_room_refs = {rz_all.ref for rz_all in r1_rooms + r2_rooms}
     fallback_sashes = [s for s in (uval.get("sashes") or []) if s.get("u_W_m2K") is not None]
     for s in uval.get("sashes") or []:
         orr = s.get("ownerRoomRef")
         if orr:
-            sashes_by_room.setdefault(str(orr), []).append(s)
+            orr_s = str(orr)
+            if orr_s in all_room_refs:
+                sashes_by_room.setdefault(orr_s, []).append(s)
+            elif orr_s in rooms_by_origin:
+                cands_o = rooms_by_origin[orr_s]
+                sat = s.get("at")
+                if sat and len(sat) >= 2:
+                    sxy = (float(sat[0]), float(sat[1]))
+                    best_c = min(cands_o, key=lambda rc: _dist(sxy, rc.centroid_mm))
+                else:
+                    best_c = max(cands_o, key=lambda rc: rc.area_m2)
+                sashes_by_room.setdefault(best_c.ref, []).append(s)
+            else:
+                sashes_by_room.setdefault(orr_s, []).append(s)
 
     heat_ext: dict[str, Any] = {}
     for b in crawl_blocks:
@@ -1072,6 +1100,10 @@ def build_baqool_spec_from_ir(
             "foundation": [b["perim_m"], 1.0],
             "sill": [b["perim_m"], sill_m],
         }
+
+    def _room_crawl_overlap_m2(b_bb: list[float], rz: RoomZone) -> float:
+        sbs = rz.sub_bboxes_mm or [rz.bbox_mm]
+        return sum(_bbox_overlap_m2(b_bb, sb) for sb in sbs)
 
     # Pre-match each 1F room to its underlying crawlspace block (conductive floor)
     # and its warm-air supply block (`no != 1`, never 給気室) for floor grilles & 2F ducts
@@ -1084,11 +1116,11 @@ def build_baqool_spec_from_ir(
         rno = room_no_by_ref[rz.ref]
         best_b = max(
             crawl_blocks,
-            key=lambda b: (_bbox_overlap_m2(b["bbox"], rz.bbox_mm), -_dist(((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5), rz.centroid_mm)),
+            key=lambda b: (_room_crawl_overlap_m2(b["bbox"], rz), -_dist(((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5), rz.centroid_mm)),
         )
         best_warm = max(
             warm_blocks,
-            key=lambda b: (_bbox_overlap_m2(b["bbox"], rz.bbox_mm), -_dist(((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5), rz.centroid_mm)),
+            key=lambda b: (_room_crawl_overlap_m2(b["bbox"], rz), -_dist(((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5), rz.centroid_mm)),
         )
         block_for_1f[rz.ref] = int(best_b["no"])
         warm_block_for_1f[rz.ref] = int(best_warm["no"])
@@ -1099,7 +1131,7 @@ def build_baqool_spec_from_ir(
         if bno in mapped_crawl_nos:
             continue
         bcen = ((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5)
-        ovs = [(rz, _bbox_overlap_m2(b["bbox"], rz.bbox_mm)) for rz in r1_rooms]
+        ovs = [(rz, _room_crawl_overlap_m2(b["bbox"], rz)) for rz in r1_rooms]
         ovs = [(rz, oa) for rz, oa in ovs if oa >= 0.3]
         if ovs:
             for rz, oa in ovs:
@@ -1176,6 +1208,9 @@ def build_baqool_spec_from_ir(
             ra, rb = all_rooms[i], all_rooms[j]
             if ra.story != rb.story:
                 continue
+            if rb.ref in (getattr(ra, "virtual_open_peers", None) or ()) or ra.ref in (getattr(rb, "virtual_open_peers", None) or ()):
+                # Virtual open boundary between split LDK/living zones has no solid drywall partition
+                continue
             slen = _room_edge_touch(
                 ra.bbox_mm,
                 rb.bbox_mm,
@@ -1242,6 +1277,10 @@ def build_baqool_spec_from_ir(
         for i in range(len(s_rooms)):
             for j in range(i + 1, len(s_rooms)):
                 ra, rb = s_rooms[i], s_rooms[j]
+                is_virtual_open = (
+                    rb.ref in (getattr(ra, "virtual_open_peers", None) or ())
+                    or ra.ref in (getattr(rb, "virtual_open_peers", None) or ())
+                )
                 slen = _room_edge_touch(
                     ra.bbox_mm,
                     rb.bbox_mm,
@@ -1252,14 +1291,25 @@ def build_baqool_spec_from_ir(
                     sub_bbs1=ra.sub_bboxes_mm,
                     sub_bbs2=rb.sub_bboxes_mm,
                 )
-                if not slen:
+                if not slen and not is_virtual_open:
                     continue
                 na, nb = room_no_by_ref[ra.ref], room_no_by_ref[rb.ref]
                 key = (min(na, nb), max(na, nb))
                 if key in seen_pair_ops:
                     continue
                 seen_pair_ops.add(key)
-                if ra.zone_kind == "bath" or rb.zone_kind == "bath":
+                if is_virtual_open:
+                    doorless_bounds.append({
+                        "name": f"{sid}開放境界({na}-{nb})",
+                        "from": na,
+                        "to": nb,
+                        "width": round(max(1.5, float(slen or 2.2)), 2),
+                        "height": round(ch_cur, 2),
+                        "z_base": z_base,
+                        "strips": 4,
+                        "ratio": 0.8,
+                    })
+                elif ra.zone_kind == "bath" or rb.zone_kind == "bath":
                     other_ops.append({"name": "浴室気密戸(上)", "from": na, "to": nb, "alpha_a": 0.001, "z": round(z_base + 1.9, 2)})
                     other_ops.append({"name": "浴室気密戸(下)", "from": na, "to": nb, "alpha_a": 0.001, "z": z_base})
                 elif (ra.zone_kind == "stair" or rb.zone_kind == "stair") and any(

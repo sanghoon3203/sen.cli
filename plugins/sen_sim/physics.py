@@ -96,6 +96,9 @@ class RoomZone:
     internal_gain_w: float = 0.0
     sub_polygons_mm: list[list[list[float]]] = field(default_factory=list)
     sub_bboxes_mm: list[list[float]] = field(default_factory=list)
+    virtual_open_peers: list[str] = field(default_factory=list)
+    sub_entries: list[dict[str, Any]] = field(default_factory=list)
+    origin_ref: str = ""
 
 
 @dataclass
@@ -218,6 +221,168 @@ def _is_small_absorbable_storage(name: str, area_m2: float) -> bool:
     return False
 
 
+def _poly_area_mm2(poly: list[list[float]]) -> float:
+    if len(poly) < 3:
+        return 0.0
+    s = 0.0
+    n = len(poly)
+    for i in range(n):
+        x0, y0 = float(poly[i][0]), float(poly[i][1])
+        x1, y1 = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+        s += x0 * y1 - x1 * y0
+    return abs(s) * 0.5
+
+
+def _poly_bbox(poly: list[list[float]]) -> list[float]:
+    xs = [float(p[0]) for p in poly]
+    ys = [float(p[1]) for p in poly]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
+def _point_in_poly(pt: tuple[float, float], poly: list[list[float]]) -> bool:
+    if len(poly) < 3:
+        return False
+    x, y = float(pt[0]), float(pt[1])
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(poly[i][0]), float(poly[i][1])
+        xj, yj = float(poly[j][0]), float(poly[j][1])
+        if (yi > y) != (yj > y):
+            x_int = (xj - xi) * (y - yi) / ((yj - yi) if abs(yj - yi) > 1e-12 else 1e-12) + xi
+            if x < x_int:
+                inside = not inside
+        j = i
+    return inside
+
+
+def _poly_interior_point(poly: list[list[float]], bb: list[float]) -> tuple[float, float]:
+    cx_bb = (bb[0] + bb[2]) * 0.5
+    cy_bb = (bb[1] + bb[3]) * 0.5
+    if len(poly) < 3:
+        return (cx_bb, cy_bb)
+    n = len(poly)
+    a2 = 0.0
+    sx = 0.0
+    sy = 0.0
+    for i in range(n):
+        x0, y0 = float(poly[i][0]), float(poly[i][1])
+        x1, y1 = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+        cross = x0 * y1 - x1 * y0
+        a2 += cross
+        sx += (x0 + x1) * cross
+        sy += (y0 + y1) * cross
+    if abs(a2) > 1e-6:
+        pc = (sx / (3.0 * a2), sy / (3.0 * a2))
+        if _point_in_poly(pc, poly):
+            return pc
+    # Fallback: longest horizontal interior chord across representative scanlines
+    best_len = -1.0
+    best_pt = (cx_bb, cy_bb)
+    h = bb[3] - bb[1]
+    for frac in (0.5, 0.35, 0.65, 0.2, 0.8):
+        yv = bb[1] + h * frac
+        xs_hit: list[float] = []
+        for i in range(n):
+            x0, y0 = float(poly[i][0]), float(poly[i][1])
+            x1, y1 = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+            if (y0 <= yv < y1) or (y1 <= yv < y0):
+                t = (yv - y0) / ((y1 - y0) if abs(y1 - y0) > 1e-12 else 1e-12)
+                xs_hit.append(x0 + t * (x1 - x0))
+        xs_hit.sort()
+        for k in range(0, len(xs_hit) - 1, 2):
+            seg_len = xs_hit[k + 1] - xs_hit[k]
+            if seg_len > best_len:
+                mid_x = (xs_hit[k] + xs_hit[k + 1]) * 0.5
+                if _point_in_poly((mid_x, yv), poly):
+                    best_len = seg_len
+                    best_pt = (mid_x, yv)
+    return best_pt
+
+
+def _rect_poly_from_bb(bb: list[float]) -> list[list[float]]:
+    return [[bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]]]
+
+
+def _clean_poly(poly: list[list[float]]) -> list[list[float]]:
+    dedup: list[list[float]] = []
+    for p in poly:
+        px, py = float(p[0]), float(p[1])
+        if not dedup or math.hypot(px - dedup[-1][0], py - dedup[-1][1]) >= 1.0:
+            dedup.append([px, py])
+    if len(dedup) >= 2 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) < 1.0:
+        dedup.pop()
+    if len(dedup) < 3:
+        return []
+    out: list[list[float]] = []
+    n = len(dedup)
+    for i in range(n):
+        prev_p = dedup[(i - 1) % n]
+        cur_p = dedup[i]
+        next_p = dedup[(i + 1) % n]
+        dx1, dy1 = cur_p[0] - prev_p[0], cur_p[1] - prev_p[1]
+        dx2, dy2 = next_p[0] - cur_p[0], next_p[1] - cur_p[1]
+        cross = abs(dx1 * dy2 - dy1 * dx2)
+        scale = max(math.hypot(dx1, dy1) * math.hypot(dx2, dy2), 1.0)
+        if cross / scale > 1e-4:
+            out.append(cur_p)
+    return out if len(out) >= 3 else dedup
+
+
+def _clip_poly_halfplane(
+    poly: list[list[float]],
+    bb: list[float],
+    axis: int,
+    val: float,
+    keep_le: bool,
+) -> list[list[float]]:
+    src = [[float(p[0]), float(p[1])] for p in (poly if len(poly) >= 3 else _rect_poly_from_bb(bb))]
+    if len(src) < 3:
+        return []
+
+    def _inside(p: list[float]) -> bool:
+        return p[axis] <= val + 1e-6 if keep_le else p[axis] >= val - 1e-6
+
+    out: list[list[float]] = []
+    n = len(src)
+    for i in range(n):
+        s = src[i]
+        e = src[(i + 1) % n]
+        s_in = _inside(s)
+        e_in = _inside(e)
+        if e_in:
+            if not s_in:
+                dv = e[axis] - s[axis]
+                t = (val - s[axis]) / dv if abs(dv) > 1e-12 else 0.0
+                t = max(0.0, min(1.0, t))
+                out.append([s[0] + t * (e[0] - s[0]), s[1] + t * (e[1] - s[1])])
+            out.append(e)
+        elif s_in:
+            dv = e[axis] - s[axis]
+            t = (val - s[axis]) / dv if abs(dv) > 1e-12 else 0.0
+            t = max(0.0, min(1.0, t))
+            out.append([s[0] + t * (e[0] - s[0]), s[1] + t * (e[1] - s[1])])
+    return _clean_poly(out)
+
+
+def _merge_intervals_len_and_mid(intervals: list[tuple[float, float]]) -> tuple[float, float]:
+    if not intervals:
+        return (0.0, 0.0)
+    ordered = sorted((min(a, b), max(a, b)) for a, b in intervals if max(a, b) > min(a, b))
+    if not ordered:
+        return (0.0, 0.0)
+    merged: list[list[float]] = [[ordered[0][0], ordered[0][1]]]
+    for a, b in ordered[1:]:
+        if a <= merged[-1][1] + 50.0:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    total = sum(b - a for a, b in merged)
+    best_seg = max(merged, key=lambda seg: seg[1] - seg[0])
+    return (total, (best_seg[0] + best_seg[1]) * 0.5)
+
+
 def _shared_edge_len_bbox(b1: list[float], b2: list[float], tol: float = 380.0) -> float:
     x_ov = min(b1[2], b2[2]) - max(b1[0], b2[0])
     y_ov = min(b1[3], b2[3]) - max(b1[1], b2[1])
@@ -250,17 +415,31 @@ def _consolidate_story_rooms(
         bb = [float(x) for x in (r.get("bbox") or [0.0, 0.0, 3640.0, 3640.0])]
         area = max(float(r.get("areaM2") or r.get("area") or 6.0), 0.3)
         names = [str(n).strip() for n in (r.get("names") or ["Room"]) if str(n).strip()]
+        pname = _pick_primary_room_name(names, area)
+        ref_id = str(r.get("ref", f"{story_id}:room:{len(items) + 1}"))
+        poly_raw = [[float(p[0]), float(p[1])] for p in (r.get("polygon") or []) if len(p) >= 2]
+        poly_use = poly_raw if len(poly_raw) >= 3 else _rect_poly_from_bb(bb)
         items.append({
             **r,
-            "ref": str(r.get("ref", f"{story_id}:room:{len(items) + 1}")),
+            "ref": ref_id,
+            "originRef": ref_id,
             "names": names,
-            "primaryName": _pick_primary_room_name(names, area),
+            "primaryName": pname,
             "zoneKind": zk,
             "areaM2": area,
             "bbox": bb,
-            "polygon": list(r.get("polygon") or []),
-            "subPolygons": [list(r.get("polygon") or [])] if len(r.get("polygon") or []) >= 3 else [],
+            "polygon": poly_raw,
+            "subPolygons": [poly_use],
             "subBboxes": [list(bb)],
+            "subEntries": [{
+                "name": pname,
+                "names": list(names),
+                "bbox": list(bb),
+                "polygon": poly_use,
+                "areaM2": area,
+                "zoneKind": zk,
+            }],
+            "virtualOpenPeers": [],
             "openRefs": set(),
         })
     if not items:
@@ -332,33 +511,361 @@ def _consolidate_story_rooms(
                 frac = (cut - bb[1]) / max(dy_b, 1.0)
                 bb_a, bb_b = [bb[0], bb[1], bb[2], cut], [bb[0], cut, bb[2], bb[3]]
             if 0.25 <= frac <= 0.75:
+                poly_a = [[bb_a[0], bb_a[1]], [bb_a[2], bb_a[1]], [bb_a[2], bb_a[3]], [bb_a[0], bb_a[3]]]
+                poly_b = [[bb_b[0], bb_b[1]], [bb_b[2], bb_b[1]], [bb_b[2], bb_b[3]], [bb_b[0], bb_b[3]]]
+                area_a = round(it["areaM2"] * frac, 2)
+                area_b = round(it["areaM2"] * (1.0 - frac), 2)
                 split_out.append({
                     **it,
                     "ref": f"{it['ref']}_a",
+                    "originRef": it.get("originRef", it["ref"]),
                     "names": [lo_first],
                     "primaryName": lo_first,
                     "zoneKind": "habitable",
-                    "areaM2": round(it["areaM2"] * frac, 2),
+                    "areaM2": area_a,
                     "bbox": bb_a,
-                    "polygon": [[bb_a[0], bb_a[1]], [bb_a[2], bb_a[1]], [bb_a[2], bb_a[3]], [bb_a[0], bb_a[3]]],
-                    "subPolygons": [[[bb_a[0], bb_a[1]], [bb_a[2], bb_a[1]], [bb_a[2], bb_a[3]], [bb_a[0], bb_a[3]]]],
+                    "polygon": poly_a,
+                    "subPolygons": [poly_a],
                     "subBboxes": [list(bb_a)],
+                    "subEntries": [{"name": lo_first, "names": [lo_first], "bbox": list(bb_a), "polygon": poly_a, "areaM2": area_a, "zoneKind": "habitable"}],
+                    "virtualOpenPeers": list(it.get("virtualOpenPeers") or []),
                 })
                 split_out.append({
                     **it,
                     "ref": f"{it['ref']}_b",
+                    "originRef": it.get("originRef", it["ref"]),
                     "names": [hi_first],
                     "primaryName": hi_first,
                     "zoneKind": "habitable",
-                    "areaM2": round(it["areaM2"] * (1.0 - frac), 2),
+                    "areaM2": area_b,
                     "bbox": bb_b,
-                    "polygon": [[bb_b[0], bb_b[1]], [bb_b[2], bb_b[1]], [bb_b[2], bb_b[3]], [bb_b[0], bb_b[3]]],
-                    "subPolygons": [[[bb_b[0], bb_b[1]], [bb_b[2], bb_b[1]], [bb_b[2], bb_b[3]], [bb_b[0], bb_b[3]]]],
+                    "polygon": poly_b,
+                    "subPolygons": [poly_b],
                     "subBboxes": [list(bb_b)],
+                    "subEntries": [{"name": hi_first, "names": [hi_first], "bbox": list(bb_b), "polygon": poly_b, "areaM2": area_b, "zoneKind": "habitable"}],
+                    "virtualOpenPeers": list(it.get("virtualOpenPeers") or []),
                 })
                 continue
         split_out.append(it)
     items = split_out
+
+    def _make_split_child(
+        parent: dict[str, Any],
+        new_ref: str,
+        name: str,
+        raw_names: list[str],
+        poly: list[list[float]],
+        area_m2: float,
+        peer_ref: str,
+    ) -> dict[str, Any]:
+        cbb = _poly_bbox(poly)
+        peers = list(dict.fromkeys(list(parent.get("virtualOpenPeers") or []) + [peer_ref]))
+        return {
+            **parent,
+            "ref": new_ref,
+            "originRef": parent.get("originRef", parent["ref"]),
+            "names": raw_names,
+            "primaryName": name,
+            "zoneKind": "habitable",
+            "areaM2": round(area_m2, 2),
+            "bbox": cbb,
+            "polygon": poly,
+            "subPolygons": [poly],
+            "subBboxes": [list(cbb)],
+            "subEntries": [{
+                "name": name,
+                "names": list(raw_names),
+                "bbox": list(cbb),
+                "polygon": poly,
+                "areaM2": round(area_m2, 2),
+                "zoneKind": "habitable",
+            }],
+            "virtualOpenPeers": peers,
+            "openRefs": set(parent.get("openRefs") or ()),
+        }
+
+    def _texts_in_bb(bb: list[float], pad: float = 350.0) -> list[tuple[str, float, float]]:
+        out_t: list[tuple[str, float, float]] = []
+        for tv in story_texts:
+            tt = str(tv.get("text") or "").strip()
+            if not tt:
+                continue
+            at = tv.get("at") or [0.0, 0.0]
+            tx, ty = float(at[0]), float(at[1])
+            if (bb[0] - pad <= tx <= bb[2] + pad) and (bb[1] - pad <= ty <= bb[3] + pad):
+                out_t.append((tt, tx, ty))
+        return out_t
+
+    # 1b-i. Split `LDK` merged with a distinct non-parenthetical room (e.g. `洋室A`, `和室`, `書斎`, `畳コーナー`)
+    def _rewrite_peer_refs(pool: list[dict[str, Any]], old_ref: str, new_refs: list[str]) -> None:
+        for obj in pool:
+            peers = list(obj.get("virtualOpenPeers") or [])
+            if old_ref in peers:
+                updated = [p for p in peers if p != old_ref]
+                for nr in new_refs:
+                    if nr != obj["ref"] and nr not in updated:
+                        updated.append(nr)
+                obj["virtualOpenPeers"] = updated
+
+    if story_id == "1F":
+        pending_ldk_sep = list(items)
+        items = []
+        sep_iters = 0
+        while pending_ldk_sep and sep_iters < 24:
+            sep_iters += 1
+            it = pending_ldk_sep.pop(0)
+            bb = it["bbox"]
+            poly_src = it["polygon"] if len(it["polygon"]) >= 3 else _rect_poly_from_bb(bb)
+            did_sep = False
+            if it["primaryName"] == "LDK" and it["areaM2"] >= 20.0:
+                sep_labels: list[str] = []
+                for nm in it["names"]:
+                    ns = nm.strip()
+                    if ns.startswith(("(", "（")) or "使用しない" in ns or "寝室として" in ns:
+                        continue
+                    if any(k in ns for k in ("洋室", "和室", "主寝室", "寝室", "書斎", "畳コーナー")) and ns not in sep_labels:
+                        sep_labels.append(ns)
+                if sep_labels:
+                    sep_lbl = sep_labels[0]
+                    in_texts = _texts_in_bb(bb)
+                    sep_pts = [(tx, ty) for tt, tx, ty in in_texts if sep_lbl in tt or tt == sep_lbl]
+                    # Also include nearby 帖 cue for sep room; keep LDK/kitchen cues strictly separate
+                    ldk_pts = [
+                        (tx, ty) for tt, tx, ty in in_texts
+                        if any(k in _strip_mid_dots(tt).upper() for k in ("LDK", "リビング", "ダイニング", "キッチン"))
+                        or any(k in tt for k in ("ｷｯﾁﾝ", "ｷｯﾁﾝﾊﾟﾈﾙ", "食品庫", "パントリー", "ﾊﾟﾝﾄﾘｰ"))
+                        or ("帖" in tt and sep_pts and math.hypot(tx - sep_pts[0][0], ty - sep_pts[0][1]) > 1400.0)
+                    ]
+                    if sep_pts and ldk_pts:
+                        sx = sum(p[0] for p in sep_pts) / len(sep_pts)
+                        sy = sum(p[1] for p in sep_pts) / len(sep_pts)
+                        # Pick best single orthogonal cut (preferring reflex vertex coords) that isolates sep_pts
+                        # from ALL ldk_pts without bundling a kitchen/other cue into the sep room half!
+                        best_sep = None
+                        best_sep_score = -1e9
+                        for axis in (0, 1):
+                            lo_b, hi_b = bb[axis], bb[2 + axis]
+                            s_c = sx if axis == 0 else sy
+                            cands_s: set[float] = set()
+                            if len(poly_src) >= 6:
+                                for pt_v in poly_src:
+                                    v = float(pt_v[axis])
+                                    if lo_b + 1200.0 <= v <= hi_b - 1200.0:
+                                        cands_s.add(round(v, 1))
+                            g = lo_b + 1365.0
+                            while g <= hi_b - 1365.0:
+                                cands_s.add(round(g, 1))
+                                g += 455.0
+                            for cut in sorted(cands_s):
+                                sep_is_lo = s_c <= cut
+                                ldk_wrong = sum(1 for p in ldk_pts if (p[axis] <= cut) == sep_is_lo)
+                                if ldk_wrong > 0:
+                                    continue
+                                p_lo = _clip_poly_halfplane(poly_src, bb, axis, cut, keep_le=True)
+                                p_hi = _clip_poly_halfplane(poly_src, bb, axis, cut, keep_le=False)
+                                if len(p_lo) < 3 or len(p_hi) < 3:
+                                    continue
+                                a_lo = _poly_area_mm2(p_lo) / 1e6
+                                a_hi = _poly_area_mm2(p_hi) / 1e6
+                                tot_p = a_lo + a_hi
+                                a_sep = a_lo if sep_is_lo else a_hi
+                                a_ldk = a_hi if sep_is_lo else a_lo
+                                if a_sep < 4.5 or a_ldk < 9.0 or tot_p < 1.0:
+                                    continue
+                                # Prefer the tightest valid rectangle around sep_lbl (closest to ~4.5-9 m² alcove)
+                                b_sep = _poly_bbox(p_lo if sep_is_lo else p_hi)
+                                comp_sep = a_sep / max((b_sep[2] - b_sep[0]) * (b_sep[3] - b_sep[1]) / 1e6, 0.1)
+                                dist_bonus = min(abs(s_c - cut), 1800.0) / 1800.0 * 0.25
+                                tight_bonus = -abs(a_sep - 7.5) * 0.04
+                                sc = comp_sep + dist_bonus + tight_bonus
+                                if sc > best_sep_score:
+                                    best_sep_score = sc
+                                    best_sep = (axis, cut, sep_is_lo, p_lo, p_hi, a_lo, a_hi)
+                        # Fallback: if no single cut isolates ALL ldk_pts (e.g. corner alcove with kitchen on north
+                        # and living on west), split off the half isolating kitchen cues first, then re-queue!
+                        if best_sep is None:
+                            k_only_pts = [
+                                (tx, ty) for tt, tx, ty in in_texts
+                                if any(k in tt for k in ("キッチン", "ｷｯﾁﾝ", "ｷｯﾁﾝﾊﾟﾈﾙ", "食品庫", "パントリー", "ﾊﾟﾝﾄﾘｰ"))
+                            ]
+                            if k_only_pts:
+                                for axis in (0, 1):
+                                    lo_b, hi_b = bb[axis], bb[2 + axis]
+                                    s_c = sx if axis == 0 else sy
+                                    cands_k: set[float] = set()
+                                    if len(poly_src) >= 6:
+                                        for pt_v in poly_src:
+                                            v = float(pt_v[axis])
+                                            if lo_b + 1200.0 <= v <= hi_b - 1200.0:
+                                                cands_k.add(round(v, 1))
+                                    for cut in sorted(cands_k):
+                                        sep_is_lo = s_c <= cut
+                                        k_wrong = sum(1 for p in k_only_pts if (p[axis] <= cut) == sep_is_lo)
+                                        if k_wrong > 0:
+                                            continue
+                                        p_lo = _clip_poly_halfplane(poly_src, bb, axis, cut, keep_le=True)
+                                        p_hi = _clip_poly_halfplane(poly_src, bb, axis, cut, keep_le=False)
+                                        if len(p_lo) < 3 or len(p_hi) < 3:
+                                            continue
+                                        a_lo = _poly_area_mm2(p_lo) / 1e6
+                                        a_hi = _poly_area_mm2(p_hi) / 1e6
+                                        if a_lo < 7.0 or a_hi < 7.0:
+                                            continue
+                                        b_lo, b_hi = _poly_bbox(p_lo), _poly_bbox(p_hi)
+                                        comp = 0.5 * (
+                                            a_lo / max((b_lo[2] - b_lo[0]) * (b_lo[3] - b_lo[1]) / 1e6, 0.1)
+                                            + a_hi / max((b_hi[2] - b_hi[0]) * (b_hi[3] - b_hi[1]) / 1e6, 0.1)
+                                        )
+                                        sc = comp + (0.2 if axis == 1 else 0.0)
+                                        if sc > best_sep_score:
+                                            best_sep_score = sc
+                                            best_sep = (axis, cut, sep_is_lo, p_lo, p_hi, a_lo, a_hi, "kitchen_peel")
+                        if best_sep is not None:
+                            axis, cut, sep_is_lo, p_lo, p_hi, a_lo, a_hi = best_sep[:7]
+                            is_peel = len(best_sep) == 8
+                            tot_p = a_lo + a_hi
+                            sc_lo = it["areaM2"] * (a_lo / tot_p)
+                            sc_hi = it["areaM2"] * (a_hi / tot_p)
+                            ref_a = f"{it['ref']}_la"
+                            ref_b = f"{it['ref']}_lb"
+                            if is_peel:
+                                dk_nm = "ダイニング・キッチン" if (sc_hi if sep_is_lo else sc_lo) >= 14.0 else "DK"
+                                c_lo = _make_split_child(it, ref_a, "LDK" if sep_is_lo else dk_nm, list(it["names"]) if sep_is_lo else [dk_nm], p_lo, sc_lo, ref_b)
+                                c_hi = _make_split_child(it, ref_b, dk_nm if sep_is_lo else "LDK", [dk_nm] if sep_is_lo else list(it["names"]), p_hi, sc_hi, ref_a)
+                                _rewrite_peer_refs(items + pending_ldk_sep, it["ref"], [ref_a, ref_b])
+                                pending_ldk_sep.insert(0, c_hi)
+                                pending_ldk_sep.insert(0, c_lo)
+                            else:
+                                rem_names = [n for n in it["names"] if n != sep_lbl] or ["LDK"]
+                                if sep_is_lo:
+                                    c_lo = _make_split_child(it, ref_a, sep_lbl, [sep_lbl], p_lo, sc_lo, ref_b)
+                                    c_hi = _make_split_child(it, ref_b, "LDK", rem_names, p_hi, sc_hi, ref_a)
+                                else:
+                                    c_lo = _make_split_child(it, ref_a, "LDK", rem_names, p_lo, sc_lo, ref_b)
+                                    c_hi = _make_split_child(it, ref_b, sep_lbl, [sep_lbl], p_hi, sc_hi, ref_a)
+                                _rewrite_peer_refs(items + pending_ldk_sep, it["ref"], [ref_a, ref_b])
+                                items.append(c_lo)
+                                items.append(c_hi)
+                            did_sep = True
+            if not did_sep:
+                items.append(it)
+
+    # 1b-ii. Subdivide oversized or strongly L-shaped 1F `LDK` / `ダイニング・キッチン` (up to 3 compact open-boundary zones)
+    if story_id == "1F":
+        kitchen_kws = ("キッチン", "ｷｯﾁﾝ", "ｷｯﾁﾝﾊﾟﾈﾙ", "食品庫", "パントリー", "ﾊﾟﾝﾄﾘｰ", "食器棚")
+        living_kws = ("リビング", "ﾘﾋﾞﾝｸﾞ", "CH=3000", "天井UP", "吹抜", "上部吹抜", "TV")
+        ldk_split_count = 0
+        pending_ldk = list(items)
+        items = []
+        while pending_ldk:
+            it = pending_ldk.pop(0)
+            bb = it["bbox"]
+            bb_area_m2 = max((bb[2] - bb[0]) * (bb[3] - bb[1]) / 1e6, 0.1)
+            fill_ratio = it["areaM2"] / bb_area_m2
+            is_ldk_zone = it["primaryName"] in ("LDK", "ダイニング・キッチン", "LD")
+            should_split = (
+                ldk_split_count < 2
+                and is_ldk_zone
+                and (
+                    it["areaM2"] >= 26.0
+                    or (it["primaryName"] == "LDK" and it["areaM2"] >= 22.0 and fill_ratio < 0.78)
+                )
+            )
+            if should_split:
+                poly_src = it["polygon"] if len(it["polygon"]) >= 3 else _rect_poly_from_bb(bb)
+                in_texts = _texts_in_bb(bb)
+                k_pts = [(tx, ty) for tt, tx, ty in in_texts if any(k in tt for k in kitchen_kws)]
+                l_pts = [(tx, ty) for tt, tx, ty in in_texts if any(k in tt for k in living_kws)]
+                best_cand = None
+                best_score = -1e9
+                for axis in (0, 1):
+                    lo_b, hi_b = bb[axis], bb[2 + axis]
+                    cands: set[float] = set()
+                    if len(poly_src) >= 6:
+                        for pt_v in poly_src:
+                            v = float(pt_v[axis])
+                            if lo_b + 1600.0 <= v <= hi_b - 1600.0:
+                                cands.add(round(v, 1))
+                                snapped = lo_b + round((v - lo_b) / 455.0) * 455.0
+                                if lo_b + 1600.0 <= snapped <= hi_b - 1600.0:
+                                    cands.add(round(snapped, 1))
+                    g = lo_b + 1820.0
+                    while g <= hi_b - 1820.0:
+                        cands.add(round(g, 1))
+                        g += 455.0
+                    for cut in sorted(cands):
+                        p_lo = _clip_poly_halfplane(poly_src, bb, axis, cut, keep_le=True)
+                        p_hi = _clip_poly_halfplane(poly_src, bb, axis, cut, keep_le=False)
+                        if len(p_lo) < 3 or len(p_hi) < 3:
+                            continue
+                        a_lo = _poly_area_mm2(p_lo) / 1e6
+                        a_hi = _poly_area_mm2(p_hi) / 1e6
+                        tot_p = a_lo + a_hi
+                        if a_lo < 7.5 or a_hi < 7.5 or tot_p < 1.0:
+                            continue
+                        frac = a_lo / tot_p
+                        if not (0.25 <= frac <= 0.75):
+                            continue
+                        b_lo = _poly_bbox(p_lo)
+                        b_hi = _poly_bbox(p_hi)
+                        c_lo = a_lo / max((b_lo[2] - b_lo[0]) * (b_lo[3] - b_lo[1]) / 1e6, 0.1)
+                        c_hi = a_hi / max((b_hi[2] - b_hi[0]) * (b_hi[3] - b_hi[1]) / 1e6, 0.1)
+                        comp = 0.5 * (c_lo + c_hi)
+                        k_lo = sum(1 for p in k_pts if p[axis] <= cut)
+                        k_hi = sum(1 for p in k_pts if p[axis] > cut)
+                        l_lo = sum(1 for p in l_pts if p[axis] <= cut)
+                        l_hi = sum(1 for p in l_pts if p[axis] > cut)
+                        zone_bonus = 0.0
+                        if (k_lo > 0 and k_hi == 0 and l_hi > 0 and l_lo == 0) or (
+                            k_hi > 0 and k_lo == 0 and l_lo > 0 and l_hi == 0
+                        ):
+                            zone_bonus = 0.35
+                        elif (k_lo > 0 and k_hi == 0) or (k_hi > 0 and k_lo == 0):
+                            zone_bonus = 0.12
+                        bal = 0.25 * (1.0 - abs(frac - 0.5) * 2.0)
+                        score = comp + zone_bonus + bal
+                        if score > best_score:
+                            best_score = score
+                            best_cand = (axis, cut, p_lo, p_hi, a_lo, a_hi, k_lo, k_hi)
+                if best_cand is not None:
+                    axis, cut, p_lo, p_hi, a_lo, a_hi, k_lo, k_hi = best_cand
+                    tot_p = a_lo + a_hi
+                    sc_lo = it["areaM2"] * (a_lo / tot_p)
+                    sc_hi = it["areaM2"] * (a_hi / tot_p)
+                    if it["primaryName"] == "ダイニング・キッチン":
+                        if k_lo > k_hi:
+                            nm_lo, nm_hi = "キッチン", "ダイニング"
+                        elif k_hi > k_lo:
+                            nm_hi, nm_lo = "キッチン", "ダイニング"
+                        else:
+                            nm_lo, nm_hi = ("ダイニング", "キッチン") if sc_lo >= sc_hi else ("キッチン", "ダイニング")
+                    elif k_lo > k_hi:
+                        nm_lo = "ダイニング・キッチン" if sc_lo >= 14.0 else "DK"
+                        nm_hi = "リビング"
+                    elif k_hi > k_lo:
+                        nm_hi = "ダイニング・キッチン" if sc_hi >= 14.0 else "DK"
+                        nm_lo = "リビング"
+                    else:
+                        if sc_lo >= sc_hi:
+                            nm_lo, nm_hi = "LD", "K"
+                        else:
+                            nm_lo, nm_hi = "K", "LD"
+                    ref_a = f"{it['ref']}_z1"
+                    ref_b = f"{it['ref']}_z2"
+                    raw_lo = [n for n in it["names"] if ("食品" in n or "パントリー" in n or "ﾊﾟﾝﾄﾘｰ" in n) == (k_lo > k_hi)] or [nm_lo]
+                    raw_hi = [n for n in it["names"] if ("食品" in n or "パントリー" in n or "ﾊﾟﾝﾄﾘｰ" in n) == (k_hi > k_lo)] or [nm_hi]
+                    if nm_lo not in raw_lo:
+                        raw_lo = [nm_lo] + raw_lo
+                    if nm_hi not in raw_hi:
+                        raw_hi = [nm_hi] + raw_hi
+                    c_lo = _make_split_child(it, ref_a, nm_lo, list(dict.fromkeys(raw_lo)), p_lo, sc_lo, ref_b)
+                    c_hi = _make_split_child(it, ref_b, nm_hi, list(dict.fromkeys(raw_hi)), p_hi, sc_hi, ref_a)
+                    _rewrite_peer_refs(items + pending_ldk, it["ref"], [ref_a, ref_b])
+                    ldk_split_count += 1
+                    pending_ldk.insert(0, c_hi)
+                    pending_ldk.insert(0, c_lo)
+                    continue
+            items.append(it)
 
     # 2. Absorb small storage / closet / pantry alcoves into best adjacent lived-in room
     def _merge_into(parent: dict[str, Any], child: dict[str, Any], new_name: str | None = None) -> None:
@@ -369,7 +876,9 @@ def _consolidate_story_rooms(
         parent["openRefs"] = (parent["openRefs"] | child["openRefs"]) - {parent["ref"], child["ref"]}
         parent["subPolygons"] = list(parent.get("subPolygons") or []) + list(child.get("subPolygons") or [])
         parent["subBboxes"] = list(parent.get("subBboxes") or [list(pb)]) + list(child.get("subBboxes") or [list(cb)])
-        # Drop stale concave polygon when merged with a rectangle so PDF tint stays clean & full
+        parent["subEntries"] = list(parent.get("subEntries") or []) + list(child.get("subEntries") or [])
+        parent["virtualOpenPeers"] = list(dict.fromkeys(list(parent.get("virtualOpenPeers") or []) + list(child.get("virtualOpenPeers") or [])))
+        # Drop stale single polygon when merged so downstream renders exact `subPolygons` (never union bbox)
         parent["polygon"] = []
         if new_name:
             parent["primaryName"] = new_name
@@ -398,7 +907,7 @@ def _consolidate_story_rooms(
             cand_live = 0 if _is_small_absorbable_storage(cand["primaryName"], cand["areaM2"]) else 1
             pref = 0
             c_name = cand["primaryName"]
-            if any(k in cn for k in ("パントリー", "食品庫")) and "LDK" in c_name:
+            if any(k in cn for k in ("パントリー", "食品庫")) and any(k in c_name for k in ("LDK", "ダイニング", "キッチン", "DK", "K")):
                 pref = 4
             elif any(k in cn for k in ("土間収納", "SCL", "SIC", "玄関収納")) and ("玄関" in c_name or "ホール" in c_name):
                 pref = 4
@@ -562,12 +1071,17 @@ def extract_building_model(
             st["consolidatedRooms"] = [
                 {
                     "ref": cr["ref"],
+                    "originRef": cr.get("originRef", cr["ref"]),
                     "names": [cr["primaryName"]],
                     "rawNames": cr["names"],
                     "zoneKind": cr["zoneKind"],
                     "areaM2": cr["areaM2"],
                     "bbox": cr["bbox"],
                     "polygon": cr["polygon"],
+                    "subPolygons": cr.get("subPolygons") or [],
+                    "subBboxes": cr.get("subBboxes") or [cr["bbox"]],
+                    "subEntries": cr.get("subEntries") or [],
+                    "virtualOpenPeers": cr.get("virtualOpenPeers") or [],
                 }
                 for cr in consolidated_rooms
             ]
@@ -577,37 +1091,61 @@ def extract_building_model(
                 continue
             bb = [float(x) for x in (r.get("bbox") or [0.0, 0.0, 3640.0, 3640.0])]
             area = max(float(r.get("areaM2") or r.get("area") or 6.0), 1.0)
-            cx = (bb[0] + bb[2]) / 2.0
-            cy = (bb[1] + bb[3]) / 2.0
+            sub_polys = list(r.get("subPolygons") or [])
+            sub_bbs = list(r.get("subBboxes") or [bb])
+            # Pick interior point of largest sub-polygon so markers never land in an L-corner notch
+            if sub_polys:
+                best_sp_idx = max(range(len(sub_polys)), key=lambda idx: _poly_area_mm2(sub_polys[idx]))
+                best_sp = sub_polys[best_sp_idx]
+                best_sb = _poly_bbox(best_sp) if len(best_sp) >= 3 else (sub_bbs[best_sp_idx] if best_sp_idx < len(sub_bbs) else bb)
+                cx, cy = _poly_interior_point(best_sp, best_sb)
+            else:
+                cx, cy = _poly_interior_point(r.get("polygon") or [], bb)
             names = r.get("names") or ["Room"]
             rname = str(r.get("primaryName") or _pick_primary_room_name(names, area))
 
             ext_sides: dict[str, tuple[float, tuple[float, float]]] = {}
             tol_edge = 350.0
-            if abs(bb[3] - s_bbox[3]) <= tol_edge or any(
-                abs(((w["a"][1] + w["b"][1]) / 2.0) - bb[3]) <= tol_edge
-                and min(bb[2], max(w["a"][0], w["b"][0])) - max(bb[0], min(w["a"][0], w["b"][0])) >= 400.0
-                for w in ext_walls
-            ):
-                ext_sides["N"] = ((bb[2] - bb[0]) / 1000.0, (cx, max(bb[1] + 200.0, bb[3] - 180.0)))
-            if abs(bb[1] - s_bbox[1]) <= tol_edge or any(
-                abs(((w["a"][1] + w["b"][1]) / 2.0) - bb[1]) <= tol_edge
-                and min(bb[2], max(w["a"][0], w["b"][0])) - max(bb[0], min(w["a"][0], w["b"][0])) >= 400.0
-                for w in ext_walls
-            ):
-                ext_sides["S"] = ((bb[2] - bb[0]) / 1000.0, (cx, min(bb[3] - 200.0, bb[1] + 180.0)))
-            if abs(bb[2] - s_bbox[2]) <= tol_edge or any(
-                abs(((w["a"][0] + w["b"][0]) / 2.0) - bb[2]) <= tol_edge
-                and min(bb[3], max(w["a"][1], w["b"][1])) - max(bb[1], min(w["a"][1], w["b"][1])) >= 400.0
-                for w in ext_walls
-            ):
-                ext_sides["E"] = ((bb[3] - bb[1]) / 1000.0, (max(bb[0] + 200.0, bb[2] - 180.0), cy))
-            if abs(bb[0] - s_bbox[0]) <= tol_edge or any(
-                abs(((w["a"][0] + w["b"][0]) / 2.0) - bb[0]) <= tol_edge
-                and min(bb[3], max(w["a"][1], w["b"][1])) - max(bb[1], min(w["a"][1], w["b"][1])) >= 400.0
-                for w in ext_walls
-            ):
-                ext_sides["W"] = ((bb[3] - bb[1]) / 1000.0, (min(bb[2] - 200.0, bb[0] + 180.0), cy))
+            eval_bbs = sub_bbs if len(sub_bbs) > 1 else [bb]
+            ivs_by_ori: dict[str, list[tuple[float, float]]] = {"N": [], "S": [], "E": [], "W": []}
+            coord_by_ori: dict[str, list[float]] = {"N": [], "S": [], "E": [], "W": []}
+            for sb in eval_bbs:
+                if abs(sb[3] - s_bbox[3]) <= tol_edge or any(
+                    abs(((w["a"][1] + w["b"][1]) / 2.0) - sb[3]) <= tol_edge
+                    and min(sb[2], max(w["a"][0], w["b"][0])) - max(sb[0], min(w["a"][0], w["b"][0])) >= 400.0
+                    for w in ext_walls
+                ):
+                    ivs_by_ori["N"].append((sb[0], sb[2]))
+                    coord_by_ori["N"].append(max(sb[1] + 200.0, sb[3] - 180.0))
+                if abs(sb[1] - s_bbox[1]) <= tol_edge or any(
+                    abs(((w["a"][1] + w["b"][1]) / 2.0) - sb[1]) <= tol_edge
+                    and min(sb[2], max(w["a"][0], w["b"][0])) - max(sb[0], min(w["a"][0], w["b"][0])) >= 400.0
+                    for w in ext_walls
+                ):
+                    ivs_by_ori["S"].append((sb[0], sb[2]))
+                    coord_by_ori["S"].append(min(sb[3] - 200.0, sb[1] + 180.0))
+                if abs(sb[2] - s_bbox[2]) <= tol_edge or any(
+                    abs(((w["a"][0] + w["b"][0]) / 2.0) - sb[2]) <= tol_edge
+                    and min(sb[3], max(w["a"][1], w["b"][1])) - max(sb[1], min(w["a"][1], w["b"][1])) >= 400.0
+                    for w in ext_walls
+                ):
+                    ivs_by_ori["E"].append((sb[1], sb[3]))
+                    coord_by_ori["E"].append(max(sb[0] + 200.0, sb[2] - 180.0))
+                if abs(sb[0] - s_bbox[0]) <= tol_edge or any(
+                    abs(((w["a"][0] + w["b"][0]) / 2.0) - sb[0]) <= tol_edge
+                    and min(sb[3], max(w["a"][1], w["b"][1])) - max(sb[1], min(w["a"][1], w["b"][1])) >= 400.0
+                    for w in ext_walls
+                ):
+                    ivs_by_ori["W"].append((sb[1], sb[3]))
+                    coord_by_ori["W"].append(min(sb[2] - 200.0, sb[0] + 180.0))
+            for ori in ("N", "S", "E", "W"):
+                tot_mm, mid_c = _merge_intervals_len_and_mid(ivs_by_ori[ori])
+                if tot_mm > 10.0:
+                    if ori in ("N", "S"):
+                        pt_o = (mid_c, max(coord_by_ori[ori]) if ori == "N" else min(coord_by_ori[ori]))
+                    else:
+                        pt_o = (max(coord_by_ori[ori]) if ori == "E" else min(coord_by_ori[ori]), mid_c)
+                    ext_sides[ori] = (tot_mm / 1000.0, pt_o)
 
             ext_wall_m2_by_ori: dict[str, float] = {}
             win_m2_by_ori: dict[str, float] = {}
@@ -680,8 +1218,11 @@ def extract_building_model(
                 ua_gnd_wk=0.0,
                 solar_win_w_factor=0.0,
                 internal_gain_w=gain_w,
-                sub_polygons_mm=list(r.get("subPolygons") or []),
-                sub_bboxes_mm=list(r.get("subBboxes") or [bb]),
+                sub_polygons_mm=sub_polys,
+                sub_bboxes_mm=sub_bbs,
+                virtual_open_peers=list(r.get("virtualOpenPeers") or []),
+                sub_entries=list(r.get("subEntries") or []),
+                origin_ref=str(r.get("originRef") or r.get("ref", "")),
             )
             rooms.append(rz)
             s_list.append(rz)

@@ -2093,6 +2093,7 @@ impl BuildingAssembly {
                             .with("areaM2", r2(r.area_m2))
                             .with("labelAreaM2", r.label_area_m2.map(r2))
                             .with("bbox", boxv(r.bbox))
+                            .with("polygon", Value::Arr(r.polygon.iter().map(|q| pt(*q)).collect()))
                             .into()
                     })
                     .collect();
