@@ -203,7 +203,7 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
     let (mut rooms, mut areas, mut levels, mut texts, mut lines, mut axis, mut swings, mut diag, mut small_arcs, mut total) = (0, 0, 0, 0usize, 0usize, 0usize, 0, 0usize, 0usize, 0usize);
     let (mut fw, mut sw, mut ew): (HashSet<&str>, HashSet<&str>, HashSet<&str>) = Default::default();
     let mut title: Option<(f64, String)> = None;
-    let mut seen_titles: HashSet<(&str, String)> = HashSet::new();
+    let mut seen_titles: HashSet<(&str, &str)> = HashSet::new();
     for &i in prims {
         let p = &flat.prims[i];
         total += 1;
@@ -217,7 +217,7 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
                     if let Some(hit) = TITLES.iter().find(|x| t.contains(x.0)) {
                         // a drawing title is a short text; taller letters make it more surely the title
                         let paper_h = h / scale;
-                        if seen_titles.insert((hit.1, t.to_owned())) {
+                        if seen_titles.insert((hit.1, hit.0)) {
                             let w = hit.2 * if paper_h >= 3.5 { 1.5 } else { 1.0 } * if n <= 12 { 1.0 } else { 0.6 };
                             add(hit.1, w, format!("title text \"{}\"", hit.0), &mut evidence);
                         }
@@ -263,6 +263,11 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
     if sw.len() >= 2 { add("site", (sw.len() as f64).min(4.0), format!("site terms {}", sw.len()), &mut evidence); }
     if total >= 40 && texts * 100 >= total * 35 && lines > 0 && axis * 100 >= lines * 90 { add("schedule", 3.0, format!("table: {texts} texts in an axis-aligned grid"), &mut evidence); }
     if let Some(h) = hint { add(h, 1.5, "file name".into(), &mut evidence); }
+    drop(add);
+    // Side-margin legends ("換気凡例", "火災警報器凡例") on a dense floor plan must not override it as a schedule sheet.
+    if rooms >= 6 {
+        if let Some(sc) = score.get_mut("schedule") { *sc *= 0.4; }
+    }
     let mut scores: Vec<(&'static str, f64)> = score.into_iter().collect();
     scores.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
     let (mut kind, mut confidence) = ("unknown", 0.0);

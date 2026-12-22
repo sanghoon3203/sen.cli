@@ -923,6 +923,26 @@ def _consolidate_story_rooms(
             if score > best_score:
                 best_score = score
                 best_j = j
+        if best_j is None:
+            # Fallback: absorb detached small closet/storage separated by a stairwell/gap into nearest same-floor room
+            cb = child["bbox"]
+            ccen = ((cb[0] + cb[2]) * 0.5, (cb[1] + cb[3]) * 0.5)
+            near_cands = []
+            for j, cand in enumerate(items):
+                if j == small_idx or _is_small_absorbable_storage(cand["primaryName"], cand["areaM2"]):
+                    continue
+                kb = cand["bbox"]
+                kcen = ((kb[0] + kb[2]) * 0.5, (kb[1] + kb[3]) * 0.5)
+                # Edge-to-edge gap between bboxes
+                gx = max(0.0, max(cb[0] - kb[2], kb[0] - cb[2]))
+                gy = max(0.0, max(cb[1] - kb[3], kb[1] - cb[3]))
+                gap = math.hypot(gx, gy)
+                if gap <= 2600.0:
+                    hab_pri = 0 if cand["zoneKind"] == "habitable" else 1
+                    near_cands.append((hab_pri, gap, _dist(ccen, kcen), j))
+            if near_cands:
+                near_cands.sort()
+                best_j = near_cands[0][3]
         if best_j is not None:
             _merge_into(items[best_j], child)
             items.pop(small_idx)

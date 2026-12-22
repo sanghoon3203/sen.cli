@@ -830,6 +830,61 @@ class TestSenSimPhysics(unittest.TestCase):
         duct_names = {d.get("room_name") for d in spec["openings"]["ducts"]}
         self.assertIn("書斎", duct_names)
 
+    def test_hashira_centerline_grid_zoning_excludes_only_genkan(self) -> None:
+        from sen_sim.model_builder import build_baqool_spec_from_ir
+        from sen_sim.physics import extract_building_model
+        from sen_sim.uvalue import compute_envelope
+
+        # Synthetic 910mm-module column grid (7280 x 5460 mm = 39.75 m2) with 玄関, 浴室, 脱衣室, LDK
+        cols_1f = [
+            {"at": [float(x), float(y)], "widthMm": 105, "depthMm": 105, "isThrough": True}
+            for x in (0, 1820, 3640, 5460, 7280)
+            for y in (0, 1820, 3640, 5460)
+        ]
+        ir = {
+            "schema": "sen-building-ir/1",
+            "fileName": "hashira_test.jww",
+            "texts": [
+                {"text": "床下エアコン位置", "at": [6200.0, 2700.0], "sourceFile": "1f.jww"},
+            ],
+            "assembly": {
+                "stories": [
+                    {
+                        "id": "1F",
+                        "kind": "floor",
+                        "elevationFlMm": 545.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [0.0, 0.0, 7280.0, 5460.0],
+                        "sourceFile": "1f.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "columns": cols_1f,
+                        "walls": [],
+                        "rooms": [
+                            {"ref": "1F:room:1", "names": ["玄関"], "zoneKind": "non-habitable", "areaM2": 3.0, "bbox": [65.0, 65.0, 1755.0, 1755.0]},
+                            {"ref": "1F:room:2", "names": ["浴室"], "zoneKind": "bath", "areaM2": 3.0, "bbox": [65.0, 1885.0, 1755.0, 3575.0]},
+                            {"ref": "1F:room:3", "names": ["脱衣室"], "zoneKind": "non-habitable", "areaM2": 3.0, "bbox": [65.0, 3705.0, 1755.0, 5395.0]},
+                            {"ref": "1F:room:4", "names": ["ホール"], "zoneKind": "non-habitable", "areaM2": 9.0, "bbox": [1885.0, 65.0, 3575.0, 5395.0]},
+                            {"ref": "1F:room:5", "names": ["LDK"], "zoneKind": "habitable", "areaM2": 18.5, "bbox": [3705.0, 65.0, 7215.0, 5395.0]},
+                        ],
+                    }
+                ]
+            },
+        }
+        uv = compute_envelope(ir, {"city": "北広島"})
+        self.assertEqual(uv["city"], "北広島")
+        self.assertEqual(uv["region"], 2)
+        m = extract_building_model(ir, uv)
+        spec, audit = build_baqool_spec_from_ir(ir, uv, m, {"outdoorTempC": -5.0, "heatSourceTempC": 26.0})
+        self.assertEqual(audit["foundationAudit"]["source"], "hashira_centerline_grid")
+        # 1F grid area matches full 7.28 x 5.46 = 39.75 m2 (0mm wall gap!)
+        self.assertAlmostEqual(audit["hashiraGrid"]["total1FM2"], 39.75, delta=0.2)
+        # 浴室 & 脱衣室 MUST be covered by crawlspace B<->1F pairs; only 玄関 excluded
+        r_by_no = {r["no"]: r for r in spec["rooms"]}
+        bath_no = next(r["no"] for r in spec["rooms"] if r["name"] == "浴室")
+        b_pairs_bath = [p for p in spec["heat"]["pairs"] if bath_no in (p["a"], p["b"]) and "B" in (r_by_no[p["a"]]["floor"], r_by_no[p["b"]]["floor"])]
+        self.assertTrue(b_pairs_bath, "浴室 must sit over crawlspace (only 玄関 土間 is excluded)")
+        self.assertTrue(audit["excludedGenkanPolys"])
+
 
 if __name__ == "__main__":
     unittest.main()

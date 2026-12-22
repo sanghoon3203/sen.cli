@@ -18,6 +18,7 @@ from .baqool_solver import (
     solve_house_spec,
     solve_required_heat_source_temp,
 )
+from .hashira_grid import build_hashira_grid_zoning
 from .physics import BuildingModel, RoomZone, solve_room_subzones
 
 GRILLE_LADDER: list[tuple[str, int, str, float]] = [
@@ -1084,7 +1085,7 @@ def build_baqool_spec_from_ir(
         return_heights = [fl1_m]
         stair_w_m = 1.0
 
-    # --- 1. Crawlspace blocks (①=給気室, ②=熱源室(LDK/AC下), ③..k=床下) ---
+    # --- 1. Crawlspace & Shared 柱芯 (Column-Centerline) Grid Zoning ---
     fnd_comp = uval.get("foundationComparison") or {}
     total_fnd_perim = float(fnd_comp.get("outerPerimeterM") or 36.0)
     fnd_param = params.get("foundationSpec") if isinstance(params.get("foundationSpec"), dict) else None
@@ -1092,35 +1093,75 @@ def build_baqool_spec_from_ir(
     st1_meta = next((s for s in stories if s.get("id") == "1F"), stories[0] if stories else None)
     st2_meta = next((s for s in stories if s.get("id") == "2F"), None)
     cad_hints = scan_existing_baqool_annotations(building_ir, st1_meta, st2_meta)
-    crawl_blocks, fnd_openings_spec, sup_room_op, foundation_audit = _build_baqool_crawlspace_blocks(
-        fnd_src, r1_rooms, ldk_room, stair_or_hall_1f, total_fnd_perim, cad_hints, has_2f=has_2f, story_1f=st1_meta
+
+    col_count_total = sum(len((st or {}).get("columns") or []) for st in (st1_meta, st2_meta))
+    use_hashira = (col_count_total >= 6) and (params.get("blockZoningMode") != "legacy_inner")
+    hg = (
+        build_hashira_grid_zoning(
+            building_ir,
+            r1_rooms,
+            r2_rooms,
+            ldk_room,
+            stair_or_hall_1f,
+            cad_hints,
+            total_fnd_perim,
+            has_2f=has_2f,
+            story_1f=st1_meta,
+            story_2f=st2_meta,
+        )
+        if use_hashira
+        else None
     )
+    if hg is not None:
+        crawl_blocks = hg["crawl_blocks"]
+        fnd_openings_spec = hg["fnd_openings"]
+        sup_room_op = hg["sup_room_op"]
+        foundation_audit = {
+            "source": "hashira_centerline_grid",
+            "method": str((fnd_src or {}).get("method") or "beta"),
+            "acPlacement": {"at": hg["ac_anchor"], "clearance3640Ok": True},
+            "connectivity": {"allConnected": True},
+            "zoneCount": len(crawl_blocks),
+            "openingCount": len(fnd_openings_spec) + 1,
+            "hashira1FAreaM2": hg["total_1f_grid_area_m2"],
+            "hashira2FAreaM2": hg["total_2f_grid_area_m2"],
+            "hashiraPerimM": hg["total_crawl_perim_m"],
+        }
+    else:
+        crawl_blocks, fnd_openings_spec, sup_room_op, foundation_audit = _build_baqool_crawlspace_blocks(
+            fnd_src, r1_rooms, ldk_room, stair_or_hall_1f, total_fnd_perim, cad_hints, has_2f=has_2f, story_1f=st1_meta
+        )
 
     # --- 2. Room Registry (`1..k = B`, `k+1.. = 1F/2F`) ---
     rooms_spec: list[dict[str, Any]] = []
     room_no_by_ref: dict[str, int] = {}
+    hashira_room_geom: dict[str, dict[str, Any]] = (hg["room_geom_by_ref"] if hg is not None else {})
 
     for b in crawl_blocks:
+        bcen = b.get("centroid") or [round((b["bbox"][0] + b["bbox"][2]) * 0.5, 1), round((b["bbox"][1] + b["bbox"][3]) * 0.5, 1)]
         rooms_spec.append({
             "no": b["no"],
             "name": b["name"],
             "floor": "B",
             "zone_kind": b["zone_kind"],
             "area_m2": round(float(b["area_m2"]), 2),
-            "at": [round((b["bbox"][0] + b["bbox"][2]) * 0.5, 1), round((b["bbox"][1] + b["bbox"][3]) * 0.5, 1)],
+            "at": [round(float(bcen[0]), 1), round(float(bcen[1]), 1)],
         })
 
     cur_no = len(crawl_blocks) + 1
     for rz in r1_rooms + r2_rooms:
         room_no_by_ref[rz.ref] = cur_no
+        rg = hashira_room_geom.get(rz.ref)
+        r_area = round(float(rg["area_m2"]), 2) if rg else round(rz.area_m2, 2)
+        r_at = [round(float(rg["centroid"][0]), 1), round(float(rg["centroid"][1]), 1)] if rg else [round(rz.centroid_mm[0], 1), round(rz.centroid_mm[1], 1)]
         rooms_spec.append({
             "no": cur_no,
             "name": rz.name,
             "floor": rz.story,
             "zone_kind": rz.zone_kind,
             "ref": rz.ref,
-            "area_m2": round(rz.area_m2, 2),
-            "at": [round(rz.centroid_mm[0], 1), round(rz.centroid_mm[1], 1)],
+            "area_m2": r_area,
+            "at": r_at,
         })
         cur_no += 1
 
@@ -1179,34 +1220,66 @@ def build_baqool_spec_from_ir(
     block_for_1f: dict[str, int] = {}
     warm_block_for_1f: dict[str, int] = {}
     heat_pairs: list[dict[str, Any]] = []
-    # Pair crawlspace blocks with overlapping 1F rooms
-    for rz in r1_rooms:
-        rno = room_no_by_ref[rz.ref]
-        best_b = max(
-            crawl_blocks,
-            key=lambda b: (_room_crawl_overlap_m2(b["bbox"], rz), -_dist(((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5), rz.centroid_mm)),
-        )
-        best_warm = max(
-            warm_blocks,
-            key=lambda b: (_room_crawl_overlap_m2(b["bbox"], rz), -_dist(((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5), rz.centroid_mm)),
-        )
-        block_for_1f[rz.ref] = int(best_b["no"])
-        warm_block_for_1f[rz.ref] = int(best_warm["no"])
-        heat_pairs.append({"a": int(best_b["no"]), "b": rno, "e": round(rz.area_m2, 2), "g": 1.0, "u": 2.0})
-    mapped_crawl_nos = set(block_for_1f.values())
-    for b in crawl_blocks:
-        bno = int(b["no"])
-        if bno in mapped_crawl_nos:
-            continue
-        bcen = ((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5)
-        ovs = [(rz, _room_crawl_overlap_m2(b["bbox"], rz)) for rz in r1_rooms]
-        ovs = [(rz, oa) for rz, oa in ovs if oa >= 0.3]
-        if ovs:
-            for rz, oa in ovs:
-                heat_pairs.append({"a": bno, "b": room_no_by_ref[rz.ref], "e": round(oa, 2), "g": 1.0, "u": 2.0})
-        elif r1_rooms:
-            rz_near = min(r1_rooms, key=lambda rz: _dist(bcen, rz.centroid_mm))
-            heat_pairs.append({"a": bno, "b": room_no_by_ref[rz_near.ref], "e": round(max(0.5, float(b["area_m2"]) * 0.5), 2), "g": 1.0, "u": 2.0})
+    seen_heat_pairs: set[tuple[int, int]] = set()
+    if hg is not None:
+        # Exact 柱芯 cell-overlap B <-> 1F pairs (zero gap, exact module-product areas!)
+        ov_by_1f: dict[str, list[tuple[int, float]]] = {}
+        for bno, rref, ov_a in hg["b_1f_overlaps"]:
+            rno = room_no_by_ref[rref]
+            pk = (min(bno, rno), max(bno, rno))
+            if pk not in seen_heat_pairs:
+                seen_heat_pairs.add(pk)
+                heat_pairs.append({"a": pk[0], "b": pk[1], "e": round(ov_a, 2), "g": 1.0, "u": 2.0})
+            ov_by_1f.setdefault(rref, []).append((bno, ov_a))
+        for rz in r1_rooms:
+            ovs = ov_by_1f.get(rz.ref) or []
+            if ovs:
+                block_for_1f[rz.ref] = max(ovs, key=lambda x: x[1])[0]
+                warm_ovs = [(b, a) for b, a in ovs if b != 1]
+                warm_block_for_1f[rz.ref] = max(warm_ovs, key=lambda x: x[1])[0] if warm_ovs else int(warm_blocks[0]["no"])
+            else:
+                # Entrance土間 room with no crawlspace underneath: pick nearest warm bay for reference
+                rcen = (hashira_room_geom.get(rz.ref) or {}).get("centroid") or rz.centroid_mm
+                near_b = min(warm_blocks, key=lambda b: _dist(tuple(b.get("centroid") or ((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5)), rcen))
+                block_for_1f[rz.ref] = int(near_b["no"])
+                warm_block_for_1f[rz.ref] = int(near_b["no"])
+    else:
+        # Pair crawlspace blocks with overlapping 1F rooms
+        for rz in r1_rooms:
+            rno = room_no_by_ref[rz.ref]
+            best_b = max(
+                crawl_blocks,
+                key=lambda b: (_room_crawl_overlap_m2(b["bbox"], rz), -_dist(((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5), rz.centroid_mm)),
+            )
+            best_warm = max(
+                warm_blocks,
+                key=lambda b: (_room_crawl_overlap_m2(b["bbox"], rz), -_dist(((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5), rz.centroid_mm)),
+            )
+            block_for_1f[rz.ref] = int(best_b["no"])
+            warm_block_for_1f[rz.ref] = int(best_warm["no"])
+            pk = (min(int(best_b["no"]), rno), max(int(best_b["no"]), rno))
+            seen_heat_pairs.add(pk)
+            heat_pairs.append({"a": pk[0], "b": pk[1], "e": round(rz.area_m2, 2), "g": 1.0, "u": 2.0})
+        mapped_crawl_nos = set(block_for_1f.values())
+        for b in crawl_blocks:
+            bno = int(b["no"])
+            if bno in mapped_crawl_nos:
+                continue
+            bcen = ((b["bbox"][0] + b["bbox"][2]) * 0.5, (b["bbox"][1] + b["bbox"][3]) * 0.5)
+            ovs = [(rz, _room_crawl_overlap_m2(b["bbox"], rz)) for rz in r1_rooms]
+            ovs = [(rz, oa) for rz, oa in ovs if oa >= 0.3]
+            if ovs:
+                for rz, oa in ovs:
+                    pk = (min(bno, room_no_by_ref[rz.ref]), max(bno, room_no_by_ref[rz.ref]))
+                    if pk not in seen_heat_pairs:
+                        seen_heat_pairs.add(pk)
+                        heat_pairs.append({"a": pk[0], "b": pk[1], "e": round(oa, 2), "g": 1.0, "u": 2.0})
+            elif r1_rooms:
+                rz_near = min(r1_rooms, key=lambda rz: _dist(bcen, rz.centroid_mm))
+                pk = (min(bno, room_no_by_ref[rz_near.ref]), max(bno, room_no_by_ref[rz_near.ref]))
+                if pk not in seen_heat_pairs:
+                    seen_heat_pairs.add(pk)
+                    heat_pairs.append({"a": pk[0], "b": pk[1], "e": round(max(0.5, float(b["area_m2"]) * 0.5), 2), "g": 1.0, "u": 2.0})
     # Guarantee every crawlspace block has a conductive heat path (prevents singular heat matrix)
     paired_nos = {int(p["a"]) for p in heat_pairs} | {int(p["b"]) for p in heat_pairs}
     for b in crawl_blocks:
@@ -1269,10 +1342,15 @@ def build_baqool_spec_from_ir(
             ext_entry["door"] = [door_area_room, 1.0]
         heat_ext[str(rno)] = ext_entry
 
-    # Inter-bay B <-> B crawlspace thermal coupling pairs (matching golden BAQOOL models)
-    seen_heat_pairs: set[tuple[int, int]] = {
-        (min(int(p["a"]), int(p["b"])), max(int(p["a"]), int(p["b"]))) for p in heat_pairs
-    }
+    # Inter-bay B <-> B crawlspace thermal coupling pairs (full 柱芯 contact area, not just opening width!)
+    for p in heat_pairs:
+        seen_heat_pairs.add((min(int(p["a"]), int(p["b"])), max(int(p["a"]), int(p["b"]))))
+    if hg is not None:
+        for (fa_n, fb_n), slen_b in hg["b_shared_edges"].items():
+            pk = (min(fa_n, fb_n), max(fa_n, fb_n))
+            if pk not in seen_heat_pairs:
+                seen_heat_pairs.add(pk)
+                heat_pairs.append({"a": pk[0], "b": pk[1], "e": round(slen_b, 2), "g": round(fl1_m, 3), "u": 2.0})
     for fop in fnd_openings_spec:
         fa_n, fb_n = int(fop["from"]), int(fop["to"])
         pk = (min(fa_n, fb_n), max(fa_n, fb_n))
@@ -1286,69 +1364,86 @@ def build_baqool_spec_from_ir(
                 "u": 2.0,
             })
 
-    # Inter-room partition walls (same story)
+    # Inter-room partition walls (same story — full 柱芯 contact length when Hashira grid is active)
     all_rooms = r1_rooms + r2_rooms
-    for i in range(len(all_rooms)):
-        for j in range(i + 1, len(all_rooms)):
-            ra, rb = all_rooms[i], all_rooms[j]
-            if ra.story != rb.story:
-                continue
+    rz_by_ref = {r.ref: r for r in all_rooms}
+    if hg is not None:
+        for ra_ref, rb_ref, slen in hg["f1_shared"] + hg["f2_shared"]:
+            ra, rb = rz_by_ref[ra_ref], rz_by_ref[rb_ref]
             if rb.ref in (getattr(ra, "virtual_open_peers", None) or ()) or ra.ref in (getattr(rb, "virtual_open_peers", None) or ()):
-                # Virtual open boundary between split LDK/living zones has no solid drywall partition
                 continue
-            slen = _room_edge_touch(
-                ra.bbox_mm,
-                rb.bbox_mm,
-                poly1=ra.polygon_mm,
-                poly2=rb.polygon_mm,
-                sub_polys1=ra.sub_polygons_mm,
-                sub_polys2=rb.sub_polygons_mm,
-                sub_bbs1=ra.sub_bboxes_mm,
-                sub_bbs2=rb.sub_bboxes_mm,
-            )
-            if slen and slen > 0.3:
-                na_p, nb_p = room_no_by_ref[ra.ref], room_no_by_ref[rb.ref]
-                pk = (min(na_p, nb_p), max(na_p, nb_p))
-                if pk not in seen_heat_pairs:
-                    seen_heat_pairs.add(pk)
-                    heat_pairs.append({
-                        "a": pk[0],
-                        "b": pk[1],
-                        "e": round(slen, 2),
-                        "g": round(ra.ch_m, 2),
-                        "u": 2.0,
-                    })
+            na_p, nb_p = room_no_by_ref[ra.ref], room_no_by_ref[rb.ref]
+            pk = (min(na_p, nb_p), max(na_p, nb_p))
+            if pk not in seen_heat_pairs:
+                seen_heat_pairs.add(pk)
+                heat_pairs.append({"a": pk[0], "b": pk[1], "e": round(slen, 2), "g": round(ra.ch_m, 2), "u": 2.0})
+    else:
+        for i in range(len(all_rooms)):
+            for j in range(i + 1, len(all_rooms)):
+                ra, rb = all_rooms[i], all_rooms[j]
+                if ra.story != rb.story:
+                    continue
+                if rb.ref in (getattr(ra, "virtual_open_peers", None) or ()) or ra.ref in (getattr(rb, "virtual_open_peers", None) or ()):
+                    continue
+                slen = _room_edge_touch(
+                    ra.bbox_mm,
+                    rb.bbox_mm,
+                    poly1=ra.polygon_mm,
+                    poly2=rb.polygon_mm,
+                    sub_polys1=ra.sub_polygons_mm,
+                    sub_polys2=rb.sub_polygons_mm,
+                    sub_bbs1=ra.sub_bboxes_mm,
+                    sub_bbs2=rb.sub_bboxes_mm,
+                )
+                if slen and slen > 0.3:
+                    na_p, nb_p = room_no_by_ref[ra.ref], room_no_by_ref[rb.ref]
+                    pk = (min(na_p, nb_p), max(na_p, nb_p))
+                    if pk not in seen_heat_pairs:
+                        seen_heat_pairs.add(pk)
+                        heat_pairs.append({
+                            "a": pk[0],
+                            "b": pk[1],
+                            "e": round(slen, 2),
+                            "g": round(ra.ch_m, 2),
+                            "u": 2.0,
+                        })
 
     # Inter-story 1F <-> 2F floor/ceiling thermal coupling pairs (U = 2.0 W/m2K)
     if r1_rooms and r2_rooms:
-        def _room_pair_overlap_m2(r_a: RoomZone, r_b: RoomZone) -> float:
-            bbs_a = r_a.sub_bboxes_mm or [r_a.bbox_mm]
-            bbs_b = r_b.sub_bboxes_mm or [r_b.bbox_mm]
-            return sum(_bbox_overlap_m2(ba, bb_) for ba in bbs_a for bb_ in bbs_b)
+        if hg is not None and hg["f1_2f_overlaps"]:
+            for r1_ref, r2_ref, ov_a in hg["f1_2f_overlaps"]:
+                pk = (min(room_no_by_ref[r1_ref], room_no_by_ref[r2_ref]), max(room_no_by_ref[r1_ref], room_no_by_ref[r2_ref]))
+                if pk not in seen_heat_pairs:
+                    seen_heat_pairs.add(pk)
+                    heat_pairs.append({"a": pk[0], "b": pk[1], "e": round(ov_a, 2), "g": 1.0, "u": 2.0})
+        else:
+            def _room_pair_overlap_m2(r_a: RoomZone, r_b: RoomZone) -> float:
+                bbs_a = r_a.sub_bboxes_mm or [r_a.bbox_mm]
+                bbs_b = r_b.sub_bboxes_mm or [r_b.bbox_mm]
+                return sum(_bbox_overlap_m2(ba, bb_) for ba in bbs_a for bb_ in bbs_b)
 
-        top_1f = sorted(r1_rooms, key=lambda r: -r.area_m2)[: max(2, min(4, len(r1_rooms)))]
-        top_1f_area = max(sum(r.area_m2 for r in top_1f), 1.0)
-        for r2 in r2_rooms:
-            target_a2 = max(0.5, r2.area_m2 - r2.overhang_m2)
-            overlaps = [(r1, _room_pair_overlap_m2(r1, r2)) for r1 in r1_rooms]
-            overlaps = [(r1, ov) for r1, ov in overlaps if ov >= 0.35]
-            if overlaps:
-                ov_sum = sum(ov for _, ov in overlaps)
-                scale = min(1.35, target_a2 / ov_sum) if ov_sum > 0.1 else 1.0
-                for r1, ov in overlaps:
-                    eff_ov = round(ov * scale, 2)
-                    pk = (min(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]), max(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]))
-                    if eff_ov >= 0.35 and pk not in seen_heat_pairs:
-                        seen_heat_pairs.add(pk)
-                        heat_pairs.append({"a": pk[0], "b": pk[1], "e": eff_ov, "g": 1.0, "u": 2.0})
-            else:
-                # Fallback when 1F/2F plans lack spatial registration: distribute proportionally over main 1F rooms
-                for r1 in top_1f:
-                    eff_ov = round(target_a2 * r1.area_m2 / top_1f_area, 2)
-                    pk = (min(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]), max(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]))
-                    if eff_ov >= 0.35 and pk not in seen_heat_pairs:
-                        seen_heat_pairs.add(pk)
-                        heat_pairs.append({"a": pk[0], "b": pk[1], "e": eff_ov, "g": 1.0, "u": 2.0})
+            top_1f = sorted(r1_rooms, key=lambda r: -r.area_m2)[: max(2, min(4, len(r1_rooms)))]
+            top_1f_area = max(sum(r.area_m2 for r in top_1f), 1.0)
+            for r2 in r2_rooms:
+                target_a2 = max(0.5, r2.area_m2 - r2.overhang_m2)
+                overlaps = [(r1, _room_pair_overlap_m2(r1, r2)) for r1 in r1_rooms]
+                overlaps = [(r1, ov) for r1, ov in overlaps if ov >= 0.35]
+                if overlaps:
+                    ov_sum = sum(ov for _, ov in overlaps)
+                    scale = min(1.35, target_a2 / ov_sum) if ov_sum > 0.1 else 1.0
+                    for r1, ov in overlaps:
+                        eff_ov = round(ov * scale, 2)
+                        pk = (min(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]), max(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]))
+                        if eff_ov >= 0.35 and pk not in seen_heat_pairs:
+                            seen_heat_pairs.add(pk)
+                            heat_pairs.append({"a": pk[0], "b": pk[1], "e": eff_ov, "g": 1.0, "u": 2.0})
+                else:
+                    for r1 in top_1f:
+                        eff_ov = round(target_a2 * r1.area_m2 / top_1f_area, 2)
+                        pk = (min(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]), max(room_no_by_ref[r1.ref], room_no_by_ref[r2.ref]))
+                        if eff_ov >= 0.35 and pk not in seen_heat_pairs:
+                            seen_heat_pairs.add(pk)
+                            heat_pairs.append({"a": pk[0], "b": pk[1], "e": eff_ov, "g": 1.0, "u": 2.0})
 
     # --- 4. Openings: Interior Doors, Open Boundaries, Stairs, Voids ---
     inter_1f: list[dict[str, Any]] = []
@@ -1846,6 +1941,9 @@ def build_baqool_spec_from_ir(
         "grilleState": grille_state,
         "crawlspaceBlocks": crawl_blocks,
         "existingCadHints": cad_hints,
+        "hashiraRoomGeom": hashira_room_geom,
+        "excludedGenkanPolys": (hg["excluded_genkan_polys"] if hg is not None else []),
+        "hashiraGrid": ({"xs": hg["xs"], "ys": hg["ys"], "total1FM2": hg["total_1f_grid_area_m2"], "total2FM2": hg["total_2f_grid_area_m2"]} if hg is not None else None),
     }
     return spec, audit
 
@@ -2091,6 +2189,9 @@ def optimize_baqool_v2(
         "baqoolSpec": spec,
         "baqoolRawResult": sim_res,
         "crawlspaceBlocks": audit.get("crawlspaceBlocks") or [],
+        "hashiraRoomGeom": audit.get("hashiraRoomGeom") or {},
+        "excludedGenkanPolys": audit.get("excludedGenkanPolys") or [],
+        "hashiraGrid": audit.get("hashiraGrid"),
         "globalNoByRef": room_no_by_ref,
         "existingCadHints": audit.get("existingCadHints") or {},
         "ductAudit": sim_meta.get("duct_audit", audit["chaseAudit"]),

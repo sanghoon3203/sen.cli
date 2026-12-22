@@ -627,6 +627,8 @@ def _generate_pil_pdf(
     t_min, t_max = (15.0, 26.0) if primary_sim.get("mode") == "heating" else (24.0, 31.0)
 
     crawl_blocks = list((winter_res or {}).get("crawlspaceBlocks") or [])
+    hashira_room_geom = dict((winter_res or {}).get("hashiraRoomGeom") or {})
+    excluded_genkan_polys = list((winter_res or {}).get("excludedGenkanPolys") or [])
     global_no = {str(k): int(v) for k, v in ((winter_res or {}).get("globalNoByRef") or {}).items()}
     raw_res = (winter_res or {}).get("baqoolRawResult") or {}
     raw_temp_by_no = {int(r["no"]): float(r["temp"]) for r in (raw_res.get("rooms") or [])}
@@ -703,6 +705,9 @@ def _generate_pil_pdf(
             return lambda pt: (ox_ + (float(pt[0]) - bx0_) * sc_, oy_ + (by1_ - float(pt[1])) * sc_)
 
         def _room_render_polys(rm: Any) -> list[list[list[float]]]:
+            hg_rm = hashira_room_geom.get(rm.ref)
+            if hg_rm and hg_rm.get("sub_polygons"):
+                return hg_rm["sub_polygons"]
             if len(rm.polygon_mm) >= 3:
                 return [rm.polygon_mm]
             if getattr(rm, "sub_polygons_mm", None):
@@ -711,6 +716,12 @@ def _generate_pil_pdf(
                     return sps
             sbs = getattr(rm, "sub_bboxes_mm", None) or [rm.bbox_mm]
             return [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]] for b in sbs]
+
+        def _room_label_cen(rm: Any) -> tuple[float, float]:
+            hg_rm = hashira_room_geom.get(rm.ref)
+            if hg_rm and hg_rm.get("centroid"):
+                return (float(hg_rm["centroid"][0]), float(hg_rm["centroid"][1]))
+            return rm.centroid_mm
 
         map_pt = make_mapper()
         for r in s_rooms:
@@ -765,13 +776,28 @@ def _generate_pil_pdf(
                     wx, wy = map_pt(r.window_pt_mm)
                     d1.rectangle([(wx - 18, wy - 4), (wx + 18, wy + 4)], fill=(220, 244, 255), outline=(14, 124, 188), width=2)
 
-        # Draw bold opaque block-division borders on top of CAD underlay (matches legend: 1F=blue, 2F=green)
+        # Draw bold opaque 柱芯 block-division borders on top of CAD underlay (matches legend: 1F=blue, 2F=green)
         blk_col = COLORS["blue"] if sid == "1F" else (COLORS["green"] if sid == "2F" else COLORS["slate"])
         for r in s_rooms:
             for pr in _room_render_polys(r):
                 pts_px = [map_pt(p) for p in pr]
                 if len(pts_px) >= 3:
                     d1.line(pts_px + [pts_px[0]], fill=blk_col, width=6, joint="curve")
+
+        # Office-style subtle grey ghost 1F room numbers inside 2F panel (verify 1F<->2F overlap at a glance!)
+        if sid == "2F":
+            s1_ghost = [r for r in model.rooms if r.story == stories_order[0]]
+            vp_inner = (px0 + 24.0, py0 + 54.0, px0 + pw_cur - 24.0, py0 + ph_cur - 24.0)
+            for r1g in s1_ghost:
+                gno = r_idx_map.get(r1g.ref)
+                if gno is None:
+                    continue
+                gx, gy = map_pt(_room_label_cen(r1g))
+                if vp_inner[0] <= gx <= vp_inner[2] and vp_inner[1] <= gy <= vp_inner[3]:
+                    d1.ellipse([(gx - 11.5, gy - 11.5), (gx + 11.5, gy + 11.5)], outline=(170, 178, 190), width=1)
+                    gtxt = str(gno)
+                    gw, gh = _text_size(d1, gtxt, f_cad)
+                    d1.text((gx - gw * 0.5, gy - gh * 0.55), gtxt, fill=(158, 166, 178), font=f_cad)
 
         for r in s_rooms:
             rec = recs_by_ref.get(r.ref)
@@ -808,7 +834,7 @@ def _generate_pil_pdf(
         vp_bounds = (px0 + 12.0, py0 + 50.0, px0 + pw_cur - 12.0, py0 + ph_cur - 12.0)
         for r in s_rooms:
             no = r_idx_map.get(r.ref, 1)
-            cx, cy = map_pt(r.centroid_mm)
+            cx, cy = map_pt(_room_label_cen(r))
             m_rect = _draw_circled_room_marker(d1, cx, cy - 16.0, no, r.story, f_small, radius=13.5)
             occ.rects.append(m_rect)
 
@@ -816,7 +842,7 @@ def _generate_pil_pdf(
             sr = sim_by_ref.get(r.ref, {})
             t_mac = float(sr.get("macroTempC", sr.get("coreLowerTempC", 20.0)))
             t_perim = float(sr.get("perimeterTempC", t_mac))
-            cx, cy = map_pt(r.centroid_mm)
+            cx, cy = map_pt(_room_label_cen(r))
             cold_warn = r.zone_kind == "habitable" and primary_sim.get("mode") == "heating" and t_mac < 20.0
             t_col = COLORS["red"] if cold_warn else COLORS["black"]
             border_c = COLORS["red"] if cold_warn else None
@@ -887,64 +913,94 @@ def _generate_pil_pdf(
                 continue
             d1.line([map_b(fa), map_b(fb)], fill=(60, 140, 80), width=3)
 
-        # Shade excluded 玄関/浴室 zones lightly using exact sub-entries/polygons (never union bbox over ① 給気室 or ホール)
-        sup_bb = next((cb.get("bbox") for cb in crawl_blocks if int(cb["no"]) == 1 and cb.get("bbox")), None)
-        for r1 in s1_rooms:
-            entries = getattr(r1, "sub_entries", None) or []
-            if not entries:
-                entries = [{"name": r1.name, "names": [r1.name], "bbox": r1.bbox_mm, "polygon": r1.polygon_mm, "zoneKind": r1.zone_kind}]
-            for ent in entries:
-                e_name = str(ent.get("name") or "")
-                e_names = [str(x) for x in (ent.get("names") or [])]
-                e_zk = str(ent.get("zoneKind") or "")
-                is_bath = e_zk == "bath" or any(k in e_name for k in ("浴室", "UB"))
-                is_genkan = any(k in e_name for k in ("玄関", "ポーチ", "土間")) or any(
-                    ("玄関" in x and "玄関収納" not in x) or "土間" in x or "ポーチ" in x for x in e_names
-                )
-                is_pure_hall = ("ホール" in e_name or "ホール" in "".join(e_names)) and not is_genkan
-                if not (is_bath or is_genkan) or is_pure_hall:
-                    continue
-                ebb = ent.get("bbox") or r1.bbox_mm
-                # Skip shading if a combined 玄関・ホール sub-entry encompasses ① 給気室
-                if sup_bb and ("ホール" in e_name or any("ホール" in x for x in e_names)):
-                    ox_s = max(0.0, min(float(ebb[2]), float(sup_bb[2])) - max(float(ebb[0]), float(sup_bb[0])))
-                    oy_s = max(0.0, min(float(ebb[3]), float(sup_bb[3])) - max(float(ebb[1]), float(sup_bb[1])))
-                    if ox_s > 250.0 and oy_s > 250.0:
-                        continue
-                epoly = ent.get("polygon") or []
+        # Shade ONLY excluded `玄関 土間コンクリート` zones lightly (NEVER exclude `浴室` — official BAQOOL rule!)
+        if excluded_genkan_polys:
+            for epoly in excluded_genkan_polys:
                 if len(epoly) >= 3:
                     pts_e = [map_b(p) for p in epoly]
-                    d1.polygon(pts_e, outline=(160, 165, 175))
+                    d1.polygon(pts_e, fill=(242, 244, 248), outline=(160, 165, 175))
                     d1.line(pts_e + [pts_e[0]], fill=(160, 165, 175), width=2)
                     xs_e = [p[0] for p in pts_e]
                     ys_e = [p[1] for p in pts_e]
                     d1.line([(min(xs_e), min(ys_e)), (max(xs_e), max(ys_e))], fill=(185, 190, 198), width=1)
                     d1.line([(min(xs_e), max(ys_e)), (max(xs_e), min(ys_e))], fill=(185, 190, 198), width=1)
-                else:
-                    ptl = map_b((ebb[0], ebb[3]))
-                    pbr = map_b((ebb[2], ebb[1]))
-                    d1.rectangle([ptl, pbr], outline=(160, 165, 175), width=2)
-                    d1.line([ptl, pbr], fill=(185, 190, 198), width=1)
-                    d1.line([(ptl[0], pbr[1]), (pbr[0], ptl[1])], fill=(185, 190, 198), width=1)
+        else:
+            sup_bb = next((cb.get("bbox") for cb in crawl_blocks if int(cb["no"]) == 1 and cb.get("bbox")), None)
+            for r1 in s1_rooms:
+                entries = getattr(r1, "sub_entries", None) or []
+                if not entries:
+                    entries = [{"name": r1.name, "names": [r1.name], "bbox": r1.bbox_mm, "polygon": r1.polygon_mm, "zoneKind": r1.zone_kind}]
+                for ent in entries:
+                    e_name = str(ent.get("name") or "")
+                    e_names = [str(x) for x in (ent.get("names") or [])]
+                    is_genkan = any(k in e_name for k in ("玄関", "ポーチ", "土間")) or any(
+                        ("玄関" in x and "玄関収納" not in x) or "土間" in x or "ポーチ" in x for x in e_names
+                    )
+                    is_pure_hall = ("ホール" in e_name or "ホール" in "".join(e_names)) and not is_genkan
+                    if not is_genkan or is_pure_hall:
+                        continue
+                    ebb = ent.get("bbox") or r1.bbox_mm
+                    if sup_bb and ("ホール" in e_name or any("ホール" in x for x in e_names)):
+                        ox_s = max(0.0, min(float(ebb[2]), float(sup_bb[2])) - max(float(ebb[0]), float(sup_bb[0])))
+                        oy_s = max(0.0, min(float(ebb[3]), float(sup_bb[3])) - max(float(ebb[1]), float(sup_bb[1])))
+                        if ox_s > 250.0 and oy_s > 250.0:
+                            continue
+                    epoly = ent.get("polygon") or []
+                    if len(epoly) >= 3:
+                        pts_e = [map_b(p) for p in epoly]
+                        d1.polygon(pts_e, outline=(160, 165, 175))
+                        d1.line(pts_e + [pts_e[0]], fill=(160, 165, 175), width=2)
+                    else:
+                        ptl = map_b((ebb[0], ebb[3]))
+                        pbr = map_b((ebb[2], ebb[1]))
+                        d1.rectangle([ptl, pbr], outline=(160, 165, 175), width=2)
 
-        # Draw crawlspace blocks: ③..k first, then ② 熱源室 (red), then ① 給気室 (blue) on top
+        # Draw crawlspace 柱芯 polygons: ③..k first, then ② 熱源室 (red tint), then ① 給気室 (blue tint) on top
         b_cen_px: dict[int, tuple[float, float]] = {}
         ordered_cb = sorted(crawl_blocks, key=lambda b: (2 if int(b["no"]) == 1 else (1 if int(b["no"]) == 2 else 0), int(b["no"])))
         for cb in ordered_cb:
             bno = int(cb["no"])
             bb = cb.get("bbox")
-            if not bb:
+            c_polys = cb.get("sub_polygons") or ([cb["polygon"]] if cb.get("polygon") else None)
+            if not bb and not c_polys:
                 continue
-            ptl = map_b((bb[0], bb[3]))
-            pbr = map_b((bb[2], bb[1]))
             col = COLORS["blue"] if bno == 1 else (COLORS["red"] if bno == 2 else (196, 36, 36))
-            if bno == 1:
-                d1.rectangle([ptl, pbr], fill=(226, 242, 255), outline=col, width=7)
-            elif bno == 2:
-                d1.rectangle([ptl, pbr], fill=(255, 238, 238), outline=col, width=7)
+            if c_polys:
+                for cp in c_polys:
+                    pts_cp = [map_b(p) for p in cp]
+                    if len(pts_cp) >= 3:
+                        if bno == 1:
+                            d1.polygon(pts_cp, fill=(226, 242, 255))
+                        elif bno == 2:
+                            d1.polygon(pts_cp, fill=(255, 238, 238))
+                        d1.line(pts_cp + [pts_cp[0]], fill=col, width=(7 if bno in (1, 2) else 6), joint="curve")
+                cen_mm = cb.get("centroid") or [((bb[0] + bb[2]) * 0.5), ((bb[1] + bb[3]) * 0.5)]
+                b_cen_px[bno] = map_b(cen_mm)
             else:
-                d1.rectangle([ptl, pbr], outline=col, width=6)
-            b_cen_px[bno] = ((ptl[0] + pbr[0]) * 0.5, (ptl[1] + pbr[1]) * 0.5)
+                ptl = map_b((bb[0], bb[3]))
+                pbr = map_b((bb[2], bb[1]))
+                if bno == 1:
+                    d1.rectangle([ptl, pbr], fill=(226, 242, 255), outline=col, width=7)
+                elif bno == 2:
+                    d1.rectangle([ptl, pbr], fill=(255, 238, 238), outline=col, width=7)
+                else:
+                    d1.rectangle([ptl, pbr], outline=col, width=6)
+                b_cen_px[bno] = ((ptl[0] + pbr[0]) * 0.5, (ptl[1] + pbr[1]) * 0.5)
+
+        # Office-style subtle grey ghost 1F room numbers inside 床下区割図 (verify B<->1F overlap at a glance!)
+        b_inner = (bx0_p + 24.0, by0_p + 52.0, bx0_p + bpw - 24.0, by0_p + bph - 24.0)
+        for r1g in s1_rooms:
+            gno = r_idx_map.get(r1g.ref)
+            if gno is None:
+                continue
+            hg_r1 = hashira_room_geom.get(r1g.ref)
+            c1_mm = hg_r1["centroid"] if (hg_r1 and hg_r1.get("centroid")) else r1g.centroid_mm
+            gx, gy = map_b(c1_mm)
+            if b_inner[0] <= gx <= b_inner[2] and b_inner[1] <= gy <= b_inner[3]:
+                d1.ellipse([(gx - 11.5, gy - 11.5), (gx + 11.5, gy + 11.5)], outline=(165, 174, 186), width=1)
+                gtxt = str(gno)
+                gw, gh = _text_size(d1, gtxt, f_cad)
+                d1.text((gx - gw * 0.5, gy - gh * 0.55), gtxt, fill=(150, 160, 174), font=f_cad)
 
         # Draw crawlspace-to-crawlspace airflow arrows from baqoolRawResult
         b_bounds = (bx0_p + 12.0, by0_p + 50.0, bx0_p + bpw - 12.0, by0_p + bph - 12.0)

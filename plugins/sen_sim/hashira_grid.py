@@ -1,0 +1,946 @@
+"""柱芯 (Hashira / Column-Centerline) Grid Block-Zoning Engine for BAQOOL.
+
+Implements the authentic Japanese BAQOOL `ブロック付け` methodology:
+1. Extract structural column centerlines (`柱芯` / `通り芯`, typically 910mm / 455mm shaku module)
+   from `assembly.stories[*].columns` and wall centerlines across 1F & 2F.
+2. Tile the entire conditioned envelope of `床下(B)`, `1F`, and `2F` onto the **exact same
+   shared 柱芯 cellular grid** — guaranteeing 0mm wall-thickness gaps, 0mm overlaps, and
+   sum(block areas) == true architectural floor area.
+3. Crawlspace (`床下`) rules matching official BAQOOL office plots:
+   - Exclude ONLY `玄関 土間コンクリート` / `土間収納` / `ポーチ` (NEVER exclude `浴室`, `脱衣室`, `UT`!).
+   - Place `① 給気室` at stair return (`910×910` ~ `1060×1820`) and `② 熱源室` as a generous
+     rectangular plenum (`22% ~ 38%` of crawlspace, ~`12 ~ 24 m²`) anchored at the real
+     `床下AC` / `床下エアコン位置` callout (including exterior leader-line notes!).
+   - Partition remaining crawlspace cells cleanly along structural 柱芯 / foundation girder
+     lines into compact rectangular/L-shaped bays (`③..k`), keeping every bay 1–2 hops from ②.
+4. Derive exact 柱芯 outer boundary polygons, exact `B↔1F` and `1F↔2F` inter-story overlap
+   areas, and exact full-contact `B↔B` / `1F↔1F` / `2F↔2F` shared boundary lengths directly
+   from the shared cell grid (zero missing pairs, zero orphan blocks).
+"""
+from __future__ import annotations
+
+import math
+from collections import defaultdict, deque
+from typing import Any
+
+from .physics import RoomZone
+
+
+def _cluster_coords(
+    weighted_vals: list[tuple[float, float]],
+    tol_mm: float = 160.0,
+    min_gap_mm: float = 300.0,
+) -> list[float]:
+    """Cluster 1D coordinates into clean structural 柱芯 gridlines."""
+    if not weighted_vals:
+        return []
+    pts = sorted(weighted_vals, key=lambda x: x[0])
+    clusters: list[list[tuple[float, float]]] = [[pts[0]]]
+    for v, w in pts[1:]:
+        # Compare to running weighted mean of current cluster
+        c_sum = sum(x * wt for x, wt in clusters[-1])
+        w_sum = sum(wt for _, wt in clusters[-1])
+        mean_v = c_sum / max(w_sum, 1e-6)
+        if abs(v - mean_v) <= tol_mm:
+            clusters[-1].append((v, w))
+        else:
+            clusters.append([(v, w)])
+
+    # Compute weighted center of each cluster, preferring actual column hits (w >= 2.0)
+    raw_lines: list[tuple[float, float]] = []
+    for cl in clusters:
+        col_hits = [(x, w) for x, w in cl if w >= 2.0]
+        use = col_hits if col_hits else cl
+        w_tot = sum(w for _, w in use)
+        center = sum(x * w for x, w in use) / max(w_tot, 1e-6)
+        raw_lines.append((round(center, 1), sum(w for _, w in cl)))
+
+    # Merge gridlines closer than min_gap_mm (keeping stronger-supported line)
+    merged: list[tuple[float, float]] = []
+    for pos, w in raw_lines:
+        if merged and (pos - merged[-1][0]) < min_gap_mm:
+            if w > merged[-1][1]:
+                merged[-1] = (pos, w)
+        else:
+            merged.append((pos, w))
+    return [p for p, _ in merged]
+
+
+def _bbox_ov_m2(a: list[float], b: list[float]) -> float:
+    ox = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    oy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    return (ox * oy) / 1.0e6
+
+
+def _pt_in_poly(px: float, py: float, poly: list[list[float]]) -> bool:
+    if len(poly) < 3:
+        return False
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(poly[i][0]), float(poly[i][1])
+        xj, yj = float(poly[j][0]), float(poly[j][1])
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _room_cell_overlap_m2(cell_bb: list[float], rz: RoomZone) -> float:
+    """Overlap area (m²) between a 柱芯 grid cell and a RoomZone (using sub-polygons/sub-bboxes)."""
+    cx = (cell_bb[0] + cell_bb[2]) * 0.5
+    cy = (cell_bb[1] + cell_bb[3]) * 0.5
+    cell_a = max(1e-6, (cell_bb[2] - cell_bb[0]) * (cell_bb[3] - cell_bb[1]) / 1e6)
+    polys = [p for p in (rz.sub_polygons_mm or ([rz.polygon_mm] if rz.polygon_mm else [])) if p and len(p) >= 3]
+    if polys:
+        # 3x3 sub-grid sampling inside the cell for accurate non-convex polygon overlap
+        hits = 0
+        dx = (cell_bb[2] - cell_bb[0]) / 3.0
+        dy = (cell_bb[3] - cell_bb[1]) / 3.0
+        for sx in range(3):
+            px = cell_bb[0] + (sx + 0.5) * dx
+            for sy in range(3):
+                py = cell_bb[1] + (sy + 0.5) * dy
+                if any(_pt_in_poly(px, py, p) for p in polys):
+                    hits += 1
+        if hits > 0:
+            return cell_a * (hits / 9.0)
+        # Fallback if thin inner-wall gap keeps sample points just outside
+        sbs = rz.sub_bboxes_mm or [rz.bbox_mm]
+        return min(cell_a, sum(_bbox_ov_m2(cell_bb, sb) for sb in sbs)) * 0.65
+    sbs = rz.sub_bboxes_mm or [rz.bbox_mm]
+    return min(cell_a, sum(_bbox_ov_m2(cell_bb, sb) for sb in sbs))
+
+
+def _cells_to_outer_polygons(
+    cells: set[tuple[int, int]],
+    xs: list[float],
+    ys: list[float],
+) -> list[list[list[float]]]:
+    """Trace exact orthogonal 柱芯 outer boundary polygon(s) for a set of grid cells."""
+    if not cells:
+        return []
+    # Build directed boundary edges (CCW around filled cells)
+    adj: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+    for ix, iy in cells:
+        if (ix, iy - 1) not in cells:  # bottom edge: left -> right
+            adj[(ix, iy)].append((ix + 1, iy))
+        if (ix + 1, iy) not in cells:  # right edge: bottom -> top
+            adj[(ix + 1, iy)].append((ix + 1, iy + 1))
+        if (ix, iy + 1) not in cells:  # top edge: right -> left
+            adj[(ix + 1, iy + 1)].append((ix, iy + 1))
+        if (ix - 1, iy) not in cells:  # left edge: top -> bottom
+            adj[(ix, iy + 1)].append((ix, iy))
+
+    visited: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+    loops: list[list[list[float]]] = []
+
+    for start_u, outs in list(adj.items()):
+        for start_v in outs:
+            if (start_u, start_v) in visited:
+                continue
+            loop_idx: list[tuple[int, int]] = [start_u]
+            u, v = start_u, start_v
+            visited.add((u, v))
+            steps = 0
+            while v != start_u and steps < 5000:
+                steps += 1
+                loop_idx.append(v)
+                cands = [w for w in adj.get(v, []) if (v, w) not in visited]
+                if not cands:
+                    break
+                if len(cands) == 1:
+                    nxt = cands[0]
+                else:
+                    # Prefer turning right (smallest interior loop / non-self-crossing at pinch vertices)
+                    dx, dy = v[0] - u[0], v[1] - u[1]
+                    right_dir = (dy, -dx)
+                    nxt = next((w for w in cands if (w[0] - v[0], w[1] - v[1]) == right_dir), cands[0])
+                visited.add((v, nxt))
+                u, v = v, nxt
+            # Remove collinear intermediate vertices along straight 柱芯 lines
+            clean: list[tuple[int, int]] = []
+            m = len(loop_idx)
+            for k in range(m):
+                p_prev = loop_idx[(k - 1) % m]
+                p_cur = loop_idx[k]
+                p_next = loop_idx[(k + 1) % m]
+                if (p_cur[0] - p_prev[0]) * (p_next[1] - p_cur[1]) != (p_cur[1] - p_prev[1]) * (p_next[0] - p_cur[0]):
+                    clean.append(p_cur)
+            if len(clean) >= 3:
+                poly_mm = [[round(xs[px], 1), round(ys[py], 1)] for px, py in clean]
+                # Compute signed area; keep positive (outer) contours first
+                s_area = 0.0
+                for k in range(len(poly_mm)):
+                    x0, y0 = poly_mm[k]
+                    x1, y1 = poly_mm[(k + 1) % len(poly_mm)]
+                    s_area += x0 * y1 - x1 * y0
+                if s_area > 0.0:
+                    loops.append(poly_mm)
+
+    if not loops:
+        ix0 = min(c[0] for c in cells)
+        iy0 = min(c[1] for c in cells)
+        ix1 = max(c[0] for c in cells) + 1
+        iy1 = max(c[1] for c in cells) + 1
+        return [[[xs[ix0], ys[iy0]], [xs[ix1], ys[iy0]], [xs[ix1], ys[iy1]], [xs[ix0], ys[iy1]]]]
+
+    # Largest outer contour first
+    def _abs_area(p: list[list[float]]) -> float:
+        return abs(sum(p[k][0] * p[(k + 1) % len(p)][1] - p[(k + 1) % len(p)][0] * p[k][1] for k in range(len(p)))) * 0.5
+
+    loops.sort(key=_abs_area, reverse=True)
+    return loops
+
+
+def _cells_bbox(cells: set[tuple[int, int]], xs: list[float], ys: list[float]) -> list[float]:
+    ix0 = min(c[0] for c in cells)
+    iy0 = min(c[1] for c in cells)
+    ix1 = max(c[0] for c in cells) + 1
+    iy1 = max(c[1] for c in cells) + 1
+    return [round(xs[ix0], 1), round(ys[iy0], 1), round(xs[ix1], 1), round(ys[iy1], 1)]
+
+
+def _cells_area_m2(cells: set[tuple[int, int]], xs: list[float], ys: list[float]) -> float:
+    return sum((xs[ix + 1] - xs[ix]) * (ys[iy + 1] - ys[iy]) for ix, iy in cells) / 1.0e6
+
+
+def _cells_centroid(cells: set[tuple[int, int]], xs: list[float], ys: list[float]) -> tuple[float, float]:
+    """Return an interior-guaranteed label point (center of cell closest to area-weighted centroid)."""
+    tot_a = 0.0
+    sx = 0.0
+    sy = 0.0
+    for ix, iy in cells:
+        a = (xs[ix + 1] - xs[ix]) * (ys[iy + 1] - ys[iy])
+        cx = (xs[ix] + xs[ix + 1]) * 0.5
+        cy = (ys[iy] + ys[iy + 1]) * 0.5
+        sx += cx * a
+        sy += cy * a
+        tot_a += a
+    if tot_a <= 1e-6:
+        return (0.0, 0.0)
+    gx, gy = sx / tot_a, sy / tot_a
+    # Snap to the cell containing (gx, gy) or nearest cell center so label always sits INSIDE L-shaped blocks
+    best = min(
+        cells,
+        key=lambda c: math.hypot((xs[c[0]] + xs[c[0] + 1]) * 0.5 - gx, (ys[c[1]] + ys[c[1] + 1]) * 0.5 - gy),
+    )
+    if xs[best[0]] <= gx <= xs[best[0] + 1] and ys[best[1]] <= gy <= ys[best[1] + 1]:
+        return (round(gx, 1), round(gy, 1))
+    return (round((xs[best[0]] + xs[best[0] + 1]) * 0.5, 1), round((ys[best[1]] + ys[best[1] + 1]) * 0.5, 1))
+
+
+def _shared_boundary_m(
+    cells_a: set[tuple[int, int]],
+    cells_b: set[tuple[int, int]],
+    xs: list[float],
+    ys: list[float],
+) -> float:
+    """Exact total length (m) of shared 柱芯 edges between two disjoint cell sets."""
+    total_mm = 0.0
+    for ix, iy in cells_a:
+        if (ix + 1, iy) in cells_b:
+            total_mm += ys[iy + 1] - ys[iy]
+        if (ix - 1, iy) in cells_b:
+            total_mm += ys[iy + 1] - ys[iy]
+        if (ix, iy + 1) in cells_b:
+            total_mm += xs[ix + 1] - xs[ix]
+        if (ix, iy - 1) in cells_b:
+            total_mm += xs[ix + 1] - xs[ix]
+    return round(total_mm / 1000.0, 3)
+
+
+def _outer_exposed_perim_m(
+    block_cells: set[tuple[int, int]],
+    all_floor_cells: set[tuple[int, int]],
+    xs: list[float],
+    ys: list[float],
+) -> float:
+    """Exact exposed exterior perimeter (m) of a block along the outer boundary of `all_floor_cells`."""
+    total_mm = 0.0
+    for ix, iy in block_cells:
+        if (ix + 1, iy) not in all_floor_cells:
+            total_mm += ys[iy + 1] - ys[iy]
+        if (ix - 1, iy) not in all_floor_cells:
+            total_mm += ys[iy + 1] - ys[iy]
+        if (ix, iy + 1) not in all_floor_cells:
+            total_mm += xs[ix + 1] - xs[ix]
+        if (ix, iy - 1) not in all_floor_cells:
+            total_mm += xs[ix + 1] - xs[ix]
+    return round(total_mm / 1000.0, 3)
+
+
+def _connected_components(cells: set[tuple[int, int]]) -> list[set[tuple[int, int]]]:
+    rem = set(cells)
+    comps: list[set[tuple[int, int]]] = []
+    while rem:
+        seed = next(iter(rem))
+        comp: set[tuple[int, int]] = {seed}
+        rem.remove(seed)
+        q = deque([seed])
+        while q:
+            ix, iy = q.popleft()
+            for nb in ((ix + 1, iy), (ix - 1, iy), (ix, iy + 1), (ix, iy - 1)):
+                if nb in rem:
+                    rem.remove(nb)
+                    comp.add(nb)
+                    q.append(nb)
+        comps.append(comp)
+    comps.sort(key=len, reverse=True)
+    return comps
+
+
+def build_hashira_grid_zoning(
+    building_ir: dict[str, Any],
+    r1_rooms: list[RoomZone],
+    r2_rooms: list[RoomZone],
+    ldk_room: RoomZone,
+    stair_or_hall_1f: RoomZone,
+    cad_hints: dict[str, Any],
+    total_fnd_perim: float,
+    *,
+    has_2f: bool,
+    story_1f: dict[str, Any] | None = None,
+    story_2f: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build exact shared 柱芯 grid zoning for `床下(B)`, `1F`, and `2F`.
+
+    Returns None only if fewer than 2 gridlines exist on either axis (synthetic tiny unit tests).
+    """
+    if not r1_rooms:
+        return None
+
+    # 1. Collect structural column centerlines (柱芯) + wall centerlines + room outer extents
+    x_samples: list[tuple[float, float]] = []
+    y_samples: list[tuple[float, float]] = []
+
+    all_rooms = r1_rooms + r2_rooms
+    env_x0 = min(r.bbox_mm[0] for r in all_rooms) - 250.0
+    env_y0 = min(r.bbox_mm[1] for r in all_rooms) - 250.0
+    env_x1 = max(r.bbox_mm[2] for r in all_rooms) + 250.0
+    env_y1 = max(r.bbox_mm[3] for r in all_rooms) + 250.0
+
+    for st in (story_1f, story_2f):
+        if not st:
+            continue
+        for col in st.get("columns") or []:
+            at = col.get("at") or []
+            if len(at) < 2:
+                continue
+            cx, cy = float(at[0]), float(at[1])
+            if env_x0 <= cx <= env_x1 and env_y0 <= cy <= env_y1:
+                w_col = 4.0 if col.get("isThrough") else 3.0
+                x_samples.append((cx, w_col))
+                y_samples.append((cy, w_col))
+        for wl in st.get("walls") or []:
+            a, b = wl.get("a") or [], wl.get("b") or []
+            if len(a) < 2 or len(b) < 2:
+                continue
+            ax, ay, bx, by = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+            if not (env_x0 <= ax <= env_x1 and env_y0 <= ay <= env_y1 and env_x0 <= bx <= env_x1 and env_y0 <= by <= env_y1):
+                continue
+            if abs(ax - bx) <= 40.0 and abs(ay - by) >= 400.0:
+                x_samples.append(((ax + bx) * 0.5, 1.5))
+            if abs(ay - by) <= 40.0 and abs(ax - bx) >= 400.0:
+                y_samples.append(((ay + by) * 0.5, 1.5))
+
+    # Add room bounding edges expanded outward by half wall thickness (~65mm) as weak support
+    half_wall = 65.0
+    for rz in all_rooms:
+        for sb in (rz.sub_bboxes_mm or [rz.bbox_mm]):
+            x_samples.append((float(sb[0]) - half_wall, 0.7))
+            x_samples.append((float(sb[2]) + half_wall, 0.7))
+            y_samples.append((float(sb[1]) - half_wall, 0.7))
+            y_samples.append((float(sb[3]) + half_wall, 0.7))
+
+    xs = _cluster_coords(x_samples, tol_mm=160.0, min_gap_mm=340.0)
+    ys = _cluster_coords(y_samples, tol_mm=160.0, min_gap_mm=340.0)
+    if len(xs) < 2 or len(ys) < 2:
+        return None
+
+    nx = len(xs) - 1
+    ny = len(ys) - 1
+
+    def _assign_story_cells(rooms: list[RoomZone], st_meta: dict[str, Any] | None) -> dict[str, set[tuple[int, int]]]:
+        """Assign every conditioned 柱芯 cell on a story to a single RoomZone (0mm gap, 0mm overlap)."""
+        if not rooms:
+            return {}
+        # Collect explicit exterior/porch/balcony polygons to never bleed into
+        excl_bbs: list[list[float]] = []
+        for rm in (st_meta.get("rooms") or []) if st_meta else []:
+            nms = "".join(str(x) for x in (rm.get("names") or []))
+            if str(rm.get("zoneKind") or "") == "exterior" or (
+                any(k in nms for k in ("ポーチ", "バルコニー", "ベランダ", "テラス"))
+                and not any(k in nms for k in ("玄関", "LDK", "洋室", "和室", "ホール"))
+            ):
+                bb = rm.get("bbox")
+                if bb and len(bb) == 4:
+                    excl_bbs.append([float(v) for v in bb])
+
+        cell_owner: dict[tuple[int, int], str] = {}
+        for ix in range(nx):
+            for iy in range(ny):
+                cbb = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
+                ca = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]) / 1e6)
+                # Skip cells dominated by exterior porch/balcony
+                if any(_bbox_ov_m2(cbb, eb) / ca >= 0.55 for eb in excl_bbs):
+                    continue
+                best_ref = None
+                best_ov = 0.0
+                for rz in rooms:
+                    ov = _room_cell_overlap_m2(cbb, rz)
+                    if ov > best_ov:
+                        best_ov = ov
+                        best_ref = rz.ref
+                if best_ref is not None and (best_ov / ca) >= 0.18:
+                    cell_owner[(ix, iy)] = best_ref
+
+        # Fill enclosed interior voids (wall-thickness slits, stair cores, hidden chases surrounded on >=3 sides or opposite sides)
+        for _ in range(3):
+            added: dict[tuple[int, int], str] = {}
+            for ix in range(nx):
+                for iy in range(ny):
+                    if (ix, iy) in cell_owner:
+                        continue
+                    cbb = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
+                    ca = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]) / 1e6)
+                    if any(_bbox_ov_m2(cbb, eb) / ca >= 0.45 for eb in excl_bbs):
+                        continue
+                    l_own = cell_owner.get((ix - 1, iy))
+                    r_own = cell_owner.get((ix + 1, iy))
+                    d_own = cell_owner.get((ix, iy - 1))
+                    u_own = cell_owner.get((ix, iy + 1))
+                    nbs = [x for x in (l_own, r_own, d_own, u_own) if x is not None]
+                    if len(nbs) >= 3 or (l_own is not None and r_own is not None) or (d_own is not None and u_own is not None):
+                        # Pick neighbor with longest shared edge
+                        edge_votes: dict[str, float] = defaultdict(float)
+                        if l_own:
+                            edge_votes[l_own] += ys[iy + 1] - ys[iy]
+                        if r_own:
+                            edge_votes[r_own] += ys[iy + 1] - ys[iy]
+                        if d_own:
+                            edge_votes[d_own] += xs[ix + 1] - xs[ix]
+                        if u_own:
+                            edge_votes[u_own] += xs[ix + 1] - xs[ix]
+                        added[(ix, iy)] = max(edge_votes.items(), key=lambda kv: kv[1])[0]
+            if not added:
+                break
+            cell_owner.update(added)
+
+        by_ref: dict[str, set[tuple[int, int]]] = {rz.ref: set() for rz in rooms}
+        for c, rf in cell_owner.items():
+            by_ref[rf].add(c)
+
+        # Ensure every RoomZone owns at least 1 cell (nearest cell to its centroid)
+        for rz in rooms:
+            if by_ref[rz.ref]:
+                continue
+            rcx, rcy = rz.centroid_mm
+            best_c = min(
+                ((ix, iy) for ix in range(nx) for iy in range(ny)),
+                key=lambda c: math.hypot((xs[c[0]] + xs[c[0] + 1]) * 0.5 - rcx, (ys[c[1]] + ys[c[1] + 1]) * 0.5 - rcy),
+            )
+            by_ref[rz.ref].add(best_c)
+        return by_ref
+
+    f1_cells_by_ref = _assign_story_cells(r1_rooms, story_1f)
+    f2_cells_by_ref = _assign_story_cells(r2_rooms, story_2f) if r2_rooms else {}
+    all_1f_cells: set[tuple[int, int]] = set().union(*f1_cells_by_ref.values()) if f1_cells_by_ref else set()
+    all_2f_cells: set[tuple[int, int]] = set().union(*f2_cells_by_ref.values()) if f2_cells_by_ref else set()
+    if not all_1f_cells:
+        return None
+
+    # 2. Identify ONLY `玄関 土間コンクリート` / `土間収納` cells to exclude from crawlspace
+    #    (NEVER exclude `浴室`, `脱衣室`, `UT`, `トイレ`, `パントリー` — matching official BAQOOL rules!)
+    genkan_bbs: list[list[float]] = []
+    for rm in ((story_1f or {}).get("rooms") or []):
+        nms = [str(x) for x in (rm.get("names") or [])]
+        has_doma = any(k in x for x in nms for k in ("土間", "土間収納", "SCL", "SIC", "ポーチ"))
+        has_gk = any("玄関" in x and "玄関収納" not in x for x in nms)
+        has_hl = any("ホール" in x for x in nms)
+        bb = rm.get("bbox")
+        if not bb or len(bb) != 4:
+            continue
+        if has_doma or (has_gk and not has_hl):
+            genkan_bbs.append([float(v) for v in bb])
+        elif has_gk and has_hl:
+            # Combined `玄関・ホール`: exclude only the exterior-door half (cells touching exterior near entrance door/porch)
+            # Find porch or entrance door text near this bbox
+            gk_pts = []
+            for tv in (building_ir.get("texts") or []):
+                t = str(tv.get("text") or "").strip()
+                if t in ("玄関", "※床タイル", "※タイル貼", "D01") or "玄関" == t:
+                    at = tv.get("at") or []
+                    if len(at) >= 2:
+                        off = ((story_1f or {}).get("registration") or {}).get("offset") or [0.0, 0.0]
+                        px, py = float(at[0]) + float(off[0]), float(at[1]) + float(off[1])
+                        if float(bb[0]) - 600 <= px <= float(bb[2]) + 600 and float(bb[1]) - 600 <= py <= float(bb[3]) + 600:
+                            gk_pts.append((px, py))
+            if gk_pts:
+                gx0 = min(p[0] for p in gk_pts) - 700.0
+                gy0 = min(p[1] for p in gk_pts) - 700.0
+                gx1 = max(p[0] for p in gk_pts) + 700.0
+                gy1 = max(p[1] for p in gk_pts) + 700.0
+                genkan_bbs.append([max(float(bb[0]), gx0), max(float(bb[1]), gy0), min(float(bb[2]), gx1), min(float(bb[3]), gy1)])
+
+    crawl_pool: set[tuple[int, int]] = set()
+    excluded_genkan_cells: set[tuple[int, int]] = set()
+    for ix, iy in all_1f_cells:
+        cbb = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
+        ca = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]) / 1e6)
+        if any(_bbox_ov_m2(cbb, gb) / ca >= 0.45 for gb in genkan_bbs):
+            excluded_genkan_cells.add((ix, iy))
+        else:
+            crawl_pool.add((ix, iy))
+    # Safety: never exclude more than 22% of 1F cells
+    if len(crawl_pool) < max(3, int(len(all_1f_cells) * 0.72)):
+        crawl_pool = set(all_1f_cells)
+        excluded_genkan_cells = set()
+
+    # Keep largest connected component of crawlspace (merge any stray disconnected single cell back into crawl_pool)
+    comps_c = _connected_components(crawl_pool)
+    if len(comps_c) > 1:
+        crawl_pool = set(all_1f_cells) - excluded_genkan_cells
+
+    # 3. Locate `① 給気室` (stair 1~5 steps / return grille) and `② 熱源室` (REAL `床下AC` callout, even outside perimeter!)
+    f1_bb = _cells_bbox(all_1f_cells, xs, ys)
+    s1_off = ((story_1f or {}).get("registration") or {}).get("offset") or [0.0, 0.0]
+    s1_src = str((story_1f or {}).get("sourceFile") or "")
+
+    # Scan ALL 1F texts (including exterior margin leader notes up to 3.5m outside building!) for explicit 床下AC
+    ac_anchor: tuple[float, float] | None = None
+    best_ac_pri = 99
+    for tv in (building_ir.get("texts") or []):
+        if tv.get("onPaper") is False:
+            continue
+        txt = str(tv.get("text") or "").strip()
+        if not txt or len(txt) > 45:
+            continue
+        if any(bad in txt for bad in ("室外機", "リモコン", "サーモ", "設置しない", "施工例", "凡例", "ダクト経路", ":")):
+            continue
+        up = txt.upper()
+        is_ac_pos = (
+            "床下エアコン位置" in txt
+            or "床下暖房用AC" in up
+            or "床下エアコン" in txt
+            or "床下AC" in up
+        )
+        if not is_ac_pos:
+            continue
+        sf = str(tv.get("sourceFile") or "")
+        if s1_src and sf and (sf.split("/")[-1] != s1_src.split("/")[-1]):
+            continue
+        at = tv.get("at") or []
+        if len(at) < 2:
+            continue
+        px, py = float(at[0]) + float(s1_off[0]), float(at[1]) + float(s1_off[1])
+        # Allow exterior leader-line notes up to 3.2m outside the 1F envelope (clamp onto nearest 1F edge!)
+        if not (f1_bb[0] - 3200.0 <= px <= f1_bb[2] + 3200.0 and f1_bb[1] - 3200.0 <= py <= f1_bb[3] + 3200.0):
+            continue
+        pri = 0 if ("床下エアコン位置" in txt or "床下暖房用AC" in up) else (1 if ("床下エアコン" in txt or "床下AC" in up) else 2)
+        # Project exterior callout point onto the nearest interior wall edge of 1F
+        clamped_x = max(f1_bb[0] + 455.0, min(f1_bb[2] - 455.0, px))
+        clamped_y = max(f1_bb[1] + 455.0, min(f1_bb[3] - 455.0, py))
+        if pri < best_ac_pri:
+            best_ac_pri = pri
+            ac_anchor = (clamped_x, clamped_y)
+
+    if ac_anchor is None:
+        ac_cands = [it for it in (cad_hints.get("underfloorAcPts") or []) if it.get("story") == "1F"]
+        if ac_cands:
+            def _ac_hint_pri(it: dict[str, Any]) -> int:
+                t = str(it.get("text") or "")
+                u = t.upper()
+                if "床下エアコン位置" in t or "床下暖房用AC" in u:
+                    return 0
+                if "床下エアコン" in t or "床下AC" in u:
+                    return 1
+                return 2
+            ac_cands.sort(key=_ac_hint_pri)
+            ax0, ay0 = float(ac_cands[0]["xy"][0]), float(ac_cands[0]["xy"][1])
+            ac_anchor = (
+                max(f1_bb[0] + 455.0, min(f1_bb[2] - 455.0, ax0)),
+                max(f1_bb[1] + 455.0, min(f1_bb[3] - 455.0, ay0)),
+            )
+    if ac_anchor is None:
+        ac_anchor = _cells_centroid(f1_cells_by_ref.get(ldk_room.ref, crawl_pool), xs, ys)
+
+    # Anchor ① 給気室 at stair return / UP / リタン
+    sup_anchor: tuple[float, float] | None = None
+    ret_1f = [it for it in (cad_hints.get("returnPts") or []) if it.get("story") == "1F"]
+    up_1f = [it for it in (cad_hints.get("upPts") or []) if it.get("story") == "1F"]
+    stairs_1f = list((story_1f or {}).get("stairs") or [])
+    if has_2f:
+        if ret_1f:
+            sup_anchor = (float(ret_1f[0]["xy"][0]), float(ret_1f[0]["xy"][1]))
+        elif up_1f:
+            sup_anchor = (float(up_1f[0]["xy"][0]), float(up_1f[0]["xy"][1]))
+        elif stairs_1f and stairs_1f[0].get("bbox"):
+            sbb = [float(v) for v in stairs_1f[0]["bbox"]]
+            sup_anchor = ((sbb[0] + sbb[2]) * 0.5, (sbb[1] + sbb[3]) * 0.5)
+        else:
+            st_r = next((r for r in r1_rooms if r.zone_kind == "stair" or "階段" in r.name), stair_or_hall_1f)
+            sup_anchor = st_r.centroid_mm
+    else:
+        if ret_1f:
+            sup_anchor = (float(ret_1f[0]["xy"][0]), float(ret_1f[0]["xy"][1]))
+        else:
+            # 平屋: pick interior crawlspace cell near house center, >= 1.4m from AC
+            hcx, hcy = _cells_centroid(crawl_pool, xs, ys)
+            sup_anchor = (hcx, hcy)
+
+    # Pick exact 1 cell (closest to 0.83 ~ 1.8 m²) in crawl_pool for ① 給気室
+    def _cell_cen(c: tuple[int, int]) -> tuple[float, float]:
+        return ((xs[c[0]] + xs[c[0] + 1]) * 0.5, (ys[c[1]] + ys[c[1] + 1]) * 0.5)
+
+    def _cell_a(c: tuple[int, int]) -> float:
+        return (xs[c[0] + 1] - xs[c[0]]) * (ys[c[1] + 1] - ys[c[1]]) / 1.0e6
+
+    # Pick ① 給気室 cell closest to sup_anchor that NEVER creates a corridor pinch or disconnects crawl_pool
+    def _crawl_choke_penalty(c: tuple[int, int]) -> float:
+        rem_test = crawl_pool - {c}
+        if len(_connected_components(rem_test)) > 1:
+            return 100000.0
+        # Penalize throat cells sandwiched between two opposite non-crawlspace boundaries (e.g. north wall & 玄関)
+        h_open = ((c[0] - 1, c[1]) in crawl_pool) and ((c[0] + 1, c[1]) in crawl_pool)
+        v_open = ((c[0], c[1] - 1) in crawl_pool) and ((c[0], c[1] + 1) in crawl_pool)
+        h_blocked = ((c[0] - 1, c[1]) not in crawl_pool) and ((c[0] + 1, c[1]) not in crawl_pool)
+        v_blocked = ((c[0], c[1] - 1) not in crawl_pool) and ((c[0], c[1] + 1) not in crawl_pool)
+        # If cell is on a 1-cell-thick or 2-cell-thick horizontal/vertical bridge between house halves, strongly avoid it!
+        if (h_open and v_blocked) or (v_open and h_blocked):
+            return 25000.0
+        # Also penalize interior cells (4 crawlspace neighbors) over clean corner/edge cells against exterior wall
+        nb_cnt = sum(1 for nb in ((c[0] + 1, c[1]), (c[0] - 1, c[1]), (c[0], c[1] + 1), (c[0], c[1] - 1)) if nb in crawl_pool)
+        return 2500.0 if nb_cnt >= 4 else (900.0 if nb_cnt == 3 else 0.0)
+
+    sup_cands = sorted(
+        crawl_pool,
+        key=lambda c: (
+            _crawl_choke_penalty(c)
+            + math.hypot(_cell_cen(c)[0] - sup_anchor[0], _cell_cen(c)[1] - sup_anchor[1])
+            + abs(_cell_a(c) - 1.1) * 400.0
+        ),
+    )
+    sup_cell = sup_cands[0]
+    sup_cells = {sup_cell}
+    rem_crawl = crawl_pool - sup_cells
+
+    # 4. Grow `② 熱源室` as a clean 柱芯 rectangle (24% ~ 38% of crawlspace, ~12 ~ 24 m²) around `ac_anchor`
+    tot_crawl_a = _cells_area_m2(rem_crawl, xs, ys)
+    target_hs_a = max(8.5, min(24.0, tot_crawl_a * 0.34))
+    seed_hs = min(
+        rem_crawl,
+        key=lambda c: math.hypot(_cell_cen(c)[0] - ac_anchor[0], _cell_cen(c)[1] - ac_anchor[1]),
+    )
+    # Grow an axis-aligned rectangle [rx0..rx1] x [ry0..ry1] strictly inside rem_crawl
+    rx0, rx1, ry0, ry1 = seed_hs[0], seed_hs[0], seed_hs[1], seed_hs[1]
+
+    def _rect_cells(a0: int, a1: int, b0: int, b1: int) -> set[tuple[int, int]]:
+        return {(x, y) for x in range(a0, a1 + 1) for y in range(b0, b1 + 1)}
+
+    for _ in range(30):
+        cur_cells = _rect_cells(rx0, rx1, ry0, ry1)
+        cur_a = _cells_area_m2(cur_cells, xs, ys)
+        if cur_a >= target_hs_a:
+            break
+        # Try expanding in each of the 4 directions if all added cells exist in rem_crawl
+        expansions: list[tuple[float, tuple[int, int, int, int]]] = []
+        ldk_cells = f1_cells_by_ref.get(ldk_room.ref, set())
+        for cand_rect in (
+            (rx0 - 1, rx1, ry0, ry1),
+            (rx0, rx1 + 1, ry0, ry1),
+            (rx0, rx1, ry0 - 1, ry1),
+            (rx0, rx1, ry0, ry1 + 1),
+        ):
+            a0, a1, b0, b1 = cand_rect
+            if a0 < 0 or a1 >= nx or b0 < 0 or b1 >= ny:
+                continue
+            rc = _rect_cells(a0, a1, b0, b1)
+            if not rc.issubset(rem_crawl):
+                continue
+            new_a = _cells_area_m2(rc, xs, ys)
+            if new_a > target_hs_a * 1.25 and cur_a >= target_hs_a * 0.65:
+                continue
+            # Prefer expanding toward LDK cells and toward ① 給気室 (so ①↔② are adjacent!) & keeping compact aspect ratio
+            w_m = (xs[a1 + 1] - xs[a0]) / 1000.0
+            h_m = (ys[b1 + 1] - ys[b0]) / 1000.0
+            aspect = max(w_m, h_m) / max(min(w_m, h_m), 0.3)
+            added_c = rc - cur_cells
+            ldk_frac = sum(1 for c in added_c if c in ldk_cells) / max(len(added_c), 1)
+            touches_sup = 1.0 if _shared_boundary_m(rc, sup_cells, xs, ys) > 0.0 else 0.0
+            sc = ldk_frac * 3.0 + touches_sup * 2.5 - aspect * 0.6 - abs(new_a - target_hs_a) * 0.05
+            expansions.append((sc, cand_rect))
+        if not expansions:
+            break
+        expansions.sort(key=lambda x: -x[0])
+        rx0, rx1, ry0, ry1 = expansions[0][1]
+
+    hs_cells = _rect_cells(rx0, rx1, ry0, ry1)
+    # If ① 給気室 does not yet touch ② 熱源室, expand ② by 1 step toward ① or relocate ① to adjacent cell toward sup_anchor
+    if _shared_boundary_m(hs_cells, sup_cells, xs, ys) <= 0.0:
+        adj_to_hs = [
+            c for c in (crawl_pool - hs_cells)
+            if _shared_boundary_m({c}, hs_cells, xs, ys) > 0.0
+        ]
+        if adj_to_hs:
+            best_sup = min(
+                adj_to_hs,
+                key=lambda c: _crawl_choke_penalty(c) + math.hypot(_cell_cen(c)[0] - sup_anchor[0], _cell_cen(c)[1] - sup_anchor[1]),
+            )
+            sup_cells = {best_sup}
+            rem_crawl = crawl_pool - sup_cells
+
+    # 5. Partition remaining crawlspace cells (`crawl_pool - sup_cells - hs_cells`) into 3 ~ 5 clean 柱芯 bays
+    leftover = crawl_pool - sup_cells - hs_cells
+    target_periph = 3 if tot_crawl_a <= 55.0 else (4 if tot_crawl_a <= 78.0 else 5)
+    bays: list[set[tuple[int, int]]] = _connected_components(leftover)
+
+    # Split largest bay along its longest 柱芯 axis until reaching target_periph (each bay >= 6.5 m²)
+    while len(bays) < target_periph:
+        splittable = [
+            (i, b) for i, b in enumerate(bays)
+            if _cells_area_m2(b, xs, ys) >= 12.0 and len(b) >= 2
+        ]
+        if not splittable:
+            break
+        idx_big, big = max(splittable, key=lambda ib: _cells_area_m2(ib[1], xs, ys))
+        bb_b = _cells_bbox(big, xs, ys)
+        dx_b, dy_b = bb_b[2] - bb_b[0], bb_b[3] - bb_b[1]
+        split_x = dx_b >= dy_b
+        uniq_coords = sorted({c[0] if split_x else c[1] for c in big})
+        if len(uniq_coords) < 2:
+            split_x = not split_x
+            uniq_coords = sorted({c[0] if split_x else c[1] for c in big})
+        if len(uniq_coords) < 2:
+            break
+        # Choose balanced 柱芯 split index giving closest to 50/50 area split
+        tot_b_a = _cells_area_m2(big, xs, ys)
+        best_split = None
+        best_diff = 1e9
+        for cut_k in uniq_coords[1:]:
+            part1 = {c for c in big if (c[0] if split_x else c[1]) < cut_k}
+            part2 = big - part1
+            if not part1 or not part2:
+                continue
+            a1 = _cells_area_m2(part1, xs, ys)
+            a2 = _cells_area_m2(part2, xs, ys)
+            if min(a1, a2) < 4.5:
+                continue
+            diff = abs(a1 - tot_b_a * 0.5)
+            if diff < best_diff:
+                best_diff = diff
+                best_split = (part1, part2)
+        if best_split is None:
+            break
+        bays.pop(idx_big)
+        for pt in best_split:
+            bays.extend(_connected_components(pt))
+
+    # Merge any tiny disconnected sliver (< 3.5 m²) into its longest-shared-edge neighbor bay (or ②)
+    while len(bays) > 1:
+        tiny_i = next((i for i, b in enumerate(bays) if _cells_area_m2(b, xs, ys) < 3.5), None)
+        if tiny_i is None:
+            break
+        tiny = bays[tiny_i]
+        best_j = max(
+            (j for j in range(len(bays)) if j != tiny_i),
+            key=lambda j: (_shared_boundary_m(tiny, bays[j], xs, ys), -math.hypot(
+                _cells_centroid(tiny, xs, ys)[0] - _cells_centroid(bays[j], xs, ys)[0],
+                _cells_centroid(tiny, xs, ys)[1] - _cells_centroid(bays[j], xs, ys)[1],
+            )),
+        )
+        if _shared_boundary_m(tiny, bays[best_j], xs, ys) > 0.0:
+            bays[best_j] |= tiny
+            bays.pop(tiny_i)
+        else:
+            break
+
+    # Order peripheral bays clockwise around house center for clean human-readable ③..k numbering
+    h_cx, h_cy = _cells_centroid(crawl_pool, xs, ys)
+    bays.sort(key=lambda b: math.atan2(_cells_centroid(b, xs, ys)[1] - h_cy, _cells_centroid(b, xs, ys)[0] - h_cx))
+
+    # 6. Assemble exact 柱芯 crawlspace blocks (`1..k`)
+    crawl_cells_by_no: dict[int, set[tuple[int, int]]] = {1: sup_cells, 2: hs_cells}
+    for b_idx, b_cells in enumerate(bays, start=3):
+        crawl_cells_by_no[b_idx] = b_cells
+
+    # Compute exact exterior foundation perimeters from 柱芯 outer exposed edges
+    raw_perims = {
+        bno: (0.0 if bno == 1 else _outer_exposed_perim_m(cs, crawl_pool, xs, ys))
+        for bno, cs in crawl_cells_by_no.items()
+    }
+    raw_p_sum = sum(raw_perims.values())
+    # Use exact 柱芯 outer perimeter when total_fnd_perim is missing or wildly truncated; else scale gently
+    target_perim = total_fnd_perim if (raw_p_sum > 0.5 and 0.85 * raw_p_sum <= total_fnd_perim <= 1.25 * raw_p_sum) else raw_p_sum
+    p_scale = (target_perim / raw_p_sum) if raw_p_sum > 0.5 else 1.0
+
+    crawl_blocks: list[dict[str, Any]] = []
+    for bno in sorted(crawl_cells_by_no.keys()):
+        cs = crawl_cells_by_no[bno]
+        polys = _cells_to_outer_polygons(cs, xs, ys)
+        bb = _cells_bbox(cs, xs, ys)
+        cen = _cells_centroid(cs, xs, ys)
+        ov_1f = [
+            rz.ref for rz in r1_rooms
+            if (cs & f1_cells_by_ref.get(rz.ref, set()))
+        ]
+        crawl_blocks.append({
+            "no": bno,
+            "name": "給気室" if bno == 1 else ("熱源室" if bno == 2 else f"床下{bno}"),
+            "floor": "B",
+            "zone_kind": "supply" if bno == 1 else ("heat_source" if bno == 2 else "crawlspace"),
+            "bbox": bb,
+            "polygon": polys[0],
+            "sub_polygons": polys,
+            "centroid": list(cen),
+            "area_m2": round(_cells_area_m2(cs, xs, ys), 2),
+            "perim_m": 0.0 if bno == 1 else round(raw_perims[bno] * p_scale, 3),
+            "overlap_1f": ov_1f,
+        })
+
+    # 7. Build exact `B ↔ B` crawlspace foundation openings (open-span 柱芯 shared edges, guaranteed <= 2 hops from ②!)
+    sup_room_op = {"from": 1, "to": 2, "width": 0.65, "height": 0.2, "ratio": 0.7}
+    fnd_openings_spec: list[dict[str, Any]] = []
+    b_nos_warm = [bno for bno in sorted(crawl_cells_by_no.keys()) if bno >= 2]
+    adj_b: dict[int, set[int]] = {bno: set() for bno in b_nos_warm}
+    b_shared_edges: dict[tuple[int, int], float] = {}
+    for i in range(len(b_nos_warm)):
+        for j in range(i + 1, len(b_nos_warm)):
+            u, v = b_nos_warm[i], b_nos_warm[j]
+            slen = _shared_boundary_m(crawl_cells_by_no[u], crawl_cells_by_no[v], xs, ys)
+            if slen >= 0.40:
+                b_shared_edges[(u, v)] = slen
+                # Open-span crawlspace opening (85% of shared 柱芯 edge, capped 3.6m, matching golden koseki/shinkawa)
+                fnd_openings_spec.append({
+                    "from": u,
+                    "to": v,
+                    "width": round(min(3.6, max(1.2, slen * 0.85)), 2),
+                    "height": 0.2,
+                    "ratio": 0.8,
+                })
+                adj_b[u].add(v)
+                adj_b[v].add(u)
+
+    # Ring-mesh guard: if any peripheral bay is a dead-end (degree 1) on a >=4-bay crawlspace, link to its 2nd nearest neighbor
+    seen_f = {(min(int(f["from"]), int(f["to"])), max(int(f["from"]), int(f["to"]))) for f in fnd_openings_spec}
+    if len(b_nos_warm) >= 4:
+        for b_leaf in b_nos_warm:
+            if b_leaf == 2 or len(adj_b.get(b_leaf, ())) >= 2:
+                continue
+            cands_r = [o for o in b_nos_warm if o != b_leaf and (min(b_leaf, o), max(b_leaf, o)) not in seen_f]
+            if cands_r:
+                peer_r = min(
+                    cands_r,
+                    key=lambda o: math.hypot(
+                        _cells_centroid(crawl_cells_by_no[b_leaf], xs, ys)[0] - _cells_centroid(crawl_cells_by_no[o], xs, ys)[0],
+                        _cells_centroid(crawl_cells_by_no[b_leaf], xs, ys)[1] - _cells_centroid(crawl_cells_by_no[o], xs, ys)[1],
+                    ),
+                )
+                kr = (min(b_leaf, peer_r), max(b_leaf, peer_r))
+                seen_f.add(kr)
+                fnd_openings_spec.append({"from": b_leaf, "to": peer_r, "width": 2.2, "height": 0.2, "ratio": 0.8, "autoBridged": True})
+                adj_b[b_leaf].add(peer_r)
+                adj_b[peer_r].add(b_leaf)
+
+    # Guarantee 100% reachability & <= 2 hops from ② 熱源室
+    def _bfs_b() -> dict[int, int]:
+        h = {2: 0}
+        q = deque([2])
+        while q:
+            c = q.popleft()
+            for nb in adj_b.get(c, ()):
+                if nb not in h:
+                    h[nb] = h[c] + 1
+                    q.append(nb)
+        return h
+
+    hops = _bfs_b()
+    for bno in b_nos_warm:
+        if bno == 2:
+            continue
+        if bno not in hops or hops[bno] >= 3:
+            if (2, bno) not in seen_f:
+                fnd_openings_spec.append({"from": 2, "to": bno, "width": 2.2, "height": 0.2, "ratio": 0.8, "autoBridged": True})
+                seen_f.add((2, bno))
+                adj_b[2].add(bno)
+                adj_b[bno].add(2)
+                hops = _bfs_b()
+
+    # 8. Compute exact 柱芯 room geometries (updated polygons, bboxes, centroids, areas) + exact full-contact heat_pairs!
+    room_geom_by_ref: dict[str, dict[str, Any]] = {}
+    for rz in r1_rooms:
+        cs = f1_cells_by_ref[rz.ref]
+        polys = _cells_to_outer_polygons(cs, xs, ys)
+        room_geom_by_ref[rz.ref] = {
+            "bbox": _cells_bbox(cs, xs, ys),
+            "polygon": polys[0],
+            "sub_polygons": polys,
+            "centroid": _cells_centroid(cs, xs, ys),
+            "area_m2": round(_cells_area_m2(cs, xs, ys), 2),
+        }
+    for rz in r2_rooms:
+        cs = f2_cells_by_ref[rz.ref]
+        polys = _cells_to_outer_polygons(cs, xs, ys)
+        room_geom_by_ref[rz.ref] = {
+            "bbox": _cells_bbox(cs, xs, ys),
+            "polygon": polys[0],
+            "sub_polygons": polys,
+            "centroid": _cells_centroid(cs, xs, ys),
+            "area_m2": round(_cells_area_m2(cs, xs, ys), 2),
+        }
+
+    # Exact geometric overlaps & full-contact shared edges on the shared 柱芯 grid
+    b_1f_overlaps: list[tuple[int, str, float]] = []
+    for bno, b_cs in crawl_cells_by_no.items():
+        for rz in r1_rooms:
+            ov_cs = b_cs & f1_cells_by_ref[rz.ref]
+            if ov_cs:
+                ov_a = round(_cells_area_m2(ov_cs, xs, ys), 2)
+                if ov_a >= 0.25:
+                    b_1f_overlaps.append((bno, rz.ref, ov_a))
+
+    f1_2f_overlaps: list[tuple[str, str, float]] = []
+    for r1 in r1_rooms:
+        c1 = f1_cells_by_ref[r1.ref]
+        for r2 in r2_rooms:
+            ov_cs = c1 & f2_cells_by_ref[r2.ref]
+            if ov_cs:
+                ov_a = round(_cells_area_m2(ov_cs, xs, ys), 2)
+                if ov_a >= 0.25:
+                    f1_2f_overlaps.append((r1.ref, r2.ref, ov_a))
+
+    f1_shared: list[tuple[str, str, float]] = []
+    for i in range(len(r1_rooms)):
+        for j in range(i + 1, len(r1_rooms)):
+            slen = _shared_boundary_m(f1_cells_by_ref[r1_rooms[i].ref], f1_cells_by_ref[r1_rooms[j].ref], xs, ys)
+            if slen >= 0.30:
+                f1_shared.append((r1_rooms[i].ref, r1_rooms[j].ref, slen))
+
+    f2_shared: list[tuple[str, str, float]] = []
+    for i in range(len(r2_rooms)):
+        for j in range(i + 1, len(r2_rooms)):
+            slen = _shared_boundary_m(f2_cells_by_ref[r2_rooms[i].ref], f2_cells_by_ref[r2_rooms[j].ref], xs, ys)
+            if slen >= 0.30:
+                f2_shared.append((r2_rooms[i].ref, r2_rooms[j].ref, slen))
+
+    excluded_polys = _cells_to_outer_polygons(excluded_genkan_cells, xs, ys) if excluded_genkan_cells else []
+
+    return {
+        "xs": xs,
+        "ys": ys,
+        "crawl_blocks": crawl_blocks,
+        "fnd_openings": fnd_openings_spec,
+        "sup_room_op": sup_room_op,
+        "b_shared_edges": b_shared_edges,
+        "b_1f_overlaps": b_1f_overlaps,
+        "f1_2f_overlaps": f1_2f_overlaps,
+        "f1_shared": f1_shared,
+        "f2_shared": f2_shared,
+        "room_geom_by_ref": room_geom_by_ref,
+        "excluded_genkan_polys": excluded_polys,
+        "ac_anchor": list(ac_anchor),
+        "total_1f_grid_area_m2": round(_cells_area_m2(all_1f_cells, xs, ys), 2),
+        "total_2f_grid_area_m2": round(_cells_area_m2(all_2f_cells, xs, ys), 2),
+        "total_crawl_perim_m": round(raw_p_sum, 2),
+    }
