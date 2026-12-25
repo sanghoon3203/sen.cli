@@ -1128,6 +1128,232 @@ class TestSenSimPhysics(unittest.TestCase):
         ldk_wi = next(r for r in cool_with_aux["rooms"] if r["ref"] == "1F:room:1")
         self.assertLessEqual(ldk_wi["macroTempC"], ldk_no["macroTempC"])
 
+    def test_preliminary_deadzone_detector_and_ac_placement_advisor(self) -> None:
+        # 2-story house where 2F 書斎 sits exclusively over 1F 玄関・土間 (no crawlspace / ふかし壁 path)
+        ir = {
+            "schema": "sen-building-ir/1",
+            "fileName": "prelim_deadzone_test.jww",
+            "texts": [
+                {"text": "コンフォート", "at": [100.0, 100.0], "sourceFile": "prelim_deadzone_test.jww"},
+                {"text": "QHTP-25620", "at": [4500.0, 200.0], "sourceFile": "prelim_deadzone_test.jww"},
+            ],
+            "assembly": {
+                "stories": [
+                    {
+                        "id": "1F",
+                        "kind": "floor",
+                        "elevationFlMm": 545.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [0.0, 0.0, 9100.0, 6370.0],
+                        "sourceFile": "prelim_deadzone_test.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "walls": [],
+                        "rooms": [
+                            {"ref": "1F:room:1", "names": ["玄関"], "zoneKind": "non-habitable", "areaM2": 5.8, "bbox": [0.0, 0.0, 2275.0, 2730.0]},
+                            {"ref": "1F:room:2", "names": ["土間収納"], "zoneKind": "non-habitable", "areaM2": 3.3, "bbox": [0.0, 2730.0, 1820.0, 4550.0]},
+                            {"ref": "1F:room:3", "names": ["LDK"], "zoneKind": "habitable", "areaM2": 33.5, "bbox": [2275.0, 0.0, 9100.0, 6370.0]},
+                        ],
+                    },
+                    {
+                        "id": "2F",
+                        "kind": "floor",
+                        "elevationFlMm": 3475.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [20000.0, 0.0, 29100.0, 6370.0],
+                        "sourceFile": "prelim_deadzone_test.jww",
+                        "registration": {"offset": [-20000.0, 0.0], "method": "grid-labels"},
+                        "walls": [],
+                        "rooms": [
+                            {"ref": "2F:room:1", "names": ["書斎"], "zoneKind": "habitable", "areaM2": 4.9, "bbox": [0.0, 0.0, 1820.0, 2730.0]},
+                            {"ref": "2F:room:2", "names": ["ホール"], "zoneKind": "stair", "areaM2": 7.5, "bbox": [2275.0, 3640.0, 5005.0, 6370.0]},
+                            {"ref": "2F:room:3", "names": ["主寝室"], "zoneKind": "habitable", "areaM2": 15.0, "bbox": [5005.0, 0.0, 9100.0, 6370.0]},
+                        ],
+                    },
+                ]
+            },
+        }
+        resp = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "sourceFile": "/tmp/prelim_deadzone_test.jww",
+            "building": ir,
+            "params": {"preliminary": True, "mode": "both", "outdoorTempC": -5.0, "heatSourceTempC": 26.0},
+        })
+        res = resp["results"]
+        self.assertEqual(res["status"], "PREVIEW_ESTIMATED")
+        # Auto-inferred Sapporo (Region 2) from "コンフォート" cue
+        self.assertEqual(res["uvalue"]["city"], "札幌")
+        adv = res["placementAdvisor"]
+        excl_names = [e["roomName"] for e in adv["deadZones"]["excluded2FRooms"]]
+        self.assertIn("書斎", excl_names)
+        tl_study = next(t for t in adv["roomTrafficLights"] if t["roomName"] == "書斎")
+        self.assertEqual(tl_study["trafficLight"], "red")
+        self.assertTrue(tl_study["baqoolExcludedRisk"])
+        # Underfloor AC ranking & 1F auxiliary cooling verdict (>28m2 LDK)
+        self.assertIsNotNone(adv["underfloorAcPlacement"]["recommended"])
+        self.assertGreaterEqual(len(adv["underfloorAcPlacement"]["candidates"]), 2)
+        self.assertTrue(adv["coolingAcPlacement"]["aux1FCoolingVerdict"]["needed"])
+
+    def test_block_zuke_auditor_7_invariants_and_self_healing(self) -> None:
+        from sen_sim.block_zuke_auditor import audit_block_zuke
+        from sen_sim.cli_plugin import run_plugin
+
+        cols = [
+            {"at": [float(x), float(y)], "widthMm": 105, "depthMm": 105, "isThrough": True}
+            for x in (0, 1820, 3640, 5460, 7280, 9100)
+            for y in (0, 1820, 3640, 5460)
+        ]
+        ir = {
+            "schema": "sen-building-ir/1",
+            "fileName": "auditor_self_heal_test.jww",
+            "texts": [
+                {"text": "床下エアコン位置", "at": [6400.0, 900.0], "sourceFile": "1f.jww"},
+                {"text": "ポーチ", "at": [900.0, 900.0], "sourceFile": "1f.jww"},
+                {"text": "LDK", "at": [6000.0, 2700.0], "sourceFile": "1f.jww"},
+            ],
+            "assembly": {
+                "stories": [
+                    {
+                        "id": "1F",
+                        "kind": "floor",
+                        "elevationFlMm": 545.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [0.0, 0.0, 9100.0, 5460.0],
+                        "sourceFile": "1f.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "columns": cols,
+                        "stairs": [{"steps": 14, "pitchMm": 210.0, "widthMm": 910.0, "bbox": [3705.0, 3705.0, 5395.0, 5395.0]}],
+                        "walls": [
+                            {"a": [1820.0, 0.0], "b": [1820.0, 1820.0], "exterior": True},
+                            {"a": [0.0, 1820.0], "b": [1820.0, 1820.0], "exterior": True},
+                        ],
+                        "rooms": [
+                            {"ref": "1F:room:0", "names": ["ポーチ"], "zoneKind": "exterior", "areaM2": 3.31, "bbox": [65.0, 65.0, 1755.0, 1755.0]},
+                            {"ref": "1F:room:1", "names": ["浴室"], "zoneKind": "bath", "areaM2": 3.31, "bbox": [65.0, 1885.0, 1755.0, 3575.0]},
+                            {"ref": "1F:room:2", "names": ["脱衣室"], "zoneKind": "non-habitable", "areaM2": 3.31, "bbox": [65.0, 3705.0, 1755.0, 5395.0]},
+                            {"ref": "1F:room:3", "names": ["玄関", "ホール"], "zoneKind": "non-habitable", "areaM2": 6.62, "bbox": [1885.0, 65.0, 3575.0, 3575.0]},
+                            {"ref": "1F:room:4", "names": ["トイレ"], "zoneKind": "non-habitable", "areaM2": 1.66, "bbox": [1885.0, 3705.0, 3575.0, 4490.0]},
+                            {"ref": "1F:room:5", "names": ["LDK"], "zoneKind": "habitable", "areaM2": 29.8, "bbox": [3705.0, 65.0, 9035.0, 5395.0]},
+                        ],
+                    },
+                    {
+                        "id": "2F",
+                        "kind": "floor",
+                        "elevationFlMm": 3475.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [1820.0, 0.0, 9100.0, 5460.0],
+                        "sourceFile": "2f.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "columns": [c for c in cols if c["at"][0] >= 1820.0],
+                        "walls": [],
+                        "rooms": [
+                            {"ref": "2F:room:1", "names": ["ホール"], "zoneKind": "stair", "areaM2": 6.62, "bbox": [3705.0, 2795.0, 5395.0, 5395.0]},
+                            {"ref": "2F:room:2", "names": ["洋室A"], "zoneKind": "habitable", "areaM2": 13.2, "bbox": [1885.0, 65.0, 5395.0, 2665.0]},
+                            {"ref": "2F:room:3", "names": ["主寝室"], "zoneKind": "habitable", "areaM2": 19.8, "bbox": [5525.0, 65.0, 9035.0, 5395.0]},
+                        ],
+                    },
+                ]
+            },
+        }
+        resp = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "sourceFile": "/tmp/auditor_self_heal_test.jww",
+            "building": ir,
+            "params": {"preliminary": True, "preview": True, "mode": "heating"},
+        })
+        bza = resp["results"]["blockZukeAudit"]
+        self.assertIsNotNone(bza)
+        self.assertEqual(bza["metrics"]["exterior_bleed_labels"], 0)
+        self.assertEqual(bza["metrics"]["disconnected_blocks"], 0)
+        self.assertEqual(bza["metrics"]["tentacle_cells"], 0)
+        self.assertEqual(bza["metrics"]["crawl_violations"], 0)
+        sup_cb = next(b for b in resp["results"]["heating"]["crawlspaceBlocks"] if int(b["no"]) == 1)
+        sup_bb = sup_cb["bbox"]
+        self.assertGreaterEqual(min(sup_bb[2] - sup_bb[0], sup_bb[3] - sup_bb[1]), 740.0)
+
+    def test_column_first_lower_roof_exclusion_and_bedroom_stair_wall_guard(self) -> None:
+        from sen_sim.cli_plugin import run_plugin
+
+        # 1F is full 9100 x 7280 rectangle; 2F has an L-shaped 柱(column) hull missing NW lower-roof [0..3640, 5460..7280]
+        # (with "タラップ位置" on that 1F lower roof) and a walled 洋室D next to 2F 階段・ホール.
+        cols_1f = [
+            {"at": [float(x), float(y)], "widthMm": 105, "depthMm": 105, "isThrough": True}
+            for x in (0, 910, 1820, 2730, 3640, 5460, 7280, 9100)
+            for y in (0, 1820, 3640, 5460, 7280)
+        ]
+        cols_2f = [
+            c for c in cols_1f
+            if not (c["at"][0] < 3640.0 and c["at"][1] > 5460.0)
+        ]
+        ir = {
+            "schema": "sen-building-ir/1",
+            "fileName": "col_first_roof_and_wall_test.jww",
+            "texts": [
+                {"text": "床下エアコン位置", "at": [6400.0, 1200.0], "sourceFile": "1f.jww"},
+                {"text": "タラップ位置", "at": [2200.0, 6370.0], "sourceFile": "2f.jww"},
+            ],
+            "assembly": {
+                "stories": [
+                    {
+                        "id": "1F",
+                        "kind": "floor",
+                        "elevationFlMm": 545.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [0.0, 0.0, 9100.0, 7280.0],
+                        "sourceFile": "1f.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "columns": cols_1f,
+                        "stairs": [{"steps": 14, "pitchMm": 220.0, "widthMm": 910.0, "bbox": [3700.0, 2730.0, 4610.0, 5460.0]}],
+                        "walls": [],
+                        "rooms": [
+                            {"ref": "1F:room:1", "names": ["玄関", "ホール"], "zoneKind": "non-habitable", "areaM2": 9.9, "bbox": [65.0, 65.0, 2665.0, 3575.0]},
+                            {"ref": "1F:room:2", "names": ["浴室"], "zoneKind": "bath", "areaM2": 6.6, "bbox": [65.0, 3705.0, 2665.0, 7215.0]},
+                            {"ref": "1F:room:3", "names": ["LDK"], "zoneKind": "habitable", "areaM2": 46.0, "bbox": [2795.0, 65.0, 9035.0, 7215.0]},
+                        ],
+                    },
+                    {
+                        "id": "2F",
+                        "kind": "floor",
+                        "elevationFlMm": 3475.0,
+                        "ceilingHeightMm": 2400.0,
+                        "bbox": [0.0, 0.0, 9100.0, 7280.0],
+                        "sourceFile": "2f.jww",
+                        "registration": {"offset": [0.0, 0.0], "method": "datum"},
+                        "columns": cols_2f,
+                        "stairs": [{"steps": 9, "pitchMm": 227.0, "widthMm": 720.0, "bbox": [2795.0, 2730.0, 3575.0, 4800.0]}],
+                        "walls": [
+                            {"a": [0.0, 5460.0], "b": [3640.0, 5460.0], "exterior": True},
+                            {"a": [3640.0, 5460.0], "b": [3640.0, 7280.0], "exterior": True},
+                            {"a": [3640.0, 1820.0], "b": [3640.0, 5460.0], "exterior": False},
+                        ],
+                        "rooms": [
+                            {"ref": "2F:room:1", "names": ["トイレ"], "zoneKind": "non-habitable", "areaM2": 1.66, "bbox": [65.0, 4615.0, 1755.0, 5395.0]},
+                            {"ref": "2F:room:2", "names": ["ホール"], "zoneKind": "stair", "areaM2": 4.97, "bbox": [1885.0, 2795.0, 3575.0, 5395.0]},
+                            {"ref": "2F:room:3", "names": ["洋室D"], "zoneKind": "habitable", "areaM2": 9.94, "bbox": [3705.0, 65.0, 5395.0, 5395.0], "polygon": [[3705.0, 65.0], [5395.0, 65.0], [5395.0, 5395.0], [3705.0, 5395.0]]},
+                            {"ref": "2F:room:4", "names": ["洋室A"], "zoneKind": "habitable", "areaM2": 26.5, "bbox": [3705.0, 5525.0, 9035.0, 7215.0]},
+                            {"ref": "2F:room:5", "names": ["主寝室"], "zoneKind": "habitable", "areaM2": 19.8, "bbox": [5525.0, 65.0, 9035.0, 5395.0]},
+                        ],
+                    },
+                ]
+            },
+        }
+        resp = run_plugin({
+            "schema": "sen-plugin-request/1",
+            "iteration": 1,
+            "sourceFile": "/tmp/col_first_roof_and_wall_test.jww",
+            "building": ir,
+            "params": {"preliminary": True, "preview": True, "mode": "heating"},
+        })
+        bza = resp["results"]["blockZukeAudit"]
+        self.assertEqual(bza["metrics"]["exterior_bleed_labels"], 0)
+        self.assertEqual(bza["metrics"]["merged_room_violations"], 0)
+        geom = resp["results"]["heating"]["hashiraRoomGeom"]
+        # 2F ホール must NOT bleed north of y=5460 onto the NW 1F lower roof (タラップ位置), nor east of x=3640 into 洋室D!
+        hall_bb = geom["2F:room:2"]["bbox"]
+        self.assertLessEqual(hall_bb[3], 5500.0)
+        self.assertLessEqual(hall_bb[2], 3680.0)
+
 
 if __name__ == "__main__":
     unittest.main()

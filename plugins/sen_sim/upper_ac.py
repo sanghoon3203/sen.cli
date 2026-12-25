@@ -336,8 +336,6 @@ def detect_upper_cooling_acs(
     aux_1f_cands: list[tuple[int, float, dict[str, Any]]] = []
 
     for tv in (building_ir.get("texts") or []):
-        if tv.get("onPaper") is False:
-            continue
         sf = os.path.basename(str(tv.get("sourceFile") or ""))
         # Never take placement coordinates from legend or site-plan or foundation sheets
         if any(k in sf for k in ("凡例", "配置", "基礎", "立面", "断面")):
@@ -351,24 +349,31 @@ def detect_upper_cooling_acs(
         # Reject bare 2-char "AC" (often outdoor unit symbols outside north wall)
         if up == "AC":
             continue
-        if not any(k in txt or k in up for k in ("冷房メイン", "冷房サブ", "冷房AC", "冷房用AC", "補助冷房", "エアコン予定", "エアコン取付", "エアコン位置", "2Fエアコン", "2階エアコン")):
+        if not any(k in txt or k in up for k in ("冷房メイン", "冷房サブ", "冷房AC", "冷房用AC", "補助冷房", "エアコン予定", "エアコン取付", "エアコン位置", "2Fエアコン", "2階エアコン", "エアコン室内機", "エアコン(室内機)")):
             continue
 
         at = tv.get("at") or []
         if len(at) < 2:
             continue
-        if s2_src and sf == s2_src:
-            st_id, off, st_bb = "2F", s2_off, bb_2f
-        elif (not s1_src) or (sf == s1_src):
-            st_id, off, st_bb = "1F", s1_off, bb_1f
-        else:
+        rx, ry = float(at[0]), float(at[1])
+        st_hits: list[tuple[float, str, tuple[float, float], list[float] | None]] = []
+        if story_1f is not None and (not s1_src or not sf or sf == s1_src):
+            p1 = (rx + float(s1_off[0]), ry + float(s1_off[1]))
+            d1 = _dist_pt_to_bbox(p1[0], p1[1], bb_1f) if bb_1f else 0.0
+            if d1 <= 2600.0:
+                st_hits.append((d1, "1F", p1, bb_1f))
+        if story_2f is not None and (not s2_src or not sf or sf == s2_src):
+            p2 = (rx + float(s2_off[0]), ry + float(s2_off[1]))
+            d2 = _dist_pt_to_bbox(p2[0], p2[1], bb_2f) if bb_2f else 0.0
+            if d2 <= 2600.0:
+                if s1_src and s2_src and s1_src != s2_src and sf == s2_src:
+                    st_hits = [(d2, "2F", p2, bb_2f)]
+                else:
+                    st_hits.append((d2, "2F", p2, bb_2f))
+        if not st_hits:
             continue
-        px = float(at[0]) + float(off[0])
-        py = float(at[1]) + float(off[1])
-        dist_out = _dist_pt_to_bbox(px, py, st_bb) if st_bb else 0.0
-        # Allow in-envelope (<= 650mm) or exterior leader-line note (<= 2600mm, lower priority)
-        if dist_out > 2600.0:
-            continue
+        st_hits.sort(key=lambda x: x[0])
+        dist_out, st_id, (px, py), st_bb = st_hits[0]
         in_env = dist_out <= 650.0
         clamped_pt = (
             max(st_bb[0] + 250.0, min(st_bb[2] - 250.0, px)),

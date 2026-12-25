@@ -1969,7 +1969,7 @@ def extract_block_plot(
             arch_walls.append((s, t))
 
     def _is_separate_bath(nm: str) -> bool:
-        return any(k in nm for k in ("浴室", "UB")) and ("脱衣" not in nm)
+        return any(k in nm for k in ("浴室", "UB")) and not any(w in nm for w in ("脱衣", "洗面", "UT", "ユーティリ"))
 
     living_pairs: list[tuple[str, float, tuple[int, int]]] = []
     seen_lp: set[tuple[int, int]] = set()
@@ -2381,7 +2381,7 @@ def extract_block_plot(
 
 
 def _zone_kind_of_name(name: str) -> str:
-    if any(k in name for k in ("浴室", "UB")):
+    if any(k in name for k in ("浴室", "UB")) and not any(w in name for w in ("脱衣", "洗面", "UT", "ユーティリ")):
         return "bath"
     if "階段" in name:
         return "stair"

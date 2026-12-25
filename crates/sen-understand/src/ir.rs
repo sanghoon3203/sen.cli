@@ -70,9 +70,16 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
         .map(|(_, b)| b)
         .unwrap_or([-210.0, -148.5, 210.0, 148.5]);
     let (pw, ph) = ((pbox[2] - pbox[0]) * 0.06, (pbox[3] - pbox[1]) * 0.06);
-    let p_frame = [pbox[0] - pw, pbox[1] - ph, pbox[2] + pw, pbox[3] + ph];
+    let mut frames: Vec<[f64; 4]> = vec![[pbox[0] - pw, pbox[1] - ph, pbox[2] + pw, pbox[3] + ph]];
+    // Include off-paper side-by-side multi-sheet plan/foundation views so all-in-one JWW files render crisp CAD linework
+    for v in &model.views {
+        if matches!(v.kind, "plan" | "foundation") && v.scale >= 10.0 && v.prims.len() >= 100 {
+            let pb = [v.bbox[0] / v.scale - 18.0, v.bbox[1] / v.scale - 18.0, v.bbox[2] / v.scale + 18.0, v.bbox[3] / v.scale + 18.0];
+            frames.push(pb);
+        }
+    }
     let in_frame = |px: f64, py: f64| -> bool {
-        px >= p_frame[0] && px <= p_frame[2] && py >= p_frame[1] && py <= p_frame[3]
+        frames.iter().any(|f| px >= f[0] && px <= f[2] && py >= f[1] && py <= f[3])
     };
 
     let best_plan = model
@@ -106,10 +113,34 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
         !(plan_scale >= 10.0 && s < 10.0)
     };
 
-    let mut lines: Vec<(f64, [f64; 4], u16, u8)> = Vec::new();
+    let mut lines: Vec<(f64, [f64; 4], u16, u8, &'static str)> = Vec::new();
     let mut foundation_lines: Vec<(f64, [f64; 4], u16, u8, String)> = Vec::new();
-    let mut arcs: Vec<[f64; 6]> = Vec::new();
-    let mut texts: Vec<(f64, f64, f64, f64, u16, String)> = Vec::new();
+    let mut arcs: Vec<([f64; 6], &'static str)> = Vec::new();
+    let mut texts: Vec<(f64, f64, f64, f64, u16, String, &'static str)> = Vec::new();
+
+    let mut role_map: std::collections::HashMap<(u8, u8), &'static str> = std::collections::HashMap::new();
+    for (vi, v) in model.views.iter().enumerate() {
+        if matches!(v.kind, "plan" | "foundation") {
+            if let Some(v_roles) = model.roles.get(vi) {
+                for lr in v_roles {
+                    role_map.entry((lr.group, lr.layer)).or_insert(lr.role);
+                }
+            }
+        }
+    }
+    let prim_role = |p: &Prim| -> &'static str {
+        if let Some(&r) = role_map.get(&(p.group, p.layer)) {
+            return r;
+        }
+        let g = p.group as usize;
+        let l = p.layer as usize;
+        if g < 16 && l < 16 {
+            if let Some(r) = understand::layers::role_of_name(doc.header.layer_name(g, l)) {
+                return r;
+            }
+        }
+        understand::layers::convention("plan", p.layer).unwrap_or("unknown")
+    };
 
     let fnd_groups: std::collections::HashSet<u8> = model
         .views
@@ -145,6 +176,7 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
         if !is_visible_prim(p) {
             continue;
         }
+        let rl = prim_role(p);
         let s = flat.scales[p.group as usize].max(1e-6);
         match &p.shape {
             Shape::Line { a, b } => {
@@ -156,14 +188,14 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
                 if len_mm < 0.05 {
                     continue;
                 }
-                lines.push((len_mm, [r1(ax), r1(ay), r1(bx), r1(by)], p.color, p.style));
+                lines.push((len_mm, [r1(ax), r1(ay), r1(bx), r1(by)], p.color, p.style, rl));
             }
             Shape::Dim { a, b, text, at, h } => {
                 let (ax, ay, bx, by) = (a[0] / s, a[1] / s, b[0] / s, b[1] / s);
                 if in_frame(ax, ay) || in_frame(bx, by) {
                     let len_mm = (bx - ax).hypot(by - ay);
                     if len_mm >= 0.05 {
-                        lines.push((len_mm, [r1(ax), r1(ay), r1(bx), r1(by)], p.color, p.style));
+                        lines.push((len_mm, [r1(ax), r1(ay), r1(bx), r1(by)], p.color, p.style, "dimension"));
                     }
                 }
                 let (tx, ty) = (at[0] / s, at[1] / s);
@@ -171,7 +203,7 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
                     let cleaned = clean_jww_ctrl(text);
                     if !cleaned.is_empty() && !cleaned.starts_with("Printer_") {
                         let ang = (by - ay).atan2(bx - ax).to_degrees();
-                        texts.push((r1(tx), r1(ty), r1((*h / s).clamp(1.0, 12.0)), r1(ang), p.color, cleaned));
+                        texts.push((r1(tx), r1(ty), r1((*h / s).clamp(1.0, 12.0)), r1(ang), p.color, cleaned, "dimension"));
                     }
                 }
             }
@@ -182,7 +214,7 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
                 }
                 if arcs.len() < 4000 {
                     let sw = if *full { std::f64::consts::TAU } else { *sweep };
-                    arcs.push([r1(cx), r1(cy), r1(rm), r3_rad(*start), r3_rad(sw), p.color as f64]);
+                    arcs.push(([r1(cx), r1(cy), r1(rm), r3_rad(*start), r3_rad(sw), p.color as f64], rl));
                 }
             }
             Shape::Solid { p: quad } => {
@@ -195,7 +227,7 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
                         let (ax, ay, bx, by) = (pa[0] / s, pa[1] / s, pb[0] / s, pb[1] / s);
                         let len_mm = (bx - ax).hypot(by - ay);
                         if len_mm >= 0.08 {
-                            lines.push((len_mm, [r1(ax), r1(ay), r1(bx), r1(by)], p.color, 1));
+                            lines.push((len_mm, [r1(ax), r1(ay), r1(bx), r1(by)], p.color, 1, rl));
                         }
                     }
                 }
@@ -225,24 +257,24 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
                 } else {
                     0.0
                 };
-                texts.push((r1(tx), r1(ty), r1((*h / s).clamp(1.0, 12.0)), r1(ang), p.color, cleaned));
+                texts.push((r1(tx), r1(ty), r1((*h / s).clamp(1.0, 12.0)), r1(ang), p.color, cleaned, rl));
             }
             Shape::Point { .. } => {}
         }
     }
 
-    if lines.len() > 18_000 {
+    if lines.len() > 28_000 {
         lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-        lines.truncate(18_000);
+        lines.truncate(28_000);
     }
-    if foundation_lines.len() > 5_000 {
+    if foundation_lines.len() > 8_000 {
         foundation_lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-        foundation_lines.truncate(5_000);
+        foundation_lines.truncate(8_000);
     }
 
     let lines_v: Vec<Value> = lines
         .into_iter()
-        .map(|(_, coords, col, sty)| {
+        .map(|(_, coords, col, sty, rl)| {
             Value::Arr(vec![
                 coords[0].into(),
                 coords[1].into(),
@@ -250,6 +282,7 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
                 coords[3].into(),
                 (col as usize).into(),
                 (sty as usize).into(),
+                rl.into(),
             ])
         })
         .collect();
@@ -269,7 +302,7 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
         .collect();
     let arcs_v: Vec<Value> = arcs
         .into_iter()
-        .map(|a| {
+        .map(|(a, rl)| {
             Value::Arr(vec![
                 a[0].into(),
                 a[1].into(),
@@ -277,13 +310,22 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
                 a[3].into(),
                 a[4].into(),
                 (a[5] as usize).into(),
+                rl.into(),
             ])
         })
         .collect();
     let texts_v: Vec<Value> = texts
         .into_iter()
-        .map(|(x, y, h, ang, col, txt)| {
-            Value::Arr(vec![x.into(), y.into(), h.into(), ang.into(), (col as usize).into(), txt.into()])
+        .map(|(x, y, h, ang, col, txt, rl)| {
+            Value::Arr(vec![
+                x.into(),
+                y.into(),
+                h.into(),
+                ang.into(),
+                (col as usize).into(),
+                txt.into(),
+                rl.into(),
+            ])
         })
         .collect();
 

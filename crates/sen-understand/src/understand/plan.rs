@@ -74,7 +74,7 @@ struct Seg { o: f64, t0: f64, t1: f64, prim: usize }
 struct Band { o0: f64, o1: f64, t0: f64, t1: f64, fa: usize, fb: usize }
 
 const NOT_WALL: &[&str] = &["window", "door", "openings", "column", "hatch", "dimension", "text", "aux", "aux-grid", "grid", "furniture", "equipment", "fill", "symbols", "insulation", "frame",
-    "grid-and-insulation", "added-insulation", "stair", "site", "roof", "mixed"];
+    "grid-and-insulation", "added-insulation", "stair", "site", "roof", "other", "mixed"];
 const WALLISH: &[&str] = &["wall", "wall-face", "wall-core", "exterior-layers", "structure"];
 const MIN_T: f64 = 60.0;
 const MAX_T: f64 = 450.0;
@@ -136,10 +136,10 @@ fn repeats(lv: &[Level]) -> Vec<(Vec<usize>, f64, f64, f64, f64, f64)> {   // pr
                 let last = chain.last().unwrap().0;
                 let d = lv[j].0 - last;
                 if d > 620.0 { break; }
-                if d >= 80.0 && (pitch == 0.0 || (d - pitch).abs() < 12.0) {
-                    if let Some(x) = lv[j].1.iter().find(|x| (x.0 - t0).abs() < 15.0 && (x.1 - t1).abs() < 15.0) { if pitch == 0.0 { pitch = d; } chain.push((lv[j].0, x.2)); }
+                if d >= 80.0 && (pitch == 0.0 || (d - pitch).abs() < 14.0) {
+                    if let Some(x) = lv[j].1.iter().find(|x| (x.0 - t0).abs() < 45.0 && (x.1 - t1).abs() < 45.0) { if pitch == 0.0 { pitch = d; } chain.push((lv[j].0, x.2)); }
                     else if pitch != 0.0 { break; }
-                } else if pitch != 0.0 && d > pitch + 12.0 { break; }
+                } else if pitch != 0.0 && d > pitch + 14.0 { break; }
                 j += 1;
             }
             if chain.len() >= 4 {
@@ -293,12 +293,51 @@ fn sizes_hint(r: &Raster, id: u32) -> usize { r.v.iter().filter(|&&c| c == id).c
 pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
     let role: HashMap<(u8, u8), &str> = roles.iter().map(|r| ((r.group, r.layer), r.role)).collect();
     let role_of = |p: &Prim| role.get(&(p.group, p.layer)).copied().unwrap_or("unknown");
-    let solid_line = |p: &Prim| matches!(p.shape, Shape::Line { .. }) && p.style <= 1;
+    let is_baqool_overlay = |p: &Prim| p.group == 13 || (p.group == 12 && p.layer == 13);
+    let solid_line = |p: &Prim| matches!(p.shape, Shape::Line { .. }) && p.style <= 1 && p.color != 9 && !is_baqool_overlay(p);
+
+    // STEP 1 (Column-First Skeleton): Extract structural `柱` (`105x105` / `120x120` `☒`) FIRST so lower-roof
+    // (`下屋`), porch eaves, and detached legend boxes outside the 4-quadrant column envelope are rejected up front.
+    let pre_columns = extract_columns(flat, v, v.bbox);
+    let clustered_cols: Vec<P> = pre_columns
+        .iter()
+        .map(|c| c.at)
+        .filter(|&p| {
+            pre_columns
+                .iter()
+                .filter(|o| {
+                    let d = dist(p, o.at);
+                    d > 10.0 && d <= 4600.0
+                })
+                .count()
+                >= 2
+        })
+        .collect();
+    let has_col_envelope = v.kind == "plan" && clustered_cols.len() >= 20;
+    let in_col_hull = |pt: P, pad: f64| -> bool {
+        if !has_col_envelope {
+            return true;
+        }
+        let nw = clustered_cols.iter().any(|c| c[0] <= pt[0] + pad && c[1] >= pt[1] - pad);
+        let ne = clustered_cols.iter().any(|c| c[0] >= pt[0] - pad && c[1] >= pt[1] - pad);
+        let sw = clustered_cols.iter().any(|c| c[0] <= pt[0] + pad && c[1] <= pt[1] + pad);
+        let se = clustered_cols.iter().any(|c| c[0] >= pt[0] - pad && c[1] <= pt[1] + pad);
+        nw && ne && sw && se
+    };
+
     let all: Vec<usize> = v.prims.iter().copied().filter(|&i| solid_line(&flat.prims[i]) && !NOT_WALL.contains(&role_of(&flat.prims[i]))).collect();
-    // layer names can be wrong (a layer named for text that holds the walls): every solid line but patterns and annotations
-    let lines: Vec<usize> = v.prims.iter().copied().filter(|&i| solid_line(&flat.prims[i]) && !["hatch", "insulation", "added-insulation", "dimension", "aux", "aux-grid", "grid", "fill", "frame"].contains(&role_of(&flat.prims[i]))).collect();
+    // layer names can be wrong (a layer named for text or openings that holds the walls): every non-aux solid line except hatches/dims/annotations
+    let lines: Vec<usize> = v.prims.iter().copied().filter(|&i| solid_line(&flat.prims[i]) && !["hatch", "insulation", "added-insulation", "dimension", "aux", "grid", "fill", "frame", "roof"].contains(&role_of(&flat.prims[i]))).collect();
     let wallish: Vec<usize> = all.iter().copied().filter(|&i| WALLISH.contains(&role_of(&flat.prims[i]))).collect();
     let perimeter = 2.0 * ((v.bbox[2] - v.bbox[0]) + (v.bbox[3] - v.bbox[1]));
+
+    // Dedicated staircase primitives (`0:B 階段` + companion same-scale stair layers, which `NOT_WALL` excludes from `all`!)
+    let dedicated_stair_lines: Vec<usize> = v
+        .prims
+        .iter()
+        .copied()
+        .filter(|&i| solid_line(&flat.prims[i]) && role_of(&flat.prims[i]) == "stair")
+        .collect();
 
     let find = |lines: &[usize]| -> (Vec<f64>, Vec<Vec<Band>>, Vec<Stair>) {
         let dirs = directions(flat, lines);
@@ -340,6 +379,22 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         else if length(&any.1) > length(&found.1) * 2.0 { ("all-lines", any) } else { (basis, found) }
     } else { (basis, found) };
     let (dirs, per, mut stairs) = found;
+    if !dedicated_stair_lines.is_empty() {
+        let mut st_from_layer = Vec::new();
+        for &deg in &[0.0f64, 90.0f64] {
+            let f = Frame::of(deg);
+            let lv = levels(&segs(flat, &dedicated_stair_lines, deg, f, 200.0));
+            for (prims, pitch, t0, t1, oa, ob) in repeats(&lv) {
+                if (150.0..=330.0).contains(&pitch) && (540.0..=2000.0).contains(&(t1 - t0)) {
+                    let b = super::prim::bbox([f.from(t0, oa), f.from(t1, oa), f.from(t1, ob), f.from(t0, ob)]).unwrap();
+                    st_from_layer.push(Stair { steps: prims.len(), pitch, width: t1 - t0, bbox: b, lines: prims });
+                }
+            }
+        }
+        if !st_from_layer.is_empty() {
+            stairs = st_from_layer;
+        }
+    }
     if stairs.is_empty() && !geo_stairs.is_empty() {
         stairs = geo_stairs;
     }
@@ -381,7 +436,44 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         w.a = f.from(w.t0, oc); w.b = f.from(w.t1, oc); w.thickness = w.o1 - w.o0;
         w.faces.sort_unstable(); w.faces.dedup();
         let named = w.faces.iter().filter(|&&i| WALLISH.contains(&role_of(&flat.prims[i]))).count() as f64 / w.faces.len().max(1) as f64;
-        w.confidence = ((0.55 + 0.3 * named + if (w.t1 - w.t0) >= 4.0 * w.thickness { 0.1 } else { 0.0 }) * 100.0).round() / 100.0;
+        w.confidence = ((0.55 + 0.3 * named + if (w.t1 - w.t0) >= 4.0 * w.thickness { 0.1 } else { 0.0 }) * 100.0).round() / 10000.0 * 100.0;
+    }
+    // Strip 1F lower-roof (`下屋`), porch roof, and exterior table bands lying outside the 4-quadrant structural `柱` hull
+    if has_col_envelope {
+        let filtered_count = walls
+            .iter()
+            .filter(|w| {
+                let mid = [(w.a[0] + w.b[0]) * 0.5, (w.a[1] + w.b[1]) * 0.5];
+                in_col_hull(mid, 380.0) || in_col_hull(w.a, 320.0) || in_col_hull(w.b, 320.0)
+            })
+            .count();
+        if filtered_count >= 8 {
+            // Only rebuild without gaps if walls changed; rebuild gaps cleanly after filtering
+            if filtered_count < walls.len() {
+                walls.retain(|w| {
+                    let mid = [(w.a[0] + w.b[0]) * 0.5, (w.a[1] + w.b[1]) * 0.5];
+                    in_col_hull(mid, 380.0) || in_col_hull(w.a, 320.0) || in_col_hull(w.b, 320.0)
+                });
+                gaps.clear();
+                for d in 0..frames.len() {
+                    let mut idx_d: Vec<usize> = (0..walls.len()).filter(|&wi| walls[wi].dir == d).collect();
+                    idx_d.sort_by(|&ia, &ib| {
+                        ((walls[ia].o0 + walls[ia].o1) * 0.5)
+                            .total_cmp(&((walls[ib].o0 + walls[ib].o1) * 0.5))
+                            .then(walls[ia].t0.total_cmp(&walls[ib].t0))
+                    });
+                    for pair in idx_d.windows(2) {
+                        let (wa, wb) = (pair[0], pair[1]);
+                        if ((walls[wa].o0 + walls[wa].o1) - (walls[wb].o0 + walls[wb].o1)).abs() * 0.5 <= 40.0 {
+                            let g = walls[wb].t0 - walls[wa].t1;
+                            if (MIN_GAP..=MAX_GAP).contains(&g) {
+                                gaps.push((d, walls[wa].o0.min(walls[wb].o0), walls[wa].o1.max(walls[wb].o1), walls[wa].t1, walls[wb].t0, wa, wb));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     // a wall that stops short of a crossing wall: the stretch between is an opening when something is drawn in it
     let rect_in = |w: &Wall, f: Frame| -> (f64, f64, f64, f64) {
@@ -492,7 +584,7 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         for &i in &v.prims {
             let p = &flat.prims[i];
             let Shape::Line { a, b } = &p.shape else { continue };
-            if p.style > 1 || dist(*a, *b) < 150.0 { continue; }
+            if p.style > 1 || p.color == 9 || is_baqool_overlay(p) || dist(*a, *b) < 150.0 { continue; }
             let rl = role_of(p);
             if face_layers.contains(&(p.group, p.layer)) || WALLISH.contains(&rl) || ["window", "door", "openings"].contains(&rl) {
                 ras.line(*a, *b);
@@ -550,15 +642,19 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         (r_of, rs, ls, out_cnt, a_txts)
     };
     let (mut room_of, mut rooms, mut loose, mut outside, mut area_texts) = collect_rooms(&ras, &sizes, &boxes);
-    // Fallback single-line raster pass when hidden-finish plans (`0:3 仕上げ` state=0) yielded 0 rooms
-    if rooms.is_empty() && !wallish.is_empty() {
+    // Fallback raster pass when room labels leaked outside (`outside > rooms.len()`) because walls or jamb closures
+    // were drawn on layers tagged as `"openings"` (`建具`), `"column"`, `"aux-grid"`, or `"unknown"`.
+    if (rooms.is_empty() && !wallish.is_empty()) || (v.kind == "plan" && outside > rooms.len() && outside >= 3) {
         let mut ras2 = Raster { x0: v.bbox[0] - pad, y0: v.bbox[1] - pad, cell, w: (bw / cell).ceil() as usize + 1, h: (bh / cell).ceil() as usize + 1, v: Vec::new() };
         ras2.v = vec![0; ras2.w * ras2.h];
+        for w in &walls { let e = w.thickness * 0.6 + cell; ras2.fill_rect(frames[w.dir], w.t0 - e, w.t1 + e, w.o0 - cell * 0.5, w.o1 + cell * 0.5); }
+        for o in &openings { ras2.fill_rect(frames[o.dir], o.t0 - cell, o.t1 + cell, o.o0, o.o1); }
         for &i in &v.prims {
             let p = &flat.prims[i];
             let rl = role_of(p);
             match &p.shape {
-                Shape::Line { a, b } if p.style <= 1 && dist(*a, *b) >= 150.0 && (WALLISH.contains(&rl) || ["window", "door", "openings", "column"].contains(&rl)) => {
+                Shape::Line { a, b } if p.style <= 1 && p.color != 9 && !is_baqool_overlay(p) && dist(*a, *b) >= 120.0
+                    && !["hatch", "insulation", "added-insulation", "dimension", "aux", "grid", "fill", "frame", "furniture", "equipment", "text"].contains(&rl) => {
                     ras2.line(*a, *b);
                 }
                 Shape::Solid { p: q } if rl == "column" => {
@@ -574,12 +670,68 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
             if r != WALL { let b = &mut bx2[r as usize]; b[0] = b[0].min(x); b[1] = b[1].min(y); b[2] = b[2].max(x); b[3] = b[3].max(y); }
         } }
         let (r_of2, rs2, ls2, out2, at2) = collect_rooms(&ras2, &sz2, &bx2);
-        if !rs2.is_empty() {
+        if rs2.len() > rooms.len() {
             ras = ras2; sizes = sz2; boxes = bx2;
             room_of = r_of2; rooms = rs2; loose = ls2; outside = out2; area_texts = at2;
         }
     }
     for (r, a) in area_texts { if let Some(&k) = room_of.get(&r) { let room = &mut rooms[k]; room.label_area = Some(room.label_area.unwrap_or(0.0) + a); } }
+    // Recover enclosed kitchen bays separated by counter/archway lines AFTER `ras` vs `ras2` selection
+    // (so synthetic `"キッチン"` counts never trigger the `ras2` fallback on clean Pass-1 plans!).
+    if v.kind == "plan" {
+        let mut kitchen_cues: HashMap<u32, Vec<String>> = HashMap::new();
+        for &i in &v.prims {
+            let Shape::Text { at, end, text, .. } = &flat.prims[i].shape else { continue };
+            let mid = [(at[0] + end[0]) / 2.0, (at[1] + end[1]) / 2.0];
+            if let Some(r) = ras.region(mid).or_else(|| ras.region(*at)) {
+                if r != 0 && !room_of.contains_key(&r) {
+                    for kw in ["ガスコンロ", "IHヒータ", "IHクッキング", "レンジフード", "食器棚", "冷蔵庫", "カップボード", "システムキッチン"] {
+                        if text.contains(kw) {
+                            let ent = kitchen_cues.entry(r).or_default();
+                            if !ent.iter().any(|s| s == kw) { ent.push(kw.to_string()); }
+                        }
+                    }
+                }
+            }
+        }
+        let has_ldk_on_plan = rooms.iter().any(|rm| {
+            rm.names.iter().any(|n| {
+                let compact: String = n.chars().filter(|&ch| !matches!(ch, '・' | '･' | '.' | ' ' | '　')).collect();
+                compact.contains("LDK") || compact.contains("ＬＤＫ") || n.contains("リビング") || n.contains("キッチン")
+            })
+        });
+        let rec_k_name = if has_ldk_on_plan { "LDK" } else { "キッチン" };
+        let mut k_regs: Vec<(u32, Vec<String>)> = kitchen_cues.into_iter().collect();
+        k_regs.sort_by_key(|(r, _)| *r);
+        for (r, cues) in k_regs {
+            if room_of.contains_key(&r) { continue; }
+            let has_cooktop = cues.iter().any(|c| matches!(c.as_str(), "ガスコンロ" | "IHヒータ" | "IHクッキング" | "システムキッチン"));
+            if cues.len() < 2 && !has_cooktop { continue; }
+            let area_m2 = sizes[r as usize] as f64 * ras.cell * ras.cell / 1.0e6;
+            if !(3.0..=26.0).contains(&area_m2) { continue; }
+            let b = boxes[r as usize];
+            let bbox = [
+                ras.x0 + b[0] as f64 * ras.cell,
+                ras.y0 + b[1] as f64 * ras.cell,
+                ras.x0 + (b[2] + 1) as f64 * ras.cell,
+                ras.y0 + (b[3] + 1) as f64 * ras.cell,
+            ];
+            let c = [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5];
+            if has_col_envelope && !in_col_hull(c, 340.0) { continue; }
+            room_of.insert(r, rooms.len());
+            rooms.push(Room {
+                names: vec![rec_k_name.to_string()],
+                zone_kind: "habitable",
+                labels: Vec::new(),
+                area: area_m2,
+                label_area: None,
+                bbox,
+                polygon: ras.outline(r, b),
+                openings: Vec::new(),
+                neighbours: Vec::new(),
+            });
+        }
+    }
     if v.kind == "foundation" {
         let mut auto_idx = 0usize;
         for (r_id, &cnt) in sizes.iter().enumerate().skip(1) {
@@ -605,6 +757,56 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         }
     }
     for r in &mut rooms { r.zone_kind = super::view::classify_room_zone(&r.names); }
+    // Remove detached finish-schedule / legend table cells (e.g. `['階 段']` table box 3m outside the house in all-in-one JWW sheets)
+    // and mark any room outside the 4-quadrant structural `柱` hull without a habitable label as exterior.
+    if v.kind == "plan" && rooms.len() >= 4 {
+        let mut core_bb: Option<B> = None;
+        for r in &rooms {
+            if matches!(r.zone_kind, "habitable" | "bath") || r.area >= 3.0 {
+                core_bb = Some(match core_bb {
+                    Some(cb) => super::prim::union(cb, r.bbox),
+                    None => r.bbox,
+                });
+            }
+        }
+        if let Some(mut cb) = core_bb {
+            for _ in 0..6 {
+                let mut grew = false;
+                for r in &rooms {
+                    if r.area >= 1.2 && super::prim::box_gap(cb, r.bbox) <= 1000.0 {
+                        let u = super::prim::union(cb, r.bbox);
+                        if u != cb {
+                            cb = u;
+                            grew = true;
+                        }
+                    }
+                }
+                if !grew { break; }
+            }
+            rooms.retain(|r| !(r.area < 2.4 && r.zone_kind != "bath" && super::prim::box_gap(cb, r.bbox) > 1500.0));
+            room_of.retain(|_, idx| *idx < rooms.len());
+        }
+        if has_col_envelope {
+            for r in &mut rooms {
+                let c = [(r.bbox[0] + r.bbox[2]) * 0.5, (r.bbox[1] + r.bbox[3]) * 0.5];
+                if !in_col_hull(c, 340.0) && !matches!(r.zone_kind, "habitable" | "bath") {
+                    r.zone_kind = "exterior";
+                }
+            }
+        }
+    }
+    // Rebuild `room_of` cleanly if `rooms.retain` removed a schedule cell
+    if room_of.values().any(|&idx| idx >= rooms.len()) || room_of.len() != rooms.len() {
+        room_of.clear();
+        for (ri, r) in rooms.iter().enumerate() {
+            let c = [(r.bbox[0] + r.bbox[2]) * 0.5, (r.bbox[1] + r.bbox[3]) * 0.5];
+            if let Some(reg_id) = ras.region(c) {
+                if reg_id != 0 {
+                    room_of.insert(reg_id, ri);
+                }
+            }
+        }
+    }
 
     // relations: which rooms an opening joins, which walls face the outside
     let side = |f: Frame, t: f64, o: f64| ras.region(f.from(t, o));
@@ -758,13 +960,13 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
 
     // grid lines & Japanese residential module inference (`通り芯`, 910/1000mm)
     let walls_box = super::prim::bbox(walls.iter().flat_map(|w| [w.a, w.b])).unwrap_or(v.bbox);
-    // Keep interior stairs inside walls_box (+300 mm), preferring >=5-step interior flights over porch steps
+    // Keep interior stairs inside walls_box (+300 mm) and inside 4-quadrant `柱` hull, preferring >=5-step interior flights over porch steps
     if !stairs.is_empty() {
         let wb_pad = [walls_box[0] - 300.0, walls_box[1] - 300.0, walls_box[2] + 300.0, walls_box[3] + 300.0];
         stairs.retain(|st| {
             let cx = (st.bbox[0] + st.bbox[2]) * 0.5;
             let cy = (st.bbox[1] + st.bbox[3]) * 0.5;
-            cx >= wb_pad[0] && cx <= wb_pad[2] && cy >= wb_pad[1] && cy <= wb_pad[3]
+            cx >= wb_pad[0] && cx <= wb_pad[2] && cy >= wb_pad[1] && cy <= wb_pad[3] && in_col_hull([cx, cy], 320.0)
         });
         if stairs.iter().any(|st| st.steps >= 5) {
             stairs.retain(|st| st.steps >= 5);
@@ -776,14 +978,32 @@ pub fn plan(flat: &Flat, v: &View, roles: &[LayerRole]) -> Plan {
         for &i in &v.prims {
             let Shape::Text { at, end, text, .. } = &flat.prims[i].shape else { continue };
             let t = text.trim();
-            if t == "UP" || t == "ＵＰ" {
+            if matches!(t, "UP" | "ＵＰ" | "DN" | "ＤＮ") {
                 let pt = [(at[0] + end[0]) * 0.5, (at[1] + end[1]) * 0.5];
-                if wb_in[0] <= pt[0] && pt[0] <= wb_in[2] && wb_in[1] <= pt[1] && pt[1] <= wb_in[3] {
+                if wb_in[0] <= pt[0] && pt[0] <= wb_in[2] && wb_in[1] <= pt[1] && pt[1] <= wb_in[3] && in_col_hull(pt, 220.0) {
+                    // Pick a conservative 910x910 landing box centered at UP/DN, extending 910mm only in a direction that stays strictly inside the column hull!
+                    let cand_boxes = [
+                        [pt[0] - 455.0, pt[1] - 455.0, pt[0] + 455.0, pt[1] + 910.0],
+                        [pt[0] - 455.0, pt[1] - 910.0, pt[0] + 455.0, pt[1] + 455.0],
+                        [pt[0] - 455.0, pt[1] - 455.0, pt[0] + 910.0, pt[1] + 455.0],
+                        [pt[0] - 910.0, pt[1] - 455.0, pt[0] + 455.0, pt[1] + 455.0],
+                    ];
+                    let chosen_bb = cand_boxes
+                        .into_iter()
+                        .find(|bb| {
+                            in_col_hull([bb[0] + 120.0, bb[1] + 120.0], 180.0)
+                                && in_col_hull([bb[2] - 120.0, bb[3] - 120.0], 180.0)
+                                && bb[0] >= walls_box[0] - 80.0
+                                && bb[2] <= walls_box[2] + 80.0
+                                && bb[1] >= walls_box[1] - 80.0
+                                && bb[3] <= walls_box[3] + 80.0
+                        })
+                        .unwrap_or([pt[0] - 420.0, pt[1] - 420.0, pt[0] + 420.0, pt[1] + 420.0]);
                     stairs.push(Stair {
-                        steps: 14,
+                        steps: 10,
                         pitch: 220.0,
                         width: 910.0,
-                        bbox: [pt[0] - 455.0, pt[1] - 455.0, pt[0] + 455.0, pt[1] + 1365.0],
+                        bbox: chosen_bb,
                         lines: Vec::new(),
                     });
                     break;

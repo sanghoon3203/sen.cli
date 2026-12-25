@@ -1,59 +1,108 @@
-"""Official BAQOOL `SIM結果.pdf` Vector-Overlay & `室温確認` Report Generator.
+"""Official BAQOOL Monoline-Bold Architectural Vector `SIM結果.pdf` Generator.
 
-Generates A3 Landscape PDF reports (`2976 x 2105` px @ 180 DPI via Pillow + NFC-normalized
-CJK font discovery, or pure-Python `%PDF-1.4` fallback) following the official BAQOOL
-`シミュレーション結果` drawing standard:
-- Page 1: White A3 architectural sheet (`シミュレーション結果`), zoomed floor viewports with
-          real JWW/JWC CAD vector linework (`cadBackdrops`) when provided, floor-colored circled
-          room markers (`B`=red, `1F`=blue, `2F`=green), red-framed heat-source badge (`赤枠=熱源室`),
-          7-vertex filled block airflow arrows (`warm`=red, `cool/return/supply`=blue,
-          `underfloor`=green, `exhaust`=black) with `m3` labels, BAQOOL condition/load summary,
-          blue-framed disclaimer box, and red-framed `【考察と注意事項】` box.
-- Page 2: Crisp white architectural engineering appendix: Envelope `UA` / `etaAC` / Grade,
-          Individual Sash U-value Audit, `室温確認` Winter + Summer 2.5D table, and
-          `床ガラリ` Option A/B/C vs Near-Door comparison.
+Combines clean Apple-HIG dual-season structure (`unslop` layout & 4px grid discipline,
+adapted from Damir Sokolovsky @heydamir, CC BY 4.0) with high-visibility **Monoline Bold**
+architectural drafting treatment (`2.2px–2.6px` crisp dark-ink `#18202C` monoline strokes,
+`100%` opaque `#FFFFFF` knock-out fills with white halos, bold solid index blocks, bold
+monoline block arrows, and **all 15 Official BAQOOL Plot Legend Symbols (`BAQOOL 標準凡例`)**
+rendered both directly on the floorplans and in a dedicated Official BAQOOL Visual Legend Box).
 
-Also provides `render_baqool_spec_pdf(...)` for rendering BAQOOL `house_spec.json` +
-`sim_result.json` cases directly in the official A3 `SIM結果.pdf` layout.
+3-Page A3 Landscape (`420mm × 297mm`, pure zero-dependency `%PDF-1.5` vector output):
+- Page 1: `設計・検算用 詳細SIM結果・BAQOOL標準凡例図`
+    1F / 2F / 床下 panels with bold `柱芯` block borders, in-plan authentic BAQOOL equipment
+    symbols (`YV-15079`, `YV-7560`, `リタン600角`, `床下点検口600角`, `ふかし壁`, `排気グリル[○○]`,
+    `給気口150Φ×2`, `パイプファン⊕`, `床下AC`, `冷房AC`, `基礎人通口☒`, `FP板`, `床下ダクト経路`),
+    Monoline-Bold Dual-Season `RoomThermalCard` (`暖 XX.X°C │ 冷 XX.X°C`), and the complete
+    **15-Item Official BAQOOL Visual Legend (`BAQOOL 標準凡例`)** with live counts.
+- Page 2: `季節別 室温・空気循環シミュレーション比較 (冬季暖房 vs 夏季冷房)`
+    Top band = `冬季暖房モード (床下暖房AC稼働)` | Bottom band = `夏季冷房モード (上部冷房AC稼働)`
+    with separate warm vs cool calibrated scales + 4 Monoline-Bold numeric KPI cards.
+- Page 3: `技術検算・室温確認表・BAQOOL器具集計・開口風量リスト`
 """
 from __future__ import annotations
 
+from collections import defaultdict
 import math
 import os
-import unicodedata
 from pathlib import Path
+import re
 from typing import Any
+import unicodedata
+import zlib
 
+from .equipment_symbols import extract_equipment_and_proposal
 from .physics import BuildingModel
 
 A3_W_MM = 420.0
 A3_H_MM = 297.0
 DPI = 180.0
-PAGE_W = int(round(A3_W_MM / 25.4 * DPI))  # 2976
-PAGE_H = int(round(A3_H_MM / 25.4 * DPI))  # 2105
+PAGE_W = int(round(A3_W_MM / 25.4 * DPI))  # 2976 logical px
+PAGE_H = int(round(A3_H_MM / 25.4 * DPI))  # 2105 logical px
+PDF_W_PT = A3_W_MM * 72.0 / 25.4           # 1190.5512 pt
+PDF_H_PT = A3_H_MM * 72.0 / 25.4           # 841.8898 pt
+PX_TO_PT = PDF_W_PT / float(PAGE_W)        # 0.4000508 pt per logical px
 
 DISCLAIMER_LINES = [
-    "※このシミュレーション結果は、",
-    "　「BAQOOL」システムを事前に",
-    "　検証するためのものであり、",
-    "　数値を保証するものではありません。",
+    "※本シートは「BAQOOL」システムの温熱・換気計画を事前検証する技術資料であり、実測値を保証するものではありません。",
+    "※暖房時は床下エアコン稼働（自然対流＋第3種換気）、冷房時は上部エアコン稼働時の定常バランス室温を示します。",
 ]
 
+# Monoline-Bold Architectural Tokens (High-Contrast Ink + Official BAQOOL Equipment Colors)
+INK_TOKENS: dict[str, tuple[int, int, int]] = {
+    "page_bg": (241, 244, 249),       # crisp drafting board tint
+    "surface": (255, 255, 255),       # 100% opaque knock-out white
+    "raised": (228, 234, 242),        # bold header fill
+    "raised_warm": (254, 238, 234),   # winter header tint
+    "raised_cool": (232, 242, 254),   # summer header tint
+    "mono_ink": (24, 32, 44),         # #18202C primary monoline bold border ink
+    "mono_sub": (71, 85, 105),        # #475569 inner monoline divider
+    "mono_grid": (176, 187, 202),     # table cell gridline
+    "text_primary": (15, 23, 42),     # #0F172A deep architectural black
+    "text_secondary": (51, 65, 85),   # #334155
+    "text_muted": (92, 104, 122),     # #5C687A
+    # Official BAQOOL Plot Symbol Colors
+    "bq_red": (217, 30, 24),          # #D91E18 official BAQOOL red
+    "bq_blue": (13, 86, 200),         # #0D56C8 official BAQOOL blue
+    "bq_green": (14, 138, 62),        # #0E8A3E official BAQOOL green
+    "bq_teal": (2, 132, 199),         # #0284C7 FP板 / 床下ダクト
+    "warning": (204, 24, 24),         # alert crimson
+}
+
+# Complete 15-Item Official BAQOOL Plot Legend Catalog (exact symbols from official BAQOOL drawings)
+OFFICIAL_BAQOOL_LEGEND: list[tuple[str, str, str]] = [
+    ("yv15079", "床ガラリ YV-15079", "主居室用 大風量床吹出"),
+    ("yv7560", "床ガラリ YV-7560", "小室・水回り用 床吹出"),
+    ("return600", "リタンガラリ 600角", "実開口面積1800cm²基準"),
+    ("hatch600", "床下点検口 600角", "床下AC前面メンテナンス用"),
+    ("inter_open", "室間開口 W750×H50", "建具上部通気またはドア開放"),
+    ("fukashi", "ふかし壁 (内法60/105)", "1F床下→2F暖気上昇ダクト"),
+    ("exhaust_vb", "排気グリル VB-GE150P", "150Φ×2 保温t25mm巻"),
+    ("ceil_grille", "天井通気ガラリ 60×910", "FD付 階間通気用"),
+    ("uf_ac", "床下暖房用エアコン", "定格暖房6.0kW以上・寒冷地用"),
+    ("cool_ac", "冷房メイン用エアコン", "定格冷房2.8kW以上・上部設置"),
+    ("supply_150", "給気口 150Φ×2", "外気導入 保温t25mm巻"),
+    ("pipe_fan", "高気密パイプファン", "24h局所排気(三菱とじピタ等)"),
+    ("uf_duct", "(仮)床下ダクト経路", "給気口→給気室 導入経路"),
+    ("fp_board", "FP板 t=100mm", "①給気室 気密断熱囲い"),
+    ("jintsuko", "基礎開口希望部(人通口)", "土間天端〜基礎天端まで全開"),
+]
+
+# Backward-compatibility exports
 COLORS: dict[str, tuple[int, int, int]] = {
-    "black": (20, 20, 22),
-    "red": (209, 20, 20),
-    "blue": (10, 77, 204),
-    "green": (0, 166, 31),
-    "gray": (95, 102, 114),
-    "slate": (46, 62, 86),
-    "white": (255, 255, 255),
+    "black": INK_TOKENS["text_primary"],
+    "red": INK_TOKENS["bq_red"],
+    "blue": INK_TOKENS["bq_blue"],
+    "green": INK_TOKENS["bq_green"],
+    "gray": INK_TOKENS["text_muted"],
+    "slate": INK_TOKENS["text_secondary"],
+    "white": INK_TOKENS["surface"],
 }
 
 ARROW_FILL_COLORS: dict[str, tuple[int, int, int]] = {
-    "red": (245, 12, 12),
-    "blue": (36, 68, 250),
-    "green": (0, 184, 0),
-    "black": (34, 34, 38),
+    "red": (224, 34, 28),
+    "blue": (24, 94, 216),
+    "green": (16, 148, 66),
+    "black": (30, 36, 46),
 }
 
 FLOW_KIND_COLOR = {
@@ -66,28 +115,27 @@ FLOW_KIND_COLOR = {
 }
 
 FLOOR_MARKER_RGB: dict[str, tuple[int, int, int]] = {
-    "B": COLORS["red"],
-    "FND": COLORS["red"],
-    "1F": COLORS["blue"],
-    "2F": COLORS["green"],
-    "3F": (132, 42, 178),
+    "B": INK_TOKENS["bq_red"],
+    "FND": INK_TOKENS["bq_red"],
+    "1F": INK_TOKENS["bq_blue"],
+    "2F": INK_TOKENS["bq_green"],
+    "3F": (109, 40, 217),
 }
 
-# Softened architectural Jw_cad pen palette for CAD background linework
 JWW_CAD_RGB: dict[int, tuple[int, int, int]] = {
-    1: (125, 175, 195),   # cyan/grid
-    2: (72, 78, 86),      # primary architectural lines
-    3: (100, 165, 115),   # green
-    4: (165, 152, 92),    # ochre
-    5: (172, 110, 172),   # magenta
-    6: (105, 132, 205),   # blue
-    7: (150, 154, 160),   # light gray
-    8: (205, 108, 108),   # red
-    101: (72, 78, 86),
-    102: (205, 108, 108),
-    103: (100, 165, 115),
-    104: (105, 132, 205),
-    117: (95, 168, 112),
+    1: (135, 175, 195),
+    2: (84, 92, 102),
+    3: (108, 162, 120),
+    4: (162, 150, 98),
+    5: (168, 116, 168),
+    6: (112, 136, 198),
+    7: (156, 162, 170),
+    8: (196, 114, 114),
+    101: (84, 92, 102),
+    102: (196, 114, 114),
+    103: (108, 162, 120),
+    104: (112, 136, 198),
+    117: (104, 166, 118),
 }
 
 _FONT_DIRS = [
@@ -126,6 +174,21 @@ _PREFERRED_BOLD = [
 ] + _PREFERRED_REGULAR
 
 _FONT_PATH_CACHE: dict[bool, str | None] = {}
+
+_WINANSI_DIRECT = {
+    "\u00b0": 0xB0,  # °
+    "\u00b1": 0xB1,  # ±
+    "\u00b2": 0xB2,  # ²
+    "\u00b3": 0xB3,  # ³
+    "\u00d7": 0xD7,  # ×
+}
+
+_NOISY_CAD_TEXT_RE = re.compile(
+    r"(?:^[-+]?\d[\d,.\s]*(?:mm|寸|帖|坪)?$"
+    r"|^(?:Q[A-Z]{2,3}|SX[A-Z]{0,2}|W-?\d{1,2}|FL[+-=]|GL[+-=]|CH[+-=]|H=\d|W=\d)"
+    r"|上端|下端|下がり壁|腰壁|手摺壁|非耐力壁|耐力壁|通気用|定格|メーカー|ワイヤード|※|注意|仕様|担当|平面.*図|S=1/)",
+    re.IGNORECASE,
+)
 
 
 def _discover_font_path(bold: bool = False) -> str | None:
@@ -172,7 +235,13 @@ def _find_font(size: int, bold: bool = False):
 def _safe_text(text: str) -> str:
     return (
         str(text)
+        .replace("★", "")
+        .replace("●", "")
+        .replace("–", "〜")
+        .replace("—", " - ")
+        .replace("℃", "°C")
         .replace("㎡", "m²")
+        .replace("㎥", "m³")
         .replace("✕", "×")
         .replace("·", "・")
     )
@@ -183,16 +252,50 @@ def _text_size(draw, text: str, font) -> tuple[int, int]:
     return (max(1, bb[2] - bb[0]), max(1, bb[3] - bb[1]))
 
 
-def _temp_tint(t_c: float, t_min: float, t_max: float) -> tuple[int, int, int]:
+def _rot_rect_mm(cx: float, cy: float, w_mm: float, d_mm: float, angle_deg: float = 0.0) -> list[tuple[float, float]]:
+    ang = math.radians(angle_deg)
+    ca, sa = math.cos(ang), math.sin(ang)
+    hw, hd = w_mm * 0.5, d_mm * 0.5
+    return [
+        (cx + x * ca - y * sa, cy + x * sa + y * ca)
+        for x, y in ((-hw, -hd), (hw, -hd), (hw, hd), (-hw, hd))
+    ]
+
+
+def _winter_temp_tint(t_c: float, t_min: float = 16.0, t_max: float = 26.0) -> tuple[int, int, int]:
     if t_max <= t_min:
-        return (220, 236, 248)
+        return (242, 236, 226)
     u = max(0.0, min(1.0, (t_c - t_min) / (t_max - t_min)))
     stops = [
-        (0.00, (120, 172, 238)),
-        (0.35, (152, 218, 232)),
-        (0.60, (186, 235, 192)),
-        (0.82, (250, 220, 148)),
-        (1.00, (242, 152, 134)),
+        (0.00, (182, 206, 238)),
+        (0.35, (210, 232, 222)),
+        (0.58, (250, 236, 198)),
+        (0.80, (248, 208, 166)),
+        (1.00, (240, 170, 148)),
+    ]
+    for k in range(len(stops) - 1):
+        u0, c0 = stops[k]
+        u1, c1 = stops[k + 1]
+        if u <= u1:
+            f = (u - u0) / max(u1 - u0, 1e-6)
+            return (
+                int(c0[0] + (c1[0] - c0[0]) * f),
+                int(c0[1] + (c1[1] - c0[1]) * f),
+                int(c0[2] + (c1[2] - c0[2]) * f),
+            )
+    return stops[-1][1]
+
+
+def _summer_temp_tint(t_c: float, t_min: float = 23.0, t_max: float = 29.0) -> tuple[int, int, int]:
+    if t_max <= t_min:
+        return (210, 232, 248)
+    u = max(0.0, min(1.0, (t_c - t_min) / (t_max - t_min)))
+    stops = [
+        (0.00, (170, 218, 246)),
+        (0.42, (202, 230, 246)),
+        (0.67, (230, 238, 220)),
+        (0.85, (248, 214, 180)),
+        (1.00, (244, 176, 166)),
     ]
     for k in range(len(stops) - 1):
         u0, c0 = stops[k]
@@ -208,7 +311,7 @@ def _temp_tint(t_c: float, t_min: float, t_max: float) -> tuple[int, int, int]:
 
 
 class _OccupancyTracker:
-    """Tracks placed rectangles & arrow segments to prevent label-on-arrow / label-on-label overlaps."""
+    """Tracks placed rectangles & arrow segments to guarantee zero label-on-label collisions."""
 
     def __init__(self, width: int, height: int) -> None:
         self.w = width
@@ -260,9 +363,9 @@ class _OccupancyTracker:
         *,
         align: str = "center",
         bounds: tuple[float, float, float, float] | None = None,
-        radii: tuple[float, ...] = (0.0, 14.0, 26.0, 40.0, 56.0, 74.0),
+        radii: tuple[float, ...] = (0.0, 16.0, 28.0, 44.0, 60.0, 80.0, 104.0, 132.0, 164.0, 200.0, 240.0, 284.0, 332.0),
     ) -> tuple[float, float, tuple[float, float, float, float]]:
-        bx0, by0, bx1, by1 = bounds or (18.0, 18.0, self.w - 18.0, self.h - 18.0)
+        bx0, by0, bx1, by1 = bounds or (16.0, 16.0, self.w - 16.0, self.h - 16.0)
 
         def make_rect(cx: float, cy: float) -> tuple[float, float, float, float]:
             if align == "left":
@@ -275,21 +378,30 @@ class _OccupancyTracker:
         best_xy = (ax, ay)
         best_r = make_rect(ax, ay)
         for r in radii:
-            degs = (0,) if r == 0.0 else range(0, 360, 30)
+            degs = (0,) if r == 0.0 else range(0, 360, 18)
             for deg in degs:
                 rad = math.radians(deg)
-                cx = ax + r * math.cos(rad)
-                cy = ay + r * math.sin(rad)
+                raw_cx = ax + r * math.cos(rad)
+                raw_cy = ay + r * math.sin(rad)
+                if align == "left":
+                    cx = min(max(raw_cx, bx0), max(bx0, bx1 - w))
+                elif align == "right":
+                    cx = min(max(raw_cx, bx0 + w), max(bx0 + w, bx1))
+                else:
+                    cx = min(max(raw_cx, bx0 + w * 0.5), max(bx0 + w * 0.5, bx1 - w * 0.5))
+                cy = min(max(raw_cy, by0 + h * 0.5), max(by0 + h * 0.5, by1 - h * 0.5))
                 rect = make_rect(cx, cy)
-                cost = 0.8 * r
-                if rect[0] < bx0 or rect[1] < by0 or rect[2] > bx1 or rect[3] > by1:
-                    cost += 100000.0
+                clamp_pen = 0.45 * math.hypot(cx - raw_cx, cy - raw_cy)
+                cost = 0.75 * r + clamp_pen
+                if rect[0] < bx0 - 1.0 or rect[1] < by0 - 1.0 or rect[2] > bx1 + 1.0 or rect[3] > by1 + 1.0:
+                    cost += 140000.0
+                hit_cnt = sum(1 for pr in self.rects if self._intersects(rect, pr, pad=4.0))
+                if hit_cnt:
+                    cost += 2400000.0 * hit_cnt
                 if self._rect_hits_arrow(rect):
-                    cost += 50000.0
-                if any(self._intersects(rect, pr, pad=3.0) for pr in self.rects):
-                    cost += 20000.0
+                    cost += 14000.0
                 if any(self._intersects(rect, cr, pad=1.0) for cr in self.cad_rects):
-                    cost += 1200.0
+                    cost += 600.0
                 if cost < best_cost:
                     best_cost = cost
                     best_xy = (cx, cy)
@@ -298,141 +410,28 @@ class _OccupancyTracker:
                         return best_xy[0], best_xy[1], best_r
         return best_xy[0], best_xy[1], best_r
 
-
-def _draw_office_block_arrow(
-    draw,
-    p0: tuple[float, float],
-    p1: tuple[float, float],
-    fill_rgb: tuple[int, int, int],
-    *,
-    shaft_px: float = 4.5,
-    head_len_px: float = 17.0,
-    head_w_px: float = 12.0,
-) -> tuple[tuple[float, float], tuple[float, float], float] | None:
-    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
-    seg_len = math.hypot(dx, dy)
-    if seg_len < 6.0:
-        return None
-    ux, uy = dx / seg_len, dy / seg_len
-    nx, ny = -uy, ux
-    sw = max(2.2, min(shaft_px, seg_len * 0.22))
-    hw = max(sw * 2.1, head_w_px * 0.62)
-    hl = min(max(head_len_px * 0.95, hw * 1.45), seg_len * 0.55)
-    base = (p1[0] - ux * hl, p1[1] - uy * hl)
-    poly = [
-        (p0[0] + nx * sw, p0[1] + ny * sw),
-        (base[0] + nx * sw, base[1] + ny * sw),
-        (base[0] + nx * hw, base[1] + ny * hw),
-        p1,
-        (base[0] - nx * hw, base[1] - ny * hw),
-        (base[0] - nx * sw, base[1] - ny * sw),
-        (p0[0] - nx * sw, p0[1] - ny * sw),
-    ]
-    draw.polygon(poly, fill=fill_rgb, outline=(0, 0, 0), width=1)
-    return (p0, p1, hw + 4.5)
+    def count_overlaps(self) -> int:
+        cnt = 0
+        n = len(self.rects)
+        for i in range(n):
+            for j in range(i + 1, n):
+                if self._intersects(self.rects[i], self.rects[j], pad=-2.5):
+                    cnt += 1
+        return cnt
 
 
-def _draw_circled_room_marker(
-    draw,
-    cx: float,
-    cy: float,
-    no: int,
-    floor: str,
-    font_small,
-    radius: float = 14.0,
-) -> tuple[float, float, float, float]:
-    col = FLOOR_MARKER_RGB.get(floor, COLORS["black"])
-    draw.ellipse([(cx - radius, cy - radius), (cx + radius, cy + radius)], fill=(255, 255, 255), outline=col, width=3)
-    lbl = str(no)
-    tw, th = _text_size(draw, lbl, font_small)
-    draw.text((cx - tw * 0.5, cy - th * 0.55), lbl, fill=col, font=font_small)
-    return (cx - radius, cy - radius, cx + radius, cy + radius)
-
-
-def _draw_text_badge(
-    draw,
-    cx: float,
-    cy: float,
-    text: str,
-    font,
-    text_rgb: tuple[int, int, int],
-    *,
-    align: str = "center",
-    border_rgb: tuple[int, int, int] | None = None,
-    pad_x: int = 5,
-    pad_y: int = 3,
-) -> tuple[float, float, float, float]:
-    txt = _safe_text(text)
-    tw, th = _text_size(draw, txt, font)
-    if align == "left":
-        x0 = cx
-    elif align == "right":
-        x0 = cx - tw - 2 * pad_x
-    else:
-        x0 = cx - tw * 0.5 - pad_x
-    y0 = cy - th * 0.5 - pad_y
-    x1 = x0 + tw + 2 * pad_x
-    y1 = y0 + th + 2 * pad_y
-    draw.rectangle([(x0, y0), (x1, y1)], fill=(255, 255, 255), outline=border_rgb, width=2 if border_rgb else 0)
-    draw.text((x0 + pad_x, y0 + pad_y - 1), txt, fill=text_rgb, font=font)
-    return (x0, y0, x1, y1)
-
-
-def _draw_disclaimer_box(draw, x0: float, y0: float, font, *, w: float | None = None) -> tuple[float, float, float, float]:
-    widths = [_text_size(draw, _safe_text(ln), font)[0] for ln in DISCLAIMER_LINES]
-    _, th = _text_size(draw, _safe_text(DISCLAIMER_LINES[0]), font)
-    lead = int(th * 1.38)
-    box_w = w or (max(widths) + 28)
-    box_h = len(DISCLAIMER_LINES) * lead + 18
-    rect = (x0, y0, x0 + box_w, y0 + box_h)
-    draw.rectangle([(rect[0], rect[1]), (rect[2], rect[3])], fill=(255, 255, 255), outline=COLORS["blue"], width=2)
-    cy = y0 + 9
-    for ln in DISCLAIMER_LINES:
-        draw.text((x0 + 13, cy), _safe_text(ln), fill=COLORS["black"], font=font)
-        cy += lead
-    return rect
-
-
-def _draw_notes_box(
-    draw,
-    x0: float,
-    y0: float,
-    w: float,
-    h: float,
-    title: str,
-    lines: list[str],
-    font_title,
-    font_body,
-    *,
-    columns: int = 1,
-    split_index: int | None = None,
-) -> tuple[float, float, float, float]:
-    rect = (x0, y0, x0 + w, y0 + h)
-    draw.rectangle([(rect[0], rect[1]), (rect[2], rect[3])], fill=(255, 255, 255), outline=COLORS["red"], width=2)
-    draw.text((x0 + 12, y0 + 8), _safe_text(title), fill=COLORS["red"], font=font_title)
-    _, th_t = _text_size(draw, _safe_text(title), font_title)
-    _, th_b = _text_size(draw, "あ", font_body)
-    lead = int(th_b * 1.38)
-    y_start = y0 + th_t + 16
-    if columns == 2 and len(lines) > 1:
-        sp = split_index if split_index is not None else (len(lines) + 1) // 2
-        col_w = (w - 28) * 0.5
-        for ci, chunk in enumerate((lines[:sp], lines[sp:])):
-            cx = x0 + 12 + ci * (col_w + 8)
-            cy = y_start
-            for ln in chunk:
-                if cy + th_b > y0 + h - 6:
-                    break
-                draw.text((cx, cy), _safe_text(ln), fill=COLORS["red"], font=font_body)
-                cy += lead
-    else:
-        cy = y_start
-        for ln in lines:
-            if cy + th_b > y0 + h - 6:
-                break
-            draw.text((x0 + 12, cy), _safe_text(ln), fill=COLORS["red"], font=font_body)
-            cy += lead
-    return rect
+def _draw_a3_sheet_frame(draw, w: int, h: int, title: str, right_note: str, f_title, f_sub) -> None:
+    """Pillow helper retained for `proof_pdf.py` compatibility."""
+    m = 32
+    draw.rectangle([(0, 0), (w, h)], fill=INK_TOKENS["page_bg"])
+    draw.rectangle([(m, m), (w - m, h - m)], fill=INK_TOKENS["surface"], outline=INK_TOKENS["mono_ink"], width=3)
+    bar_h = 64
+    draw.line([(m, m + bar_h), (w - m, m + bar_h)], fill=INK_TOKENS["mono_ink"], width=2)
+    draw.text((m + 24, m + 16), _safe_text(title), fill=INK_TOKENS["text_primary"], font=f_title)
+    if right_note:
+        rn = _safe_text(right_note)
+        rw, _ = _text_size(draw, rn, f_sub)
+        draw.text((w - m - 24 - rw, m + 24), rn, fill=INK_TOKENS["text_secondary"], font=f_sub)
 
 
 def _draw_cad_backdrop_in_viewport(
@@ -444,7 +443,7 @@ def _draw_cad_backdrop_in_viewport(
     occ: _OccupancyTracker,
     font_cad,
 ) -> None:
-    """Render actual JWW/JWC architectural linework, arcs, and dimension texts into a viewport."""
+    """Pillow helper retained for diagnostic zoom crops (`verify_block_zuke.py`)."""
     reg = (story_meta.get("registration") or {}).get("offset") or [0.0, 0.0]
     dx_b, dy_b = float(reg[0]), float(reg[1])
     sc = float(story_meta.get("scale") or backdrop.get("scale") or 100.0)
@@ -466,14 +465,12 @@ def _draw_cad_backdrop_in_viewport(
         p0, p1 = map_pt(b0), map_pt(b1)
         w_px = 2 if col_id in (2, 6, 8, 101) else 1
         if sty >= 2:
-            # Subtle dashed grid/hidden lines
             lx, ly = p1[0] - p0[0], p1[1] - p0[1]
             L = math.hypot(lx, ly)
             if L > 12.0:
-                step = 10.0
-                steps = min(80, int(L / step))
-                for k in range(0, steps, 2):
-                    t0, t1 = k / steps, min(1.0, (k + 1) / steps)
+                steps = min(80, int(L / 10.0))
+                for k in range(0, max(1, steps), 2):
+                    t0, t1 = k / max(1, steps), min(1.0, (k + 1) / max(1, steps))
                     draw.line([(p0[0] + lx * t0, p0[1] + ly * t0), (p0[0] + lx * t1, p0[1] + ly * t1)], fill=rgb, width=1)
                 continue
         draw.line([p0, p1], fill=rgb, width=w_px)
@@ -485,40 +482,1000 @@ def _draw_cad_backdrop_in_viewport(
         if bc[0] < cx0 or bc[0] > cx1 or bc[1] < cy0 or bc[1] > cy1:
             continue
         r_b = float(arc[2]) * sc
-        start = float(arc[3])
-        sweep = float(arc[4])
+        start, sweep = float(arc[3]), float(arc[4])
         rgb = JWW_CAD_RGB.get(int(arc[5]), (120, 128, 138))
         steps = max(6, min(28, int(abs(sweep) / (math.pi / 12)) + 1))
         pts = [map_pt((bc[0] + r_b * math.cos(start + sweep * k / steps), bc[1] + r_b * math.sin(start + sweep * k / steps))) for k in range(steps + 1)]
         draw.line(pts, fill=rgb, width=1)
 
-    for t in backdrop.get("texts") or []:
-        if len(t) < 6:
-            continue
-        bt = to_bld(float(t[0]), float(t[1]))
-        if bt[0] < cx0 or bt[0] > cx1 or bt[1] < cy0 or bt[1] > cy1:
-            continue
-        txt = _safe_text(str(t[5]))
-        if not txt or len(txt) > 36:
-            continue
-        px, py = map_pt(bt)
-        draw.text((px, py - 8), txt, fill=(102, 108, 118), font=font_cad)
-        tw, th = _text_size(draw, txt, font_cad)
-        occ.cad_rects.append((px, py - 8, px + tw, py - 8 + th))
+
+# =============================================================================
+# Pure-Python Zero-Dependency Infinite-Resolution Vector PDF Engine (`%PDF-1.5`)
+# =============================================================================
+
+def _char_em_width(ch: str, bold: bool = False) -> float:
+    code = ord(ch)
+    if ch in " .,:;|!iIl1'`":
+        return 0.30 if not bold else 0.32
+    if ch in "()-/[]{}tfrj":
+        return 0.36 if not bold else 0.39
+    if ch in "²³°":
+        return 0.40
+    if 0x30 <= code <= 0x39:
+        return 0.56 if not bold else 0.58
+    if 0x61 <= code <= 0x7A:
+        if ch in "mw":
+            return 0.80 if not bold else 0.83
+        return 0.53 if not bold else 0.56
+    if 0x41 <= code <= 0x5A:
+        if ch in "MW":
+            return 0.88 if not bold else 0.91
+        return 0.68 if not bold else 0.71
+    if code <= 0x7E or ch in _WINANSI_DIRECT:
+        return 0.58
+    if "\uFF61" <= ch <= "\uFF9F":
+        return 0.52
+    return 1.00
 
 
-def _draw_a3_sheet_frame(draw, w: int, h: int, title: str, right_note: str, f_title, f_sub) -> None:
-    """Draw official BAQOOL crisp white A3 landscape architectural sheet border & title bar."""
-    m = 36
-    draw.rectangle([(m, m), (w - m, h - m)], outline=(32, 42, 56), width=3)
-    draw.rectangle([(m + 6, m + 6), (w - m - 6, h - m - 6)], outline=(120, 132, 148), width=1)
-    bar_h = 68
-    draw.line([(m + 6, m + 6 + bar_h), (w - m - 6, m + 6 + bar_h)], fill=(32, 42, 56), width=2)
-    draw.text((m + 24, m + 19), _safe_text(title), fill=COLORS["black"], font=f_title)
+def _measure_vec_text(text: str, size_px: float, bold: bool = False) -> tuple[float, float]:
+    s = _safe_text(text)
+    if not s:
+        return (1.0, size_px)
+    em_sum = sum(_char_em_width(ch, bold=bold) for ch in s)
+    return (max(1.0, em_sum * size_px), size_px * 1.12)
+
+
+def _is_winansi_char(ch: str) -> bool:
+    c = ord(ch)
+    return (0x20 <= c <= 0x7E) or (ch in _WINANSI_DIRECT)
+
+
+def _encode_winansi_bytes(seg: str) -> str:
+    out: list[str] = []
+    for ch in seg:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "(":
+            out.append("\\(")
+        elif ch == ")":
+            out.append("\\)")
+        elif ch in _WINANSI_DIRECT:
+            out.append(f"\\{_WINANSI_DIRECT[ch]:03o}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+class _VectorPage:
+    """Single A3 landscape vector PDF page in `2976 × 2105` 4px-aligned logical coordinates."""
+
+    _ALPHA_STATES = {
+        1.00: "GS0",
+        0.10: "GS10",
+        0.22: "GS22",
+        0.35: "GS35",
+        0.48: "GS48",
+        0.96: "GS96",
+    }
+
+    def __init__(self) -> None:
+        self.ops: list[str] = ["1 j 1 J"]
+        self._cur_gs = "GS0"
+        self.rect(0.0, 0.0, float(PAGE_W), float(PAGE_H), fill_rgb=INK_TOKENS["page_bg"])
+
+    @staticmethod
+    def _px(x: float) -> float:
+        return x * PX_TO_PT
+
+    @staticmethod
+    def _py(y: float) -> float:
+        return PDF_H_PT - y * PX_TO_PT
+
+    @staticmethod
+    def _rgb_str(rgb: tuple[int, int, int]) -> str:
+        return f"{rgb[0] / 255.0:.3f} {rgb[1] / 255.0:.3f} {rgb[2] / 255.0:.3f}"
+
+    def _set_alpha(self, alpha: float) -> None:
+        nearest = min(self._ALPHA_STATES.keys(), key=lambda a: abs(a - alpha))
+        gs = self._ALPHA_STATES[nearest]
+        if gs != self._cur_gs:
+            self.ops.append(f"/{gs} gs")
+            self._cur_gs = gs
+
+    def line(
+        self,
+        p0: tuple[float, float],
+        p1: tuple[float, float],
+        rgb: tuple[int, int, int],
+        width_px: float = 2.0,
+        *,
+        dash_px: tuple[float, float] | None = None,
+        alpha: float = 1.0,
+    ) -> None:
+        self._set_alpha(alpha)
+        w_pt = max(0.20, width_px * PX_TO_PT)
+        if dash_px:
+            d0, d1 = dash_px[0] * PX_TO_PT, dash_px[1] * PX_TO_PT
+            self.ops.append(f"[{d0:.2f} {d1:.2f}] 0 d")
+        self.ops.append(
+            f"{self._rgb_str(rgb)} RG {w_pt:.2f} w "
+            f"{self._px(p0[0]):.2f} {self._py(p0[1]):.2f} m {self._px(p1[0]):.2f} {self._py(p1[1]):.2f} l S"
+        )
+        if dash_px:
+            self.ops.append("[] 0 d")
+
+    def polyline(
+        self,
+        pts: list[tuple[float, float]],
+        rgb: tuple[int, int, int],
+        width_px: float = 2.4,
+        *,
+        closed: bool = False,
+        halo_px: float = 0.0,
+        alpha: float = 1.0,
+    ) -> None:
+        if len(pts) < 2:
+            return
+        coords = [f"{self._px(pts[0][0]):.2f} {self._py(pts[0][1]):.2f} m"]
+        for p in pts[1:]:
+            coords.append(f"{self._px(p[0]):.2f} {self._py(p[1]):.2f} l")
+        if closed:
+            coords.append("h")
+        path_cmd = " ".join(coords)
+        if halo_px > 0.0:
+            self._set_alpha(0.96)
+            hw_pt = max(0.45, (width_px + 2.0 * halo_px) * PX_TO_PT)
+            self.ops.append(f"1 1 1 RG {hw_pt:.2f} w {path_cmd} S")
+        self._set_alpha(alpha)
+        w_pt = max(0.22, width_px * PX_TO_PT)
+        self.ops.append(f"{self._rgb_str(rgb)} RG {w_pt:.2f} w {path_cmd} S")
+
+    def polygon(
+        self,
+        pts: list[tuple[float, float]],
+        *,
+        fill_rgb: tuple[int, int, int] | None = None,
+        stroke_rgb: tuple[int, int, int] | None = None,
+        width_px: float = 2.0,
+        fill_alpha: float = 1.0,
+        hatch_rgb: tuple[int, int, int] | None = None,
+        hatch_step_px: float = 12.0,
+        hatch_width_px: float = 1.5,
+    ) -> None:
+        if len(pts) < 3:
+            return
+        coords = [f"{self._px(pts[0][0]):.2f} {self._py(pts[0][1]):.2f} m"]
+        for p in pts[1:]:
+            coords.append(f"{self._px(p[0]):.2f} {self._py(p[1]):.2f} l")
+        coords.append("h")
+        path_cmd = " ".join(coords)
+        if fill_rgb is not None:
+            self._set_alpha(fill_alpha)
+            self.ops.append(f"{self._rgb_str(fill_rgb)} rg {path_cmd} f")
+        if hatch_rgb is not None:
+            self._set_alpha(1.0)
+            hw_pt = max(0.32, hatch_width_px * PX_TO_PT)
+            self.ops.append(f"q {path_cmd} W n {self._rgb_str(hatch_rgb)} RG {hw_pt:.2f} w")
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+            h_span = y1 - y0
+            cur = x0 - h_span
+            while cur <= x1 + h_span:
+                self.ops.append(
+                    f"{self._px(cur):.2f} {self._py(y1):.2f} m {self._px(cur + h_span):.2f} {self._py(y0):.2f} l S"
+                )
+                cur += max(4.5, hatch_step_px)
+            self.ops.append("Q")
+            self._cur_gs = ""
+            self._set_alpha(1.0)
+        if stroke_rgb is not None:
+            self._set_alpha(1.0)
+            w_pt = max(0.24, width_px * PX_TO_PT)
+            self.ops.append(f"{self._rgb_str(stroke_rgb)} RG {w_pt:.2f} w {path_cmd} S")
+
+    def rect(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        *,
+        fill_rgb: tuple[int, int, int] | None = None,
+        stroke_rgb: tuple[int, int, int] | None = None,
+        width_px: float = 2.2,
+        radius_px: float = 0.0,
+        fill_alpha: float = 1.0,
+        halo_px: float = 0.0,
+    ) -> None:
+        lx0, lx1 = min(x0, x1), max(x0, x1)
+        ly0, ly1 = min(y0, y1), max(y0, y1)
+        r = min(max(0.0, radius_px), (lx1 - lx0) * 0.5, (ly1 - ly0) * 0.5)
+        if r <= 0.4:
+            px0, py1 = self._px(lx0), self._py(ly1)
+            pw, ph = (lx1 - lx0) * PX_TO_PT, (ly1 - ly0) * PX_TO_PT
+            path_cmd = f"{px0:.2f} {py1:.2f} {pw:.2f} {ph:.2f} re"
+        else:
+            k = 0.55228475 * r
+            p = [
+                (lx0 + r, ly0),
+                (lx1 - r, ly0),
+                (lx1 - r + k, ly0, lx1, ly0 + r - k, lx1, ly0 + r),
+                (lx1, ly1 - r),
+                (lx1, ly1 - r + k, lx1 - r + k, ly1, lx1 - r, ly1),
+                (lx0 + r, ly1),
+                (lx0 + r - k, ly1, lx0, ly1 - r + k, lx0, ly1 - r),
+                (lx0, ly0 + r),
+                (lx0, ly0 + r - k, lx0 + r - k, ly0, lx0 + r, ly0),
+            ]
+            cmds = [
+                f"{self._px(p[0][0]):.2f} {self._py(p[0][1]):.2f} m",
+                f"{self._px(p[1][0]):.2f} {self._py(p[1][1]):.2f} l",
+                f"{self._px(p[2][0]):.2f} {self._py(p[2][1]):.2f} {self._px(p[2][2]):.2f} {self._py(p[2][3]):.2f} {self._px(p[2][4]):.2f} {self._py(p[2][5]):.2f} c",
+                f"{self._px(p[3][0]):.2f} {self._py(p[3][1]):.2f} l",
+                f"{self._px(p[4][0]):.2f} {self._py(p[4][1]):.2f} {self._px(p[4][2]):.2f} {self._py(p[4][3]):.2f} {self._px(p[4][4]):.2f} {self._py(p[4][5]):.2f} c",
+                f"{self._px(p[5][0]):.2f} {self._py(p[5][1]):.2f} l",
+                f"{self._px(p[6][0]):.2f} {self._py(p[6][1]):.2f} {self._px(p[6][2]):.2f} {self._py(p[6][3]):.2f} {self._px(p[6][4]):.2f} {self._py(p[6][5]):.2f} c",
+                f"{self._px(p[7][0]):.2f} {self._py(p[7][1]):.2f} l",
+                f"{self._px(p[8][0]):.2f} {self._py(p[8][1]):.2f} {self._px(p[8][2]):.2f} {self._py(p[8][3]):.2f} {self._px(p[8][4]):.2f} {self._py(p[8][5]):.2f} c h",
+            ]
+            path_cmd = " ".join(cmds)
+
+        if halo_px > 0.0:
+            self._set_alpha(0.96)
+            hw_pt = max(0.6, (width_px + 2.0 * halo_px) * PX_TO_PT)
+            self.ops.append(f"1 1 1 RG {hw_pt:.2f} w {path_cmd} S")
+
+        if fill_rgb is not None and stroke_rgb is not None and abs(fill_alpha - 1.0) < 0.03:
+            self._set_alpha(1.0)
+            w_pt = max(0.24, width_px * PX_TO_PT)
+            self.ops.append(f"{self._rgb_str(fill_rgb)} rg {self._rgb_str(stroke_rgb)} RG {w_pt:.2f} w {path_cmd} B")
+        else:
+            if fill_rgb is not None:
+                self._set_alpha(fill_alpha)
+                self.ops.append(f"{self._rgb_str(fill_rgb)} rg {path_cmd} f")
+            if stroke_rgb is not None:
+                self._set_alpha(1.0)
+                w_pt = max(0.24, width_px * PX_TO_PT)
+                self.ops.append(f"{self._rgb_str(stroke_rgb)} RG {w_pt:.2f} w {path_cmd} S")
+
+    def circle(
+        self,
+        cx: float,
+        cy: float,
+        r_px: float,
+        *,
+        fill_rgb: tuple[int, int, int] | None = None,
+        stroke_rgb: tuple[int, int, int] | None = None,
+        width_px: float = 2.2,
+        fill_alpha: float = 1.0,
+    ) -> None:
+        x, y, r = self._px(cx), self._py(cy), r_px * PX_TO_PT
+        k = 0.55228475 * r
+        path_cmd = (
+            f"{x + r:.2f} {y:.2f} m "
+            f"{x + r:.2f} {y + k:.2f} {x + k:.2f} {y + r:.2f} {x:.2f} {y + r:.2f} c "
+            f"{x - k:.2f} {y + r:.2f} {x - r:.2f} {y + k:.2f} {x - r:.2f} {y:.2f} c "
+            f"{x - r:.2f} {y - k:.2f} {x - k:.2f} {y - r:.2f} {x:.2f} {y - r:.2f} c "
+            f"{x + k:.2f} {y - r:.2f} {x + r:.2f} {y - k:.2f} {x + r:.2f} {y:.2f} c h"
+        )
+        if fill_rgb is not None:
+            self._set_alpha(fill_alpha)
+            self.ops.append(f"{self._rgb_str(fill_rgb)} rg {path_cmd} f")
+        if stroke_rgb is not None:
+            self._set_alpha(1.0)
+            w_pt = max(0.24, width_px * PX_TO_PT)
+            self.ops.append(f"{self._rgb_str(stroke_rgb)} RG {w_pt:.2f} w {path_cmd} S")
+
+    def text(
+        self,
+        x_px: float,
+        y_top_px: float,
+        text: str,
+        size_px: float,
+        rgb: tuple[int, int, int],
+        *,
+        bold: bool = False,
+        align: str = "left",
+        alpha: float = 1.0,
+    ) -> tuple[float, float]:
+        s = _safe_text(text)
+        if not s:
+            return (0.0, size_px)
+        tw, th = _measure_vec_text(s, size_px, bold=bold)
+        draw_x = x_px - tw * 0.5 if align == "center" else (x_px - tw if align == "right" else x_px)
+        base_y = y_top_px + size_px * 0.83
+
+        runs: list[tuple[bool, str]] = []
+        cur: list[str] = []
+        cur_wa: bool | None = None
+        for ch in s:
+            wa = _is_winansi_char(ch)
+            if cur_wa is None or wa == cur_wa:
+                cur.append(ch)
+                cur_wa = wa
+            else:
+                runs.append((cur_wa, "".join(cur)))
+                cur = [ch]
+                cur_wa = wa
+        if cur and cur_wa is not None:
+            runs.append((cur_wa, "".join(cur)))
+
+        f_lat = "F2" if bold else "F1"
+        f_cjk = "F4" if bold else "F3"
+        sz_pt = max(3.2, size_px * PX_TO_PT)
+        tj_parts: list[str] = []
+        for is_wa, seg in runs:
+            if is_wa:
+                tj_parts.append(f"/{f_lat} {sz_pt:.2f} Tf ({_encode_winansi_bytes(seg)}) Tj")
+            else:
+                hx = seg.encode("utf-16-be").hex().upper()
+                tj_parts.append(f"/{f_cjk} {sz_pt:.2f} Tf <{hx}> Tj")
+
+        self._set_alpha(alpha)
+        self.ops.append(
+            f"BT {self._rgb_str(rgb)} rg {self._px(draw_x):.2f} {self._py(base_y):.2f} Td {' '.join(tj_parts)} ET"
+        )
+        return (tw, th)
+
+    def block_arrow(
+        self,
+        p0: tuple[float, float],
+        p1: tuple[float, float],
+        fill_rgb: tuple[int, int, int],
+        *,
+        shaft_px: float = 3.6,
+        head_len_px: float = 13.5,
+        head_w_px: float = 10.5,
+        halo: bool = True,
+    ) -> tuple[tuple[float, float], tuple[float, float], float] | None:
+        """High-visibility Monoline-Bold architectural block arrow (`1.6px` dark ink outline + white halo)."""
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 8.0:
+            return None
+        ux, uy = dx / seg_len, dy / seg_len
+        nx, ny = -uy, ux
+        sw = max(2.0, min(shaft_px, seg_len * 0.22))
+        hw = max(sw * 2.05, head_w_px * 0.65)
+        hl = min(max(head_len_px * 0.92, hw * 1.40), seg_len * 0.56)
+        base = (p1[0] - ux * hl, p1[1] - uy * hl)
+        poly = [
+            (p0[0] + nx * sw, p0[1] + ny * sw),
+            (base[0] + nx * sw, base[1] + ny * sw),
+            (base[0] + nx * hw, base[1] + ny * hw),
+            p1,
+            (base[0] - nx * hw, base[1] - ny * hw),
+            (base[0] - nx * sw, base[1] - ny * sw),
+            (p0[0] - nx * sw, p0[1] - ny * sw),
+        ]
+        if halo:
+            self.polyline(poly, (255, 255, 255), width_px=3.2, closed=True)
+        self.polygon(poly, fill_rgb=fill_rgb, stroke_rgb=INK_TOKENS["mono_ink"], width_px=1.6)
+        return (p0, p1, hw + 4.0)
+
+    def sleek_flow_arrow(
+        self,
+        p0: tuple[float, float],
+        p1: tuple[float, float],
+        rgb: tuple[int, int, int],
+        *,
+        width_px: float = 3.6,
+    ) -> tuple[tuple[float, float], tuple[float, float], float] | None:
+        return self.block_arrow(p0, p1, rgb, shaft_px=width_px * 0.92, head_len_px=13.5, head_w_px=width_px * 2.8)
+
+    def text_tag(
+        self,
+        cx: float,
+        cy: float,
+        text: str,
+        size_px: float,
+        text_rgb: tuple[int, int, int],
+        *,
+        bold: bool = True,
+        align: str = "center",
+        fill_rgb: tuple[int, int, int] = (255, 255, 255),
+        border_rgb: tuple[int, int, int] | None = (24, 32, 44),
+        border_w: float = 1.9,
+        pad_x: float = 7.0,
+        pad_y: float = 3.5,
+        radius_px: float = 4.0,
+        fill_alpha: float = 1.0,
+    ) -> tuple[float, float, float, float]:
+        """Monoline-Bold high-contrast tag (`100%` opaque fill + crisp `1.9px` monoline border)."""
+        s = _safe_text(text)
+        tw, th = _measure_vec_text(s, size_px, bold=bold)
+        bw = tw + 2.0 * pad_x
+        bh = th + 2.0 * pad_y
+        x0 = cx if align == "left" else (cx - bw if align == "right" else cx - bw * 0.5)
+        y0 = cy - bh * 0.5
+        x1, y1 = x0 + bw, y0 + bh
+        self.rect(
+            x0, y0, x1, y1,
+            fill_rgb=fill_rgb,
+            stroke_rgb=border_rgb,
+            width_px=border_w if border_rgb else 0.0,
+            radius_px=radius_px,
+            fill_alpha=fill_alpha,
+            halo_px=1.6 if border_rgb else 0.0,
+        )
+        self.text(x0 + pad_x, y0 + pad_y, s, size_px, text_rgb, bold=bold, align="left")
+        return (x0, y0, x1, y1)
+
+    text_pill = text_tag
+
+    # =========================================================================
+    # Monoline-Bold `RoomThermalCard` & Authentic Official BAQOOL Symbol Renderer
+    # =========================================================================
+
+    @staticmethod
+    def measure_room_thermal_card(
+        no: int,
+        room_name: str,
+        winter_c: float | None,
+        summer_c: float | None,
+        *,
+        compact: bool = False,
+    ) -> tuple[float, float]:
+        nm_sz = 14.0 if compact else 15.0
+        val_sz = 12.5 if compact else 13.5
+        w_nm, _ = _measure_vec_text(room_name, nm_sz, bold=True)
+        w_no, _ = _measure_vec_text(str(no), 11.5, bold=True)
+        top_w = max(22.0, w_no + 10.0) + 8.0 + w_nm
+
+        if winter_c is not None and summer_c is not None:
+            w_heat, _ = _measure_vec_text(f"暖 {winter_c:.1f}°C", val_sz, bold=True)
+            w_cool, _ = _measure_vec_text(f"冷 {summer_c:.1f}°C", val_sz, bold=True)
+            bot_w = w_heat + 26.0 + w_cool
+            bh = 44.0 if compact else 48.0  # crisp 4px scale
+            bw = math.ceil((max(top_w, bot_w) + 18.0) / 4.0) * 4.0
+            return (bw, bh)
+
+        single_txt = f"冬 {winter_c:.1f}°C" if winter_c is not None else (f"夏 {summer_c:.1f}°C" if summer_c is not None else "-")
+        bot_w, _ = _measure_vec_text(single_txt, val_sz, bold=True)
+        bh = 30.0
+        return (math.ceil((top_w + 10.0 + bot_w + 16.0) / 4.0) * 4.0, bh)
+
+    def room_thermal_card(
+        self,
+        cx: float,
+        cy: float,
+        no: int,
+        story: str,
+        room_name: str,
+        winter_c: float | None,
+        summer_c: float | None,
+        *,
+        compact: bool = False,
+        warn_winter: bool = False,
+        warn_summer: bool = False,
+    ) -> tuple[float, float, float, float]:
+        """Monoline-Bold Dual-Season Room Card (`2.4px` `#18202C` border, solid floor index badge, white knock-out halo)."""
+        bw, bh = self.measure_room_thermal_card(no, room_name, winter_c, summer_c, compact=compact)
+        x0, y0 = cx - bw * 0.5, cy - bh * 0.5
+        x1, y1 = x0 + bw, y0 + bh
+        has_warn = warn_winter or warn_summer
+        border_c = INK_TOKENS["warning"] if has_warn else INK_TOKENS["mono_ink"]
+        border_w = 2.8 if has_warn else 2.4
+        card_fill = (255, 246, 246) if has_warn else INK_TOKENS["surface"]
+
+        self.rect(
+            x0, y0, x1, y1,
+            fill_rgb=card_fill,
+            stroke_rgb=border_c,
+            width_px=border_w,
+            radius_px=6.0,
+            fill_alpha=1.0,
+            halo_px=2.6,
+        )
+
+        nm_sz = 14.0 if compact else 15.0
+        val_sz = 12.5 if compact else 13.5
+        no_s = str(no)
+        w_no, _ = _measure_vec_text(no_s, 11.5, bold=True)
+        chip_w = max(22.0, w_no + 10.0)
+        fl_col = (
+            INK_TOKENS["bq_blue"]
+            if (story == "B" and no == 1)
+            else FLOOR_MARKER_RGB.get(story, INK_TOKENS["mono_ink"])
+        )
+
+        # Single-line card for crawlspace compartments (`[2] 熱源室  冬 32.0°C`)
+        if winter_c is None or summer_c is None:
+            cy_mid = (y0 + y1) * 0.5
+            self.rect(x0 + 6.0, cy_mid - 9.0, x0 + 6.0 + chip_w, cy_mid + 9.0, fill_rgb=fl_col, radius_px=3.5)
+            self.text(x0 + 6.0 + chip_w * 0.5, cy_mid - 6.2, no_s, 11.5, (255, 255, 255), bold=True, align="center")
+            if room_name:
+                self.text(x0 + 6.0 + chip_w + 6.0, cy_mid - nm_sz * 0.52, room_name, nm_sz, INK_TOKENS["text_primary"], bold=True)
+            v_lbl = f"冬 {winter_c:.1f}°C" if winter_c is not None else (f"夏 {summer_c:.1f}°C" if summer_c is not None else "-")
+            v_col = INK_TOKENS["bq_blue"] if (story == "B" and no == 1) else (INK_TOKENS["bq_red"] if (story == "B" and no == 2) else INK_TOKENS["text_primary"])
+            self.text(x1 - 8.0, cy_mid - val_sz * 0.52, v_lbl, val_sz, v_col, bold=True, align="right")
+            return (x0, y0, x1, y1)
+
+        # Top Row: Solid bold floor-colored index block + Bold dark room name
+        row1_y = y0 + 5.0
+        self.rect(x0 + 7.0, row1_y, x0 + 7.0 + chip_w, row1_y + 17.0, fill_rgb=fl_col, radius_px=3.5)
+        self.text(x0 + 7.0 + chip_w * 0.5, row1_y + 2.5, no_s, 11.5, (255, 255, 255), bold=True, align="center")
+        self.text(x0 + 7.0 + chip_w + 7.0, row1_y + 1.2, room_name, nm_sz, INK_TOKENS["text_primary"], bold=True)
+
+        # Crisp `1.6px` Monoline T-Divider
+        div_y = y0 + (24.0 if compact else 26.0)
+        self.line((x0 + 2.0, div_y), (x1 - 2.0, div_y), INK_TOKENS["mono_sub"], width_px=1.6)
+        mid_x = (x0 + x1) * 0.5
+        self.line((mid_x, div_y), (mid_x, y1 - 2.0), INK_TOKENS["mono_sub"], width_px=1.6)
+
+        row2_y = div_y + (4.0 if compact else 5.0)
+        # Left half: Winter Heating (`暖`)
+        self.text(x0 + 8.0, row2_y + 0.5, "暖", val_sz - 0.5, INK_TOKENS["bq_red"], bold=True)
+        w_val_col = INK_TOKENS["warning"] if warn_winter else INK_TOKENS["text_primary"]
+        self.text(mid_x - 7.0, row2_y, f"{winter_c:.1f}°C", val_sz, w_val_col, bold=True, align="right")
+
+        # Right half: Summer Cooling (`冷`)
+        self.text(mid_x + 7.0, row2_y + 0.5, "冷", val_sz - 0.5, INK_TOKENS["bq_blue"], bold=True)
+        c_val_col = INK_TOKENS["warning"] if warn_summer else INK_TOKENS["text_primary"]
+        self.text(x1 - 8.0, row2_y, f"{summer_c:.1f}°C", val_sz, c_val_col, bold=True, align="right")
+        return (x0, y0, x1, y1)
+
+    def season_room_card(
+        self,
+        cx: float,
+        cy: float,
+        room_name: str,
+        season_tag: str,
+        temp_c: float,
+        *,
+        is_winter: bool = True,
+        is_warning: bool = False,
+    ) -> tuple[float, float, float, float]:
+        """Monoline-Bold single-season card for Page 2 (`[暖] LDK  21.6°C` or `[冷] LDK  26.6°C`)."""
+        acc = INK_TOKENS["bq_red"] if is_winter else INK_TOKENS["bq_blue"]
+        t_str = f"{temp_c:.1f}°C"
+        w_nm, _ = _measure_vec_text(room_name, 14.5, bold=True)
+        w_t, _ = _measure_vec_text(t_str, 15.0, bold=True)
+        bw = math.ceil((24.0 + 8.0 + w_nm + 12.0 + w_t + 16.0) / 4.0) * 4.0
+        bh = 30.0
+        x0, y0 = cx - bw * 0.5, cy - bh * 0.5
+        x1, y1 = x0 + bw, y0 + bh
+        b_col = INK_TOKENS["warning"] if is_warning else INK_TOKENS["mono_ink"]
+        self.rect(x0, y0, x1, y1, fill_rgb=INK_TOKENS["surface"], stroke_rgb=b_col, width_px=(2.6 if is_warning else 2.2), radius_px=6.0, fill_alpha=1.0, halo_px=2.2)
+        self.rect(x0 + 6.0, y0 + 5.0, x0 + 26.0, y1 - 5.0, fill_rgb=acc, radius_px=3.5)
+        self.text(x0 + 16.0, y0 + 7.5, season_tag, 12.0, (255, 255, 255), bold=True, align="center")
+        self.text(x0 + 33.0, y0 + 7.0, room_name, 14.5, INK_TOKENS["text_primary"], bold=True)
+        self.text(x1 - 8.0, y0 + 6.8, t_str, 15.0, INK_TOKENS["warning"] if is_warning else INK_TOKENS["text_primary"], bold=True, align="right")
+        return (x0, y0, x1, y1)
+
+    def draw_baqool_official_symbol(
+        self,
+        cx: float,
+        cy: float,
+        sym_key: str,
+        *,
+        w_px: float = 36.0,
+        h_px: float = 18.0,
+    ) -> None:
+        """Render the exact authentic Monoline-Bold BAQOOL Legend symbol matching official BAQOOL plot sheets."""
+        red = INK_TOKENS["bq_red"]
+        blue = INK_TOKENS["bq_blue"]
+        green = INK_TOKENS["bq_green"]
+        teal = INK_TOKENS["bq_teal"]
+        hw, hh = w_px * 0.5, h_px * 0.5
+
+        if sym_key == "yv15079":
+            self.rect(cx - hw, cy - hh * 0.55, cx + hw, cy + hh * 0.55, fill_rgb=red, stroke_rgb=(136, 18, 14), width_px=2.0, radius_px=1.5)
+        elif sym_key == "yv7560":
+            self.rect(cx - hw, cy - hh * 0.50, cx + hw, cy + hh * 0.50, fill_rgb=(255, 255, 255), stroke_rgb=red, width_px=2.4, radius_px=1.5)
+        elif sym_key == "return600":
+            s = min(hw, hh) * 1.02
+            pts = [(cx - s, cy - s), (cx + s, cy - s), (cx + s, cy + s), (cx - s, cy + s)]
+            self.polygon(pts, fill_rgb=(255, 246, 246), stroke_rgb=red, width_px=2.3, hatch_rgb=red, hatch_step_px=6.5, hatch_width_px=1.6)
+        elif sym_key == "hatch600":
+            s = min(hw, hh) * 1.02
+            self.rect(cx - s, cy - s, cx + s, cy + s, fill_rgb=(246, 255, 249), stroke_rgb=green, width_px=2.3)
+            self.line((cx - s, cy - s), (cx + s, cy + s), green, width_px=2.0)
+            self.line((cx - s, cy + s), (cx + s, cy - s), green, width_px=2.0)
+        elif sym_key == "inter_open":
+            p0 = (cx - hw * 0.72, cy + hh * 0.78)
+            p1 = (cx + hw * 0.72, cy - hh * 0.78)
+            self.line(p0, p1, red, width_px=2.4)
+            self.polyline([(p1[0] - 6.5, p1[1] + 1.0), p1, (p1[0] - 1.0, p1[1] + 6.5)], red, width_px=2.2)
+            self.polyline([(p0[0] + 6.5, p0[1] - 1.0), p0, (p0[0] + 1.0, p0[1] - 6.5)], red, width_px=2.2)
+        elif sym_key == "fukashi":
+            self.rect(cx - hw, cy - hh * 0.52, cx + hw * 0.08, cy + hh * 0.52, fill_rgb=blue, stroke_rgb=(8, 54, 138), width_px=2.0, radius_px=1.5)
+            self.text(cx + hw * 0.18, cy - 5.5, "105", 10.0, blue, bold=True)
+        elif sym_key == "exhaust_vb":
+            self.rect(cx - hw * 0.88, cy - hh * 0.78, cx + hw * 0.88, cy + hh * 0.78, fill_rgb=(246, 255, 249), stroke_rgb=green, width_px=2.1, radius_px=2.0)
+            r_c = min(hw * 0.32, hh * 0.52)
+            self.circle(cx - hw * 0.40, cy, r_c, fill_rgb=(255, 255, 255), stroke_rgb=green, width_px=2.0)
+            self.circle(cx + hw * 0.40, cy, r_c, fill_rgb=(255, 255, 255), stroke_rgb=green, width_px=2.0)
+        elif sym_key == "ceil_grille":
+            self.rect(cx - hw, cy - hh * 0.42, cx + hw, cy + hh * 0.42, fill_rgb=(255, 245, 245), stroke_rgb=red, width_px=2.0)
+            for k in (-0.55, -0.18, 0.18, 0.55):
+                self.line((cx + hw * k, cy - hh * 0.42), (cx + hw * k, cy + hh * 0.42), red, width_px=1.5)
+        elif sym_key == "uf_ac":
+            self.rect(cx - hw * 0.92, cy - hh * 0.75, cx + hw * 0.92, cy + hh * 0.75, fill_rgb=(255, 245, 245), stroke_rgb=red, width_px=2.3, radius_px=1.5)
+            self.line((cx - hw * 0.92, cy + hh * 0.75), (cx + hw * 0.92, cy - hh * 0.75), red, width_px=2.0)
+        elif sym_key == "cool_ac":
+            self.rect(cx - hw * 0.92, cy - hh * 0.75, cx + hw * 0.92, cy + hh * 0.75, fill_rgb=(238, 246, 255), stroke_rgb=blue, width_px=2.3, radius_px=1.5)
+            self.line((cx - hw * 0.92, cy + hh * 0.75), (cx + hw * 0.92, cy - hh * 0.75), blue, width_px=2.0)
+        elif sym_key == "supply_150":
+            for dy_s in (-4.2, 4.2):
+                p0, p1 = (cx - hw * 0.85, cy + dy_s), (cx + hw * 0.85, cy + dy_s)
+                self.line(p0, p1, blue, width_px=2.2)
+                self.polyline([(p1[0] - 5.0, p1[1] - 2.6), p1, (p1[0] - 5.0, p1[1] + 2.6)], blue, width_px=1.9)
+        elif sym_key == "pipe_fan":
+            r_f = min(hw, hh) * 0.78
+            self.circle(cx - 4.0, cy + 1.0, r_f, fill_rgb=(246, 255, 249), stroke_rgb=green, width_px=2.2)
+            self.line((cx - 4.0 - r_f * 0.65, cy + 1.0 - r_f * 0.65), (cx - 4.0 + r_f * 0.65, cy + 1.0 + r_f * 0.65), green, width_px=1.6)
+            self.line((cx - 4.0 - r_f * 0.65, cy + 1.0 + r_f * 0.65), (cx - 4.0 + r_f * 0.65, cy + 1.0 - r_f * 0.65), green, width_px=1.6)
+            ax = cx + r_f + 4.5
+            self.line((ax, cy + hh * 0.75), (ax, cy - hh * 0.80), green, width_px=2.1)
+            self.polyline([(ax - 3.5, cy - hh * 0.80 + 4.5), (ax, cy - hh * 0.80), (ax + 3.5, cy - hh * 0.80 + 4.5)], green, width_px=1.9)
+        elif sym_key == "uf_duct":
+            self.line((cx - hw * 0.90, cy - 3.2), (cx + hw * 0.90, cy - 3.2), teal, width_px=2.3)
+            self.line((cx - hw * 0.90, cy + 3.2), (cx + hw * 0.90, cy + 3.2), teal, width_px=2.3)
+        elif sym_key == "fp_board":
+            pts = [(cx - hw * 0.92, cy - hh * 0.62), (cx + hw * 0.92, cy - hh * 0.62), (cx + hw * 0.92, cy + hh * 0.62), (cx - hw * 0.92, cy + hh * 0.62)]
+            self.polygon(pts, fill_rgb=(224, 244, 254), stroke_rgb=teal, width_px=2.1, hatch_rgb=teal, hatch_step_px=7.0, hatch_width_px=1.5)
+        elif sym_key == "jintsuko":
+            self.rect(cx - hw * 0.92, cy - hh * 0.58, cx + hw * 0.92, cy + hh * 0.58, fill_rgb=(255, 242, 242), stroke_rgb=red, width_px=2.3)
+            self.line((cx - hw * 0.92, cy - hh * 0.58), (cx + hw * 0.92, cy + hh * 0.58), red, width_px=1.9)
+            self.line((cx - hw * 0.92, cy + hh * 0.58), (cx + hw * 0.92, cy - hh * 0.58), red, width_px=1.9)
+
+    def capsule_room_badge(
+        self,
+        cx: float,
+        cy: float,
+        no: int,
+        floor: str,
+        room_name: str,
+        temp_str: str,
+        *,
+        size_px: float = 17.5,
+        border_rgb: tuple[int, int, int] | None = None,
+        text_rgb: tuple[int, int, int] | None = None,
+        status_dot_rgb: tuple[int, int, int] | None = None,
+    ) -> tuple[float, float, float, float]:
+        m = re.search(r"[-+]?\d+(?:\.\d+)?", str(temp_str))
+        val = float(m.group(0)) if m else 20.0
+        return self.room_thermal_card(cx, cy, no, floor, room_name, val, None)
+
+    @staticmethod
+    def measure_capsule(room_name: str, temp_str: str, size_px: float = 17.5, has_dot: bool = False) -> tuple[float, float]:
+        return _VectorPage.measure_room_thermal_card(10, room_name, 20.0, None)
+
+
+def _write_vector_pdf(out_path: Path, pages: list[_VectorPage]) -> None:
+    objs: list[bytes] = []
+
+    def add_obj(body: bytes) -> int:
+        objs.append(body)
+        return len(objs)
+
+    f1_id = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    f2_id = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+
+    fd3_id = add_obj(
+        b"<< /Type /FontDescriptor /FontName /HiraKakuProN-W3 /Flags 4 "
+        b"/FontBBox [-100 -250 1100 900] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 750 /StemV 60 >>"
+    )
+    cid3_id = add_obj(
+        f"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HiraKakuProN-W3 "
+        f"/CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> "
+        f"/FontDescriptor {fd3_id} 0 R /DW 1000 >>".encode("ascii")
+    )
+    f3_id = add_obj(
+        f"<< /Type /Font /Subtype /Type0 /BaseFont /HiraKakuProN-W3 "
+        f"/Encoding /UniJIS-UTF16-H /DescendantFonts [{cid3_id} 0 R] >>".encode("ascii")
+    )
+
+    fd4_id = add_obj(
+        b"<< /Type /FontDescriptor /FontName /HiraKakuProN-W6 /Flags 4 "
+        b"/FontBBox [-100 -250 1100 900] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 750 /StemV 96 >>"
+    )
+    cid4_id = add_obj(
+        f"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HiraKakuProN-W6 "
+        f"/CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> "
+        f"/FontDescriptor {fd4_id} 0 R /DW 1000 >>".encode("ascii")
+    )
+    f4_id = add_obj(
+        f"<< /Type /Font /Subtype /Type0 /BaseFont /HiraKakuProN-W6 "
+        f"/Encoding /UniJIS-UTF16-H /DescendantFonts [{cid4_id} 0 R] >>".encode("ascii")
+    )
+
+    gs_entries = " ".join(
+        f"/{name} << /Type /ExtGState /ca {alpha:.2f} /CA {(0.96 if name == 'GS96' else 1.0):.2f} >>"
+        for alpha, name in _VectorPage._ALPHA_STATES.items()
+    )
+    res_id = add_obj(
+        f"<< /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R /F3 {f3_id} 0 R /F4 {f4_id} 0 R >> "
+        f"/ExtGState << {gs_entries} >> >>".encode("ascii")
+    )
+
+    pages_tree_id = add_obj(b"")
+    page_ids: list[int] = []
+    for pg in pages:
+        raw_stream = ("\n".join(pg.ops)).encode("latin1")
+        comp = zlib.compress(raw_stream, level=6)
+        c_id = add_obj(
+            f"<< /Length {len(comp)} /Filter /FlateDecode >>\nstream\n".encode("ascii")
+            + comp
+            + b"\nendstream"
+        )
+        p_id = add_obj(
+            f"<< /Type /Page /Parent {pages_tree_id} 0 R "
+            f"/MediaBox [0 0 {PDF_W_PT:.2f} {PDF_H_PT:.2f}] "
+            f"/Resources {res_id} 0 R /Contents {c_id} 0 R >>".encode("ascii")
+        )
+        page_ids.append(p_id)
+
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objs[pages_tree_id - 1] = f"<< /Type /Pages /Kids [{kids_str}] /Count {len(page_ids)} >>".encode("ascii")
+    cat_id = add_obj(f"<< /Type /Catalog /Pages {pages_tree_id} 0 R >>".encode("ascii"))
+
+    buf = bytearray(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for idx, body in enumerate(objs, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{idx} 0 obj\n".encode("ascii"))
+        buf.extend(body)
+        buf.extend(b"\nendobj\n")
+
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {len(offsets)} /Root {cat_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    out_path.write_bytes(bytes(buf))
+
+
+# =============================================================================
+# Architectural De-Cluttering, Boundary-Orthogonal Arrows & Monoline Chrome
+# =============================================================================
+
+_DROP_ROLES = {"dimension", "aux", "hatch", "insulation", "added-insulation", "frame", "site", "fill"}
+_GRID_ROLES = {"grid", "aux-grid", "grid-and-insulation"}
+_STRUCT_ROLES = {"wall", "wall-face", "wall-core", "exterior-layers", "column", "structure", "foundation"}
+_OPENING_ROLES = {"window", "door", "openings", "stair"}
+_FIXTURE_ROLES = {"furniture", "equipment", "symbols"}
+
+
+def _clip_segment_to_box(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    box: tuple[float, float, float, float],
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    x0, y0 = p0
+    x1, y1 = p1
+    dx, dy = x1 - x0, y1 - y0
+    xmin, ymin, xmax, ymax = box
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x0 - xmin), (dx, xmax - x0), (-dy, y0 - ymin), (dy, ymax - y0)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    if t0 > t1:
+        return None
+    return ((x0 + t0 * dx, y0 + t0 * dy), (x0 + t1 * dx, y0 + t1 * dy))
+
+
+def _draw_vector_cad_backdrop(
+    pg: _VectorPage,
+    backdrop: dict[str, Any],
+    story_meta: dict[str, Any],
+    map_pt,
+    house_bb_mm: tuple[float, float, float, float],
+    occ: _OccupancyTracker | None = None,
+    *,
+    mode: str = "detail_floor",
+) -> None:
+    reg = (story_meta.get("registration") or {}).get("offset") or [0.0, 0.0]
+    dx_b, dy_b = float(reg[0]), float(reg[1])
+    sc = float(story_meta.get("scale") or backdrop.get("scale") or 100.0)
+    hx0, hy0, hx1, hy1 = house_bb_mm
+    solid_box = (hx0 - 550.0, hy0 - 550.0, hx1 + 550.0, hy1 + 550.0)
+    grid_box = (hx0 - 160.0, hy0 - 160.0, hx1 + 160.0, hy1 + 160.0)
+
+    def to_bld(px_mm: float, py_mm: float) -> tuple[float, float]:
+        return (px_mm * sc + dx_b, py_mm * sc + dy_b)
+
+    for seg in backdrop.get("lines") or []:
+        if len(seg) < 5:
+            continue
+        role = str(seg[6]) if len(seg) > 6 else "unknown"
+        if role in _DROP_ROLES:
+            continue
+        sty = int(seg[5]) if len(seg) > 5 else 1
+        is_grid = (role in _GRID_ROLES) or (sty >= 2)
+        if is_grid and mode in ("detail_crawl", "client_clean"):
+            continue
+        if mode == "detail_crawl" and role in (_FIXTURE_ROLES | {"door", "window", "openings", "roof", "other"}):
+            continue
+
+        b0 = to_bld(float(seg[0]), float(seg[1]))
+        b1 = to_bld(float(seg[2]), float(seg[3]))
+        clipped = _clip_segment_to_box(b0, b1, grid_box if is_grid else solid_box)
+        if clipped is None:
+            continue
+        c0, c1 = clipped
+        if math.hypot(c1[0] - c0[0], c1[1] - c0[1]) < 35.0:
+            continue
+        p0, p1 = map_pt(c0), map_pt(c1)
+
+        if is_grid:
+            pg.line(p0, p1, (222, 228, 236), width_px=0.60, dash_px=(6.0, 6.0))
+        elif role in _STRUCT_ROLES or (role == "unknown" and int(seg[4]) in (2, 6, 8, 101)):
+            if mode == "client_clean":
+                pg.line(p0, p1, (48, 58, 72), width_px=1.80)
+            elif mode == "detail_crawl":
+                pg.line(p0, p1, (140, 150, 164), width_px=1.20)
+            else:
+                pg.line(p0, p1, (88, 98, 114), width_px=1.55)
+        elif role in _OPENING_ROLES:
+            pg.line(p0, p1, (120, 130, 146), width_px=1.00)
+        elif role in _FIXTURE_ROLES:
+            pg.line(p0, p1, (182, 190, 202), width_px=0.78)
+        else:
+            if mode != "detail_crawl":
+                pg.line(p0, p1, (166, 174, 186), width_px=0.80)
+
+    if mode != "detail_crawl":
+        for arc in backdrop.get("arcs") or []:
+            if len(arc) < 6:
+                continue
+            role = str(arc[6]) if len(arc) > 6 else "unknown"
+            if role in (_DROP_ROLES | _GRID_ROLES):
+                continue
+            r_b = float(arc[2]) * sc
+            sweep = float(arc[4])
+            if r_b > 1150.0 and abs(sweep) < 5.8:
+                continue
+            if mode == "client_clean" and role in ("equipment", "other") and r_b > 500.0:
+                continue
+            bc = to_bld(float(arc[0]), float(arc[1]))
+            if not (hx0 - 300.0 <= bc[0] <= hx1 + 300.0 and hy0 - 300.0 <= bc[1] <= hy1 + 300.0):
+                continue
+            start = float(arc[3])
+            steps = max(8, min(28, int(abs(sweep) / (math.pi / 14)) + 1))
+            pts = [
+                map_pt((bc[0] + r_b * math.cos(start + sweep * k / steps), bc[1] + r_b * math.sin(start + sweep * k / steps)))
+                for k in range(steps + 1)
+            ]
+            pg.polyline(pts, (164, 172, 184) if mode == "detail_floor" else (182, 190, 202), width_px=0.80)
+
+    if mode == "detail_floor":
+        for t in backdrop.get("texts") or []:
+            if len(t) < 6:
+                continue
+            role = str(t[6]) if len(t) > 6 else "unknown"
+            if role in (_DROP_ROLES | _GRID_ROLES):
+                continue
+            raw_txt = unicodedata.normalize("NFKC", str(t[5])).strip()
+            if not raw_txt or len(raw_txt) > 14 or _NOISY_CAD_TEXT_RE.search(raw_txt):
+                continue
+            bt = to_bld(float(t[0]), float(t[1]))
+            if not (hx0 + 40.0 <= bt[0] <= hx1 - 40.0 and hy0 + 40.0 <= bt[1] <= hy1 - 40.0):
+                continue
+            px, py = map_pt(bt)
+            tw, th = pg.text(px, py - 6.0, raw_txt, 10.0, (148, 156, 168), bold=False, align="left")
+            if occ is not None:
+                occ.cad_rects.append((px, py - 6.0, px + tw, py - 6.0 + th))
+
+
+def _poly_edges_mm(polys: list[list[list[float]]]) -> list[tuple[float, float, float, float]]:
+    edges: list[tuple[float, float, float, float]] = []
+    for poly in polys:
+        n = len(poly)
+        if n < 3:
+            continue
+        for i in range(n):
+            p0, p1 = poly[i], poly[(i + 1) % n]
+            edges.append((float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1])))
+    return edges
+
+
+def _compute_boundary_arrow_px(
+    polys_a: list[list[list[float]]],
+    cen_a_mm: tuple[float, float],
+    polys_b: list[list[list[float]]],
+    cen_b_mm: tuple[float, float],
+    map_pt,
+    *,
+    slot_idx: int = 0,
+    arrow_len_px: float = 40.0,
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    edges_a = _poly_edges_mm(polys_a)
+    edges_b = _poly_edges_mm(polys_b)
+    best_shared: tuple[float, str, float, float, float, float] | None = None
+
+    for ax0, ay0, ax1, ay1 in edges_a:
+        is_av = abs(ax0 - ax1) <= 25.0 and abs(ay1 - ay0) >= 240.0
+        is_ah = abs(ay0 - ay1) <= 25.0 and abs(ax1 - ax0) >= 240.0
+        if not (is_av or is_ah):
+            continue
+        for bx0, by0, bx1, by1 in edges_b:
+            if is_av and abs(bx0 - bx1) <= 25.0 and abs(by1 - by0) >= 240.0:
+                xa, xb = 0.5 * (ax0 + ax1), 0.5 * (bx0 + bx1)
+                if abs(xa - xb) <= 380.0:
+                    lo = max(min(ay0, ay1), min(by0, by1))
+                    hi = min(max(ay0, ay1), max(by0, by1))
+                    ov = hi - lo
+                    if ov >= 260.0 and (best_shared is None or ov > best_shared[0]):
+                        best_shared = (ov, "V", xa, xb, lo, hi)
+            elif is_ah and abs(by0 - by1) <= 25.0 and abs(bx1 - bx0) >= 240.0:
+                ya, yb = 0.5 * (ay0 + ay1), 0.5 * (by0 + by1)
+                if abs(ya - yb) <= 380.0:
+                    lo = max(min(ax0, ax1), min(bx0, bx1))
+                    hi = min(max(ax0, ax1), max(bx0, bx1))
+                    ov = hi - lo
+                    if ov >= 260.0 and (best_shared is None or ov > best_shared[0]):
+                        best_shared = (ov, "H", ya, yb, lo, hi)
+
+    half_l = arrow_len_px * 0.5
+    if best_shared is not None:
+        ov, orient, pa_c, pb_c, lo, hi = best_shared
+        shift_frac = 0.0 if slot_idx == 0 else (0.22 if slot_idx % 2 == 1 else -0.22)
+        t_pos = 0.5 + shift_frac
+        mid_span = lo + max(0.18, min(0.82, t_pos)) * ov
+        mid_line = 0.5 * (pa_c + pb_c)
+        if orient == "V":
+            mp_px = map_pt((mid_line, mid_span))
+            sgn_x = 1.0 if map_pt(cen_b_mm)[0] >= map_pt(cen_a_mm)[0] else -1.0
+            return ((mp_px[0] - sgn_x * half_l, mp_px[1]), (mp_px[0] + sgn_x * half_l, mp_px[1]))
+        mp_px = map_pt((mid_span, mid_line))
+        sgn_y = 1.0 if map_pt(cen_b_mm)[1] >= map_pt(cen_a_mm)[1] else -1.0
+        return ((mp_px[0], mp_px[1] - sgn_y * half_l), (mp_px[0], mp_px[1] + sgn_y * half_l))
+
+    pa_px, pb_px = map_pt(cen_a_mm), map_pt(cen_b_mm)
+    dx, dy = pb_px[0] - pa_px[0], pb_px[1] - pa_px[1]
+    L = math.hypot(dx, dy)
+    if L < 22.0:
+        return None
+    mx, my = 0.5 * (pa_px[0] + pb_px[0]), 0.5 * (pa_px[1] + pb_px[1])
+    ux, uy = dx / L, dy / L
+    use_h = min(half_l, L * 0.34)
+    return ((mx - ux * use_h, my - uy * use_h), (mx + ux * use_h, my + uy * use_h))
+
+
+def _draw_vec_sheet_frame(
+    pg: _VectorPage,
+    title: str,
+    right_note: str,
+    *,
+    subtitle_tag: tuple[str, tuple[int, int, int]] | None = None,
+) -> None:
+    """Monoline-Bold architectural top bar (`80px` height, `2.6px` solid `#18202C` bottom divider)."""
+    pg.rect(0.0, 0.0, float(PAGE_W), 80.0, fill_rgb=INK_TOKENS["surface"])
+    pg.line((0.0, 80.0), (float(PAGE_W), 80.0), INK_TOKENS["mono_ink"], width_px=2.6)
+    tw_t, _ = pg.text(44.0, 22.0, title, 30.0, INK_TOKENS["text_primary"], bold=True)
+    if subtitle_tag:
+        p_txt, p_col = subtitle_tag
+        is_alert = p_col == INK_TOKENS["warning"] or p_col == INK_TOKENS["bq_red"]
+        pg.text_tag(
+            44.0 + tw_t + 18.0, 40.0, p_txt, 13.5,
+            (255, 255, 255) if is_alert else INK_TOKENS["text_primary"],
+            bold=True, align="left",
+            fill_rgb=INK_TOKENS["bq_red"] if is_alert else INK_TOKENS["raised"],
+            border_rgb=INK_TOKENS["mono_ink"],
+            border_w=2.0,
+            pad_x=10.0, pad_y=4.0, radius_px=4.0, fill_alpha=1.0,
+        )
     if right_note:
-        rn = _safe_text(right_note)
-        rw, _ = _text_size(draw, rn, f_sub)
-        draw.text((w - m - 24 - rw, m + 28), rn, fill=COLORS["slate"], font=f_sub)
+        pg.text(PAGE_W - 44.0, 30.0, right_note, 14.5, INK_TOKENS["text_primary"], bold=True, align="right")
 
 
 def _auto_build_notes_lines(
@@ -529,61 +1486,49 @@ def _auto_build_notes_lines(
     review_gate: dict[str, Any],
 ) -> list[str]:
     lines: list[str] = []
-    t_hab = float((review_gate.get("targets") or {}).get("habitableMinC", 23.0))
-    if review_gate.get("requiresDesignerReview"):
-        for r in review_gate.get("reasons") or []:
-            lines.append(f"1）要設計確認: {r}")
+    adv = (winter_res or {}).get("placementAdvisor") or (summer_res or {}).get("placementAdvisor") or {}
+    tls = adv.get("roomTrafficLights") or []
+    dz = adv.get("deadZones") or {}
+    excl_2f = dz.get("excluded2FRooms") or []
+    ovh_2f = dz.get("overhangFloorRooms") or []
+    uf_rec = (adv.get("underfloorAcPlacement") or {}).get("recommended")
+    uf_cands = (adv.get("underfloorAcPlacement") or {}).get("candidates") or []
+    cool_adv = adv.get("coolingAcPlacement") or {}
+    cool_rec = cool_adv.get("recommendedMain")
+    aux_v = cool_adv.get("aux1FCoolingVerdict") or {}
+
+    if excl_2f:
+        ex_names = "・".join(f"2F {e['roomName']}" for e in excl_2f[:3])
+        lines.append(f"1. 経路確認: {ex_names} は直下1F制約によりふかし壁設置の再確認要")
+    elif tls:
+        ok_cnt = sum(1 for r in tls if r.get("trafficLight") == "green")
+        warn_cnt = len(tls) - ok_cnt
+        lines.append(f"1. 循環診断: 適正 {ok_cnt}室 / 確認推奨 {warn_cnt}室（全2F居室のふかし壁確保）")
     else:
-        lines.append(f"1）冬季居室 >= {t_hab:.1f}℃、居室間温度差 <= 3.5℃の目標を満たしています。")
+        t_hab = float((review_gate.get("targets") or {}).get("habitableMinC", 20.0))
+        lines.append(f"1. 室温基準: 冬季居室 {t_hab:.1f}°C以上・温度差 3.5°C以内の検証結果")
 
-    g = (winter_res or {}).get("heatSourceGuidance")
-    if g:
-        lines.append(
-            f"2）必要熱源提案: 設定 {g.get('requiredHeatSourceTempC')}℃ / 負荷 {float(g.get('heatingLoadW', 0))/1000.0:.2f}kW ({g.get('suggestedAcCapacity')}) で{t_hab:.0f}℃達成可。"
+    if uf_rec:
+        cmp_note = f"（次点比 {uf_rec['minHabitableC'] - uf_cands[1]['minHabitableC']:+.1f}°C）" if len(uf_cands) >= 2 else ""
+        lines.append(f"2. 床下暖房AC推奨: {uf_rec['label']}[区画{uf_rec['crawlBlockNo']}] 居室 {uf_rec['minHabitableC']:.1f}〜{uf_rec['maxHabitableC']:.1f}°C{cmp_note}")
+    if cool_rec:
+        aux_msg = (
+            f"＋1F補助AC({aux_v.get('recommendedKw', 2.0):.1f}kW)併用推奨({aux_v.get('ldkTempWithoutAuxC')}→{aux_v.get('ldkTempWithAuxC')}°C)"
+            if aux_v.get("needed")
+            else f"（2F単独で1F LDK {aux_v.get('ldkTempWithoutAuxC', cool_rec['singleAc1FLdkC']):.1f}°C）"
         )
-    elif winter_res:
-        uf = winter_res.get("underfloorTempC")
-        cold = [r["name"] for r in winter_res.get("rooms", []) if r.get("zoneKind") == "habitable" and float(r.get("coreLowerTempC", 99)) < t_hab]
-        if cold:
-            lines.append(f"2）{t_hab:.0f}℃未満の居室: {', '.join(cold[:4])}（推奨床ガラリA案または放熱調整を検討）")
-        elif uf is not None:
-            lines.append(f"2）床下平均温度は {uf:.1f}℃、暖房負荷は {float(winter_res.get('totalLoadW', 0))/1000.0:.2f}kW です。")
-
-    fnd_c = uvalue_res.get("foundationComparison") or {}
-    chases = (winter_res or {}).get("chaseAudit") or []
-    if fnd_c:
-        pass_cnt = sum(1 for c in chases if c.get("pass008"))
-        lines.append(
-            f"3）基礎式: 基礎{fnd_c.get('selectedMethod', 'A')} (B/A差 {fnd_c.get('diffPctBvsA', 0):+.1f}%) | 風道0.08㎡判定: {pass_cnt}/{len(chases)}合格。"
-        )
-    elif recs.get("rooms"):
-        r0 = recs["rooms"][0]
-        dv = (r0.get("avoidNearDoor") or {}).get("deltaVsOptionA") or {}
-        if dv:
-            lines.append(f"3）{r0['roomName']} 床ガラリA案は出入口近傍比で水平最小 {dv.get('perimeterTempC', 0):+.2f}℃ 改善。")
-
-    if summer_res:
-        lines.append(f"4）夏季冷房最大居住域温度: {summer_res.get('habitableMaxCoreC', '-')}℃（床下冷房結露ガード有効）。")
-
-    u_ac = (winter_res or {}).get("upperCoolingAcAudit") or (summer_res or {}).get("upperCoolingAcAudit") or {}
-    m_ac = u_ac.get("mainCoolingAc")
-    if m_ac:
-        st_m = m_ac.get("story", "2F")
-        rm_m = m_ac.get("roomName") or "-"
-        kw_m = m_ac.get("ratedCoolingKw") or "-"
-        th_m = float(m_ac.get("unobstructedBlowMm") or 0.0) / 1000.0
-        tag_m = "検出" if m_ac.get("detected") else "推奨仮設定"
-        mod_s = f" {m_ac['modelCode']}" if m_ac.get("modelCode") else ""
-        aux_s = ""
-        a_ac = u_ac.get("auxCoolingAc1F")
-        if a_ac and a_ac.get("detected"):
-            aux_s = f" + 1F {a_ac.get('roomName', 'LDK')} サブAC({a_ac.get('ratedCoolingKw', 2.2)}kW)"
-        ok_s = "OK" if (m_ac.get("blowClearanceOk") and m_ac.get("placementGrade") != "warning_closed_room") else "要確認"
-        lines.append(f"5）上階冷房AC({tag_m}): {st_m} {rm_m}{mod_s} {kw_m}kW・吹出{th_m:.1f}m({ok_s}){aux_s}。")
-    return lines[:6]
+        lines.append(f"3. 冷房AC推奨: {cool_rec['label']}(2.8kW) {aux_msg}")
+    if ovh_2f:
+        ov_txt = "・".join(f"{o['roomName']}({o['overhangAreaM2']:.1f}m²)" for o in ovh_2f[:2])
+        lines.append(f"4. 外気床注意: 2F {ov_txt} は外気接床範囲を除き床ガラリ配置")
+    return lines[:4]
 
 
-def _generate_pil_pdf(
+# =============================================================================
+# 3-Page Monoline-Bold BAQOOL Vector `SIM結果.pdf` Generator
+# =============================================================================
+
+def _generate_twotrack_vector_pdf(
     out_path: Path,
     building_ir: dict[str, Any],
     uvalue_res: dict[str, Any],
@@ -594,33 +1539,24 @@ def _generate_pil_pdf(
     stage: str,
     review_gate: dict[str, Any],
     input_gate: dict[str, Any] | None = None,
+    plot_plan: dict[str, Any] | None = None,
 ) -> None:
-    from PIL import Image, ImageDraw
-
     W, H = PAGE_W, PAGE_H
-    f_title = _find_font(38, bold=True)
-    f_h2 = _find_font(25, bold=True)
-    f_bold = _find_font(21, bold=True)
-    f_body = _find_font(20, bold=False)
-    f_small = _find_font(17, bold=False)
-    f_cad = _find_font(13, bold=False)
-
     fname = building_ir.get("fileName") or "drawing.jww"
     ua = uvalue_res.get("uaValueWM2K", 0.0)
     eta = uvalue_res.get("etaAC", 0.0)
     grade = uvalue_res.get("insulationGrade", "-")
     city = uvalue_res.get("city", "東京")
+    region_no = uvalue_res.get("region", 6)
+    gate_tag = "基準適合" if review_gate.get("passed") else "設計確認推奨"
+    right_hdr = f"{fname}  |  {city}(地域{region_no}) UA {ua}({grade}) ηAC {eta}%  |  {gate_tag}  |  風量: m³/h"
 
-    # =========================================================================
-    # PAGE 1: Official BAQOOL `シミュレーション結果` Sheet (White Architectural Canvas)
-    # =========================================================================
-    p1 = Image.new("RGB", (W, H), (255, 255, 255))
-    d1 = ImageDraw.Draw(p1)
-    gate_tag = "確認:PASS" if review_gate.get("passed") else "要設計確認"
-    right_hdr = f"{fname}  |  {city}(R{uvalue_res.get('region', 6)}) UA={ua}({grade}) ηAC={eta}%  |  {gate_tag}  |  ※換気量のm3は1時間当たりを示す"
-    _draw_a3_sheet_frame(d1, W, H, "シミュレーション結果", right_hdr, f_title, f_small)
+    wm_tag: tuple[str, tuple[int, int, int]]
     if input_gate and input_gate.get("mode") == "preview" and input_gate.get("watermark"):
-        _draw_text_badge(d1, 560, 74, "PREVIEW (未確認図面・仮計算)", f_small, COLORS["red"], align="left", border_rgb=COLORS["red"], pad_x=10, pad_y=4)
+        wm_lbl = "仮提案検証 (基礎・仕様確定前)" if "仮提案" in str(input_gate.get("watermark")) else "事前検証プレビュー"
+        wm_tag = (wm_lbl, INK_TOKENS["bq_red"])
+    else:
+        wm_tag = ("暖房・冷房 併記SIMシート", INK_TOKENS["mono_ink"])
 
     stories_order: list[str] = []
     for r in model.rooms:
@@ -637,10 +1573,33 @@ def _generate_pil_pdf(
         if bf:
             backdrops_by_file[bf] = bd
 
+    winter_by_ref = {r["ref"]: r for r in ((winter_res or {}).get("rooms") or [])}
+    summer_by_ref = {r["ref"]: r for r in ((summer_res or {}).get("rooms") or [])}
     primary_sim = winter_res or summer_res or {"mode": "heating", "rooms": [], "flows": []}
-    sim_by_ref = {r["ref"]: r for r in primary_sim.get("rooms", [])}
     recs_by_ref = {r["roomRef"]: r for r in recs.get("rooms", [])}
-    t_min, t_max = (15.0, 26.0) if primary_sim.get("mode") == "heating" else (24.0, 31.0)
+
+    proposal = (
+        (winter_res or {}).get("extractionProposal")
+        or (summer_res or {}).get("extractionProposal")
+        or extract_equipment_and_proposal(
+            building_ir, model, uvalue_res,
+            winter_res=winter_res, summer_res=summer_res,
+            upper_ac_audit=(winter_res or {}).get("upperCoolingAcAudit") or (summer_res or {}).get("upperCoolingAcAudit"),
+            recs=recs,
+        )
+    )
+    eq_legend = proposal.get("equipmentLegend") or {}
+    installed_syms = list(eq_legend.get("installedSymbols") or [])
+
+    # Auto-synthesize `plot_plan` if caller didn't pass it so all 15 BAQOOL legend items & symbols always appear!
+    if plot_plan is None:
+        try:
+            from .plot_planner import plan_baqool_plot
+
+            plot_plan = plan_baqool_plot(building_ir, uvalue_res, model, winter_res, summer_res, recs, {})
+        except Exception:
+            plot_plan = {}
+    pp = plot_plan or {}
 
     crawl_blocks = list((winter_res or {}).get("crawlspaceBlocks") or [])
     hashira_room_geom = dict((winter_res or {}).get("hashiraRoomGeom") or {})
@@ -649,56 +1608,139 @@ def _generate_pil_pdf(
     raw_res = (winter_res or {}).get("baqoolRawResult") or {}
     raw_temp_by_no = {int(r["no"]): float(r["temp"]) for r in (raw_res.get("rooms") or [])}
     raw_openings = list(raw_res.get("openings") or [])
+    placement_adv = (winter_res or {}).get("placementAdvisor") or (summer_res or {}).get("placementAdvisor") or {}
+    tl_by_ref = {str(it["roomRef"]): it for it in (placement_adv.get("roomTrafficLights") or [])}
     has_crawl_panel = bool(crawl_blocks)
     is_two_story_pdf = len(stories_order) >= 2
+    r_idx_map = {r.ref: global_no.get(r.ref, i + 1 + len(crawl_blocks)) for i, r in enumerate(model.rooms)}
 
+    # Live symbol quantity counts across all 15 Official BAQOOL Legend items
+    pp_grilles = list(pp.get("floorGrilles") or [])
+    n_yv15079 = sum(1 for g in pp_grilles if "15079" in str(g.get("model") or "YV-15079")) or sum(1 for r in recs.get("rooms", []) if "15079" in str(r.get("grilleSpec", "YV-15079")))
+    n_yv7560 = sum(1 for g in pp_grilles if "7560" in str(g.get("model") or ""))
+    n_return = 1 if (pp.get("returnGrille") or any(s["category"] == "return_grille" for s in installed_syms)) else 0
+    n_hatch = max(
+        1 if (pp.get("underfloorAc") or {}).get("hatch") else 0,
+        sum(1 for s in installed_syms if "点検口" in str(s.get("rawText") or "")),
+    )
+    n_inter = max(
+        sum(1 for op in raw_openings if "室間開口" in str(op.get("name") or "")),
+        sum(1 for s in installed_syms if s["category"] == "inter_room_opening"),
+    )
+    n_fukashi = max(len(pp.get("chases") or []), sum(1 for s in installed_syms if s["category"] == "fukashi_chase"))
+    n_exhaust = max(len(pp.get("exhaustGrilles") or []), sum(1 for s in installed_syms if s["category"] == "exhaust_grille"), (1 if is_two_story_pdf else 0))
+    n_ceil_g = sum(1 for s in installed_syms if s["category"] == "ceiling_grille")
+    n_uf_ac = 1 if (pp.get("underfloorAc") or has_crawl_panel) else 0
+    n_cool_ac = (1 if (pp.get("coolingAc") or summer_res) else 0) + (1 if pp.get("auxCoolingAc1F") else 0)
+    n_supply = max(len(pp.get("supplyDucts") or []), sum(1 for s in installed_syms if s["category"] == "supply_port"), (1 if has_crawl_panel else 0))
+    n_pf = max(len(pp.get("pipeFans") or []), sum(1 for s in installed_syms if s["category"] == "local_exhaust_fan"))
+    pp_fnd = pp.get("foundation") or {}
+    n_duct = 1 if (pp_fnd.get("ductPath") or has_crawl_panel) else 0
+    n_fp = max(len(pp_fnd.get("fpBoardBboxes") or []), (1 if pp_fnd.get("fpBoardBbox") or has_crawl_panel else 0))
+    n_jintsuko = max(
+        len(pp_fnd.get("footingOpenings") or []),
+        len(placement_adv.get("recommendedJintsuko") or []),
+        sum(1 for s in installed_syms if "人通口" in str(s.get("rawText") or "")),
+    )
+    legend_counts: dict[str, int] = {
+        "yv15079": n_yv15079,
+        "yv7560": n_yv7560,
+        "return600": n_return,
+        "hatch600": n_hatch,
+        "inter_open": n_inter,
+        "fukashi": n_fukashi,
+        "exhaust_vb": n_exhaust,
+        "ceil_grille": n_ceil_g,
+        "uf_ac": n_uf_ac,
+        "cool_ac": n_cool_ac,
+        "supply_150": n_supply,
+        "pipe_fan": n_pf,
+        "uf_duct": n_duct,
+        "fp_board": n_fp,
+        "jintsuko": n_jintsuko,
+    }
+
+    def _room_render_polys(rm: Any) -> list[list[list[float]]]:
+        hg_rm = hashira_room_geom.get(rm.ref)
+        if hg_rm and hg_rm.get("sub_polygons"):
+            return hg_rm["sub_polygons"]
+        if len(rm.polygon_mm) >= 3:
+            return [rm.polygon_mm]
+        if getattr(rm, "sub_polygons_mm", None):
+            sps = [p for p in rm.sub_polygons_mm if len(p) >= 3]
+            if sps:
+                return sps
+        sbs = getattr(rm, "sub_bboxes_mm", None) or [rm.bbox_mm]
+        return [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]] for b in sbs]
+
+    def _room_label_cen(rm: Any) -> tuple[float, float]:
+        hg_rm = hashira_room_geom.get(rm.ref)
+        if hg_rm and hg_rm.get("centroid"):
+            return (float(hg_rm["centroid"][0]), float(hg_rm["centroid"][1]))
+        return rm.centroid_mm
+
+    def _story_tight_bbox(s_rooms: list[Any]) -> tuple[float, float, float, float]:
+        xs_all: list[float] = []
+        ys_all: list[float] = []
+        for rm in s_rooms:
+            for pl in _room_render_polys(rm):
+                for pt in pl:
+                    xs_all.append(float(pt[0]))
+                    ys_all.append(float(pt[1]))
+        if xs_all and ys_all:
+            return (min(xs_all), min(ys_all), max(xs_all), max(ys_all))
+        return (
+            min(r.bbox_mm[0] for r in s_rooms),
+            min(r.bbox_mm[1] for r in s_rooms),
+            max(r.bbox_mm[2] for r in s_rooms),
+            max(r.bbox_mm[3] for r in s_rooms),
+        )
+
+    def _room_winter_c(r: Any) -> float | None:
+        wr = winter_by_ref.get(r.ref)
+        return float(wr.get("macroTempC", wr.get("coreLowerTempC", 20.0))) if wr else None
+
+    def _room_summer_c(r: Any) -> float | None:
+        cr = summer_by_ref.get(r.ref)
+        return float(cr.get("coreLowerTempC", cr.get("macroTempC", 26.0))) if cr else None
+
+    # =========================================================================
+    # PAGE 1: 設計・検算用 詳細SIM結果 & BAQOOL標準凡例図 (Monoline Bold!)
+    # =========================================================================
+    p1 = _VectorPage()
+    _draw_vec_sheet_frame(p1, "BAQOOL 温熱・換気シミュレーション結果", right_hdr, subtitle_tag=wm_tag)
     occ = _OccupancyTracker(W, H)
 
-    margin_x = 58
-    vp_top = 122
-    panel_gap = 28
-
+    margin_x = 44.0
+    vp_top = 100.0
+    panel_gap = 24.0
     if has_crawl_panel and is_two_story_pdf:
-        # Official 2-story BAQOOL layout (matches koseki/SIM結果.pdf):
-        # Top row: 1階区割図 (left) | 2階区割図 (right)
-        # Bottom row: 床下区割図 (left) | Conditions + Disclaimer + 【考察と注意事項】 (right)
-        top_h = int((H - vp_top - 64) * 0.56)
-        bot_top = vp_top + top_h + 22
-        bot_h = H - bot_top - 52
-        panel_w = (W - 2 * margin_x - panel_gap) // 2
+        top_h = 1120.0
+        bot_top = vp_top + top_h + 24.0
+        bot_h = H - bot_top - 32.0
+        panel_w = (W - 2.0 * margin_x - panel_gap) * 0.5
         panel_rects = {
             stories_order[0]: (margin_x, vp_top, panel_w, top_h),
             stories_order[1]: (margin_x + panel_w + panel_gap, vp_top, panel_w, top_h),
             "B": (margin_x, bot_top, panel_w, bot_h),
         }
     elif has_crawl_panel and not is_two_story_pdf:
-        # Official 1-story 平屋 BAQOOL layout (matches shinkawa/sai SIM結果.pdf):
-        # Main row: 1階区割図 (left) | 床下区割図 (right)
-        # Bottom band: Conditions + Disclaimer + 【考察と注意事項】
-        main_h = H - vp_top - 298
-        panel_w = (W - 2 * margin_x - panel_gap) // 2
+        main_h = H - vp_top - 340.0
+        panel_w = (W - 2.0 * margin_x - panel_gap) * 0.5
         panel_rects = {
             stories_order[0]: (margin_x, vp_top, panel_w, main_h),
             "B": (margin_x + panel_w + panel_gap, vp_top, panel_w, main_h),
         }
     else:
-        vp_bottom = H - 310
+        vp_bottom = H - 340.0
         panel_count = min(len(stories_order), 2)
-        panel_w = (W - 2 * margin_x - panel_gap * max(panel_count - 1, 0)) // max(panel_count, 1)
+        panel_w = (W - 2.0 * margin_x - panel_gap * max(panel_count - 1, 0)) / max(panel_count, 1)
         panel_h = vp_bottom - vp_top
         panel_rects = {
             sid: (margin_x + pi * (panel_w + panel_gap), vp_top, panel_w, panel_h)
             for pi, sid in enumerate(stories_order[:2])
         }
 
-    # Global sequential block numbering: ①..k (床下), k+1..m (1F), m+1..N (2F)
-    r_idx_map = {r.ref: global_no.get(r.ref, i + 1 + len(crawl_blocks)) for i, r in enumerate(model.rooms)}
-
-    # Draw subtle room temperature tint layer cleanly via RGBA alpha blend so CAD stays crisp
-    tint_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    tdraw = ImageDraw.Draw(tint_layer)
-
-    vp_data: list[dict[str, Any]] = []
     for sid in stories_order[:2]:
         if sid not in panel_rects:
             continue
@@ -707,584 +1749,1016 @@ def _generate_pil_pdf(
         if not s_rooms:
             continue
 
-        bx0 = min(r.bbox_mm[0] for r in s_rooms) - 900.0
-        by0 = min(r.bbox_mm[1] for r in s_rooms) - 900.0
-        bx1 = max(r.bbox_mm[2] for r in s_rooms) + 900.0
-        by1 = max(r.bbox_mm[3] for r in s_rooms) + 900.0
-        cw = pw_cur - 76
-        ch = ph_cur - 90
+        hx0, hy0, hx1, hy1 = _story_tight_bbox(s_rooms)
+        bx0, by0, bx1, by1 = hx0 - 680.0, hy0 - 680.0, hx1 + 680.0, hy1 + 680.0
+        cw, ch = pw_cur - 64.0, ph_cur - 84.0
         scale = min(cw / max(bx1 - bx0, 1.0), ch / max(by1 - by0, 1.0))
-        ox = px0 + 38 + (cw - (bx1 - bx0) * scale) * 0.5
-        oy = py0 + 58 + (ch - (by1 - by0) * scale) * 0.5
+        ox = px0 + 32.0 + (cw - (bx1 - bx0) * scale) * 0.5
+        oy = py0 + 54.0 + (ch - (by1 - by0) * scale) * 0.5
+        map_pt = lambda pt, ox_=ox, oy_=oy, bx0_=bx0, by1_=by1, sc_=scale: (
+            ox_ + (float(pt[0]) - bx0_) * sc_,
+            oy_ + (by1_ - float(pt[1])) * sc_,
+        )
 
-        def make_mapper(ox_=ox, oy_=oy, bx0_=bx0, by1_=by1, sc_=scale):
-            return lambda pt: (ox_ + (float(pt[0]) - bx0_) * sc_, oy_ + (by1_ - float(pt[1])) * sc_)
-
-        def _room_render_polys(rm: Any) -> list[list[list[float]]]:
-            hg_rm = hashira_room_geom.get(rm.ref)
-            if hg_rm and hg_rm.get("sub_polygons"):
-                return hg_rm["sub_polygons"]
-            if len(rm.polygon_mm) >= 3:
-                return [rm.polygon_mm]
-            if getattr(rm, "sub_polygons_mm", None):
-                sps = [p for p in rm.sub_polygons_mm if len(p) >= 3]
-                if sps:
-                    return sps
-            sbs = getattr(rm, "sub_bboxes_mm", None) or [rm.bbox_mm]
-            return [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]] for b in sbs]
-
-        def _room_label_cen(rm: Any) -> tuple[float, float]:
-            hg_rm = hashira_room_geom.get(rm.ref)
-            if hg_rm and hg_rm.get("centroid"):
-                return (float(hg_rm["centroid"][0]), float(hg_rm["centroid"][1]))
-            return rm.centroid_mm
-
-        map_pt = make_mapper()
-        for r in s_rooms:
-            sr = sim_by_ref.get(r.ref, {})
-            tc = float(sr.get("macroTempC", sr.get("coreLowerTempC", 21.0)))
-            tint = _temp_tint(tc, t_min, t_max)
-            for pr in _room_render_polys(r):
-                pts_px = [map_pt(p) for p in pr]
-                tdraw.polygon(pts_px, fill=(*tint, 40))
-
-        vp_data.append({
-            "sid": sid,
-            "px0": px0,
-            "py0": py0,
-            "pw": pw_cur,
-            "ph": ph_cur,
-            "map_pt": map_pt,
-            "clip_mm": (bx0 - 200.0, by0 - 200.0, bx1 + 200.0, by1 + 200.0),
-            "rooms": s_rooms,
-        })
-
-    p1 = Image.alpha_composite(p1.convert("RGBA"), tint_layer).convert("RGB")
-    d1 = ImageDraw.Draw(p1)
-
-    for vp in vp_data:
-        sid = vp["sid"]
-        px0, py0, pw_cur, ph_cur = vp["px0"], vp["py0"], vp["pw"], vp["ph"]
-        map_pt = vp["map_pt"]
-        s_rooms: list[Any] = vp["rooms"]
-
-        d1.rectangle([(px0, py0), (px0 + pw_cur, py0 + ph_cur)], outline=(140, 152, 168), width=2)
-        d1.rectangle([(px0, py0), (px0 + pw_cur, py0 + 42)], fill=(242, 246, 251), outline=(140, 152, 168), width=1)
-        d1.text((px0 + 18, py0 + 8), _safe_text(f"{sid} 区割図・温度・換気風量分布 (1:{int(round((asm_stories.get(sid) or {}).get('scale') or 100))})"), fill=COLORS["black"], font=f_h2)
-
+        # Monoline-Bold Panel Frame (`2.5px` `#18202C` stroke, `radius = 8px`, bold header bar)
+        zone_acc = INK_TOKENS["bq_blue"] if sid == "1F" else INK_TOKENS["bq_green"]
+        p1.rect(px0, py0, px0 + pw_cur, py0 + ph_cur, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.5, radius_px=8.0)
+        p1.rect(px0 + 1.5, py0 + 1.5, px0 + pw_cur - 1.5, py0 + 44.0, fill_rgb=INK_TOKENS["raised"], radius_px=7.0)
+        p1.line((px0, py0 + 44.0), (px0 + pw_cur, py0 + 44.0), INK_TOKENS["mono_ink"], width_px=2.2)
+        p1.rect(px0 + 14.0, py0 + 9.0, px0 + 58.0, py0 + 35.0, fill_rgb=zone_acc, radius_px=4.0)
+        p1.text(px0 + 36.0, py0 + 13.5, sid, 14.5, (255, 255, 255), bold=True, align="center")
         st_meta = asm_stories.get(sid) or {}
+        sc_disp = int(round(st_meta.get("scale") or 50))
+        p1.text(px0 + 70.0, py0 + 12.0, f"区割・暖房/冷房室温・BAQOOL器具配置 (1:{sc_disp})", 18.5, INK_TOKENS["text_primary"], bold=True)
+        p1.text(px0 + pw_cur - 16.0, py0 + 14.0, "暖=冬季暖房 │ 冷=夏季冷房", 13.0, INK_TOKENS["text_secondary"], bold=True, align="right")
+
+        # 1. Room background tint (`alpha = 0.22`)
+        for r in s_rooms:
+            wt = _room_winter_c(r)
+            ct = _room_summer_c(r)
+            tint = _winter_temp_tint(wt, 16.0, 25.5) if wt is not None else _summer_temp_tint(ct or 26.0)
+            for pr in _room_render_polys(r):
+                p1.polygon([map_pt(p) for p in pr], fill_rgb=tint, fill_alpha=0.22)
+
+        # 2. CAD vector backdrop
         src_base = os.path.basename(str(st_meta.get("sourceFile") or fname))
-        backdrop = backdrops_by_file.get(src_base) or (next(iter(backdrops_by_file.values()), None))
+        backdrop = backdrops_by_file.get(src_base) or next(iter(backdrops_by_file.values()), None)
         if backdrop and (backdrop.get("lines") or backdrop.get("arcs")):
-            _draw_cad_backdrop_in_viewport(d1, backdrop, st_meta, map_pt, vp["clip_mm"], occ, f_cad)
+            _draw_vector_cad_backdrop(p1, backdrop, st_meta, map_pt, (hx0, hy0, hx1, hy1), occ, mode="detail_floor")
         else:
             for r in s_rooms:
-                if len(r.polygon_mm) >= 3:
-                    polys_fb = [r.polygon_mm]
-                elif getattr(r, "sub_polygons_mm", None):
-                    polys_fb = [p for p in r.sub_polygons_mm if len(p) >= 3]
-                else:
-                    sbs = getattr(r, "sub_bboxes_mm", None) or [r.bbox_mm]
-                    polys_fb = [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]] for b in sbs]
-                for pf in polys_fb:
-                    d1.polygon([map_pt(p) for p in pf], outline=(52, 62, 76), width=3)
-                if r.has_exterior:
-                    wx, wy = map_pt(r.window_pt_mm)
-                    d1.rectangle([(wx - 18, wy - 4), (wx + 18, wy + 4)], fill=(220, 244, 255), outline=(14, 124, 188), width=2)
+                for pf in _room_render_polys(r):
+                    p1.polygon([map_pt(p) for p in pf], stroke_rgb=INK_TOKENS["text_secondary"], width_px=2.0)
 
-        # Draw bold opaque 柱芯 block-division borders on top of CAD underlay (matches legend: 1F=blue, 2F=green)
-        blk_col = COLORS["blue"] if sid == "1F" else (COLORS["green"] if sid == "2F" else COLORS["slate"])
+        # 3. Bold `柱芯` Block Borders (`5.2px` monoline + `2.4px` white halo)
         for r in s_rooms:
             for pr in _room_render_polys(r):
                 pts_px = [map_pt(p) for p in pr]
                 if len(pts_px) >= 3:
-                    d1.line(pts_px + [pts_px[0]], fill=blk_col, width=6, joint="curve")
+                    p1.polyline(pts_px, zone_acc, width_px=5.2, closed=True, halo_px=2.4)
 
-        # Office-style subtle grey ghost 1F room numbers inside 2F panel (verify 1F<->2F overlap at a glance!)
-        if sid == "2F":
-            s1_ghost = [r for r in model.rooms if r.story == stories_order[0]]
-            vp_inner = (px0 + 24.0, py0 + 54.0, px0 + pw_cur - 24.0, py0 + ph_cur - 24.0)
-            for r1g in s1_ghost:
-                gno = r_idx_map.get(r1g.ref)
-                if gno is None:
+        # 4. In-Plan Authentic Monoline-Bold BAQOOL Equipment Symbols (`床ガラリ`, `リタン600角`, `ふかし壁`, `給気口`, `排気グリル`, `パイプファン`)
+        vp_bounds = (px0 + 12.0, py0 + 50.0, px0 + pw_cur - 12.0, py0 + ph_cur - 12.0)
+
+        def _register_icon_box(bx: tuple[float, float, float, float]) -> bool:
+            if not (vp_bounds[0] <= bx[0] and bx[2] <= vp_bounds[2] and vp_bounds[1] <= bx[1] and bx[3] <= vp_bounds[3]):
+                return False
+            if any(occ._intersects(bx, pr, pad=1.0) for pr in occ.rects):
+                return False
+            occ.rects.append(bx)
+            return True
+
+        # 4a. Floor Grilles (`YV-15079` solid red / `YV-7560` hollow bold red)
+        st_grilles = [g for g in pp_grilles if str(g.get("story") or "1F") == sid]
+        if st_grilles:
+            for g in st_grilles:
+                pts_g = [map_pt(p) for p in _rot_rect_mm(float(g["xy"][0]), float(g["xy"][1]), max(450.0, float(g.get("widthMm", 600))), max(160.0, float(g.get("depthMm", 150))), float(g.get("angleDeg", 0.0)))]
+                gx_s = [p[0] for p in pts_g]
+                gy_s = [p[1] for p in pts_g]
+                g_box = (min(gx_s) - 2.0, min(gy_s) - 2.0, max(gx_s) + 2.0, max(gy_s) + 2.0)
+                if _register_icon_box(g_box):
+                    is_15079 = "15079" in str(g.get("model") or "YV-15079")
+                    p1.polyline(pts_g, (255, 255, 255), width_px=2.6, closed=True)
+                    p1.polygon(pts_g, fill_rgb=(INK_TOKENS["bq_red"] if is_15079 else (255, 255, 255)), stroke_rgb=INK_TOKENS["bq_red"], width_px=2.2)
+        else:
+            for r in s_rooms:
+                rec = recs_by_ref.get(r.ref)
+                if rec and rec.get("options"):
+                    gx, gy = map_pt(rec["options"][0]["xy"])
+                    if _register_icon_box((gx - 15.0, gy - 6.5, gx + 15.0, gy + 6.5)):
+                        is_15079 = "15079" in str(rec.get("grilleSpec") or "YV-15079")
+                        p1.rect(gx - 14.0, gy - 5.5, gx + 14.0, gy + 5.5, fill_rgb=(INK_TOKENS["bq_red"] if is_15079 else (255, 255, 255)), stroke_rgb=INK_TOKENS["bq_red"], width_px=2.2, radius_px=1.5, halo_px=1.6)
+
+        # 4b. `リタンガラリ 600角` (Red Hatched Square) & `床下点検口 600角` (Green Cross Square) on 1F
+        if sid == "1F":
+            rg = pp.get("returnGrille")
+            if rg and rg.get("xy"):
+                rx_p, ry_p = map_pt(rg["xy"])
+                rs = max(10.0, 300.0 * scale)
+                if _register_icon_box((rx_p - rs - 2.0, ry_p - rs - 2.0, rx_p + rs + 2.0, ry_p + rs + 2.0)):
+                    pts_rg = [(rx_p - rs, ry_p - rs), (rx_p + rs, ry_p - rs), (rx_p + rs, ry_p + rs), (rx_p - rs, ry_p + rs)]
+                    p1.polyline(pts_rg, (255, 255, 255), width_px=2.6, closed=True)
+                    p1.polygon(pts_rg, fill_rgb=(255, 245, 245), stroke_rgb=INK_TOKENS["bq_red"], width_px=2.2, hatch_rgb=INK_TOKENS["bq_red"], hatch_step_px=6.5, hatch_width_px=1.5)
+            ht = (pp.get("underfloorAc") or {}).get("hatch")
+            if ht and ht.get("xy"):
+                hx_p, hy_p = map_pt(ht["xy"])
+                hs = max(9.5, 290.0 * scale)
+                if _register_icon_box((hx_p - hs - 2.0, hy_p - hs - 2.0, hx_p + hs + 2.0, hy_p + hs + 2.0)):
+                    p1.rect(hx_p - hs, hy_p - hs, hx_p + hs, hy_p + hs, fill_rgb=(245, 255, 248), stroke_rgb=INK_TOKENS["bq_green"], width_px=2.2, halo_px=1.5)
+                    p1.line((hx_p - hs, hy_p - hs), (hx_p + hs, hy_p + hs), INK_TOKENS["bq_green"], width_px=1.9)
+                    p1.line((hx_p - hs, hy_p + hs), (hx_p + hs, hy_p - hs), INK_TOKENS["bq_green"], width_px=1.9)
+
+            # `ふかし壁 (60/105)` & `PS` solid blue symbols on 1F
+            for ch_it in pp.get("chases") or []:
+                if not ch_it.get("xy"):
                     continue
-                gx, gy = map_pt(_room_label_cen(r1g))
-                if vp_inner[0] <= gx <= vp_inner[2] and vp_inner[1] <= gy <= vp_inner[3]:
-                    d1.ellipse([(gx - 11.5, gy - 11.5), (gx + 11.5, gy + 11.5)], outline=(170, 178, 190), width=1)
-                    gtxt = str(gno)
-                    gw, gh = _text_size(d1, gtxt, f_cad)
-                    d1.text((gx - gw * 0.5, gy - gh * 0.55), gtxt, fill=(158, 166, 178), font=f_cad)
+                pts_ch = [map_pt(p) for p in _rot_rect_mm(float(ch_it["xy"][0]), float(ch_it["xy"][1]), max(500.0, float(ch_it.get("widthMm", 910))), max(180.0, float(ch_it.get("depthMm", 105)) * 1.6), float(ch_it.get("angleDeg", 0.0)))]
+                cx_s, cy_s = [p[0] for p in pts_ch], [p[1] for p in pts_ch]
+                if _register_icon_box((min(cx_s) - 2.0, min(cy_s) - 2.0, max(cx_s) + 2.0, max(cy_s) + 2.0)):
+                    p1.polyline(pts_ch, (255, 255, 255), width_px=2.4, closed=True)
+                    p1.polygon(pts_ch, fill_rgb=INK_TOKENS["bq_blue"], stroke_rgb=(8, 52, 136), width_px=1.8)
 
-        for r in s_rooms:
-            rec = recs_by_ref.get(r.ref)
-            if rec and rec.get("options"):
-                opt_a = rec["options"][0]
-                gx, gy = map_pt(opt_a["xy"])
-                d1.rectangle([(gx - 15, gy - 7), (gx + 15, gy + 7)], fill=(255, 232, 232), outline=COLORS["red"], width=2)
-                occ.rects.append((gx - 15, gy - 7, gx + 15, gy + 7))
+            # `給気口 150Φ×2` (Bold Blue Twin Arrows on 1F exterior wall)
+            for sd_it in pp.get("supplyDucts") or []:
+                if sd_it.get("xy"):
+                    sx_p, sy_p = map_pt(sd_it["xy"])
+                    if _register_icon_box((sx_p - 15.0, sy_p - 10.0, sx_p + 15.0, sy_p + 10.0)):
+                        p1.rect(sx_p - 14.0, sy_p - 9.0, sx_p + 14.0, sy_p + 9.0, fill_rgb=(255, 255, 255), stroke_rgb=INK_TOKENS["bq_blue"], width_px=1.8, radius_px=3.0)
+                        p1.draw_baqool_official_symbol(sx_p, sy_p, "supply_150", w_px=24.0, h_px=13.0)
 
-        # Draw empirically detected upper/wall-mounted cooling AC markers (2F main AC / 1F aux or bungalow AC)
+        # 4c. `排気グリル VB-GE150P [○○]` & `パイプファン ⊕↑`
+        for eg_it in pp.get("exhaustGrilles") or []:
+            if str(eg_it.get("story") or "2F") == sid and eg_it.get("xy"):
+                ex_p, ey_p = map_pt(eg_it["xy"])
+                if _register_icon_box((ex_p - 16.0, ey_p - 10.0, ex_p + 16.0, ey_p + 10.0)):
+                    p1.draw_baqool_official_symbol(ex_p, ey_p, "exhaust_vb", w_px=28.0, h_px=16.0)
+
+        for pf_it in pp.get("pipeFans") or []:
+            if str(pf_it.get("story") or "1F") == sid and pf_it.get("xy"):
+                fx_p, fy_p = map_pt(pf_it["xy"])
+                if _register_icon_box((fx_p - 13.0, fy_p - 12.0, fx_p + 13.0, fy_p + 12.0)):
+                    p1.draw_baqool_official_symbol(fx_p, fy_p, "pipe_fan", w_px=22.0, h_px=18.0)
+
+        # 5. Upper Cooling AC units (`冷房メインAC [／]` blue slash-box)
         upper_ac_info = (winter_res or {}).get("upperCoolingAcAudit") or (summer_res or {}).get("upperCoolingAcAudit") or {}
+        cool_adv_vp = placement_adv.get("coolingAcPlacement") or {}
+        ac_draw_items: list[tuple[str, list[float], str, str]] = []
         for u_key in ("mainCoolingAc", "auxCoolingAc1F"):
             u_item = upper_ac_info.get(u_key)
-            if not u_item or not u_item.get("detected") or u_item.get("story") != sid or not u_item.get("xy"):
-                continue
-            ax_px, ay_px = map_pt(u_item["xy"])
-            if not (px0 + 14 <= ax_px <= px0 + pw_cur - 14 and py0 + 48 <= ay_px <= py0 + ph_cur - 14):
-                continue
-            wside = str(u_item.get("wallSide") or "N")
-            bdir = str(u_item.get("blowDir") or "S")
-            # Indoor AC box oriented parallel to mounting wall
-            bw_px, bh_px = (22, 8) if wside in ("N", "S") else (8, 22)
-            ac_col = (0, 102, 204)
-            d1.rectangle([(ax_px - bw_px, ay_px - bh_px), (ax_px + bw_px, ay_px + bh_px)], fill=(216, 238, 255), outline=ac_col, width=3)
-            occ.rects.append((ax_px - bw_px, ay_px - bh_px, ax_px + bw_px, ay_px + bh_px))
-            # Blow-direction blue indicator arrow from unit face
-            bvec = {"N": (0, -22), "S": (0, 22), "E": (22, 0), "W": (-22, 0)}.get(bdir, (0, 22))
-            _draw_office_block_arrow(d1, (ax_px, ay_px), (ax_px + bvec[0], ay_px + bvec[1]), ac_col, shaft_px=2.2, head_len_px=8.0, head_w_px=6.5)
-            ac_tag = f"冷房AC {u_item.get('ratedCoolingKw', 2.8)}kW" if u_key == "mainCoolingAc" else f"サブAC {u_item.get('ratedCoolingKw', 2.2)}kW"
-            tw_a, th_a = _text_size(d1, _safe_text(ac_tag), f_cad)
-            vp_b_ac = (px0 + 12.0, py0 + 50.0, px0 + pw_cur - 12.0, py0 + ph_cur - 12.0)
-            lx_a, ly_a, _ = occ.place_clear(ax_px, ay_px - bh_px - th_a * 0.6 - 6.0, tw_a + 10, th_a + 6, align="center", bounds=vp_b_ac)
-            a_rect = _draw_text_badge(d1, lx_a, ly_a, ac_tag, f_cad, ac_col, align="center", border_rgb=ac_col, pad_x=4, pad_y=2)
-            occ.rects.append(a_rect)
+            if u_item and u_item.get("detected") and u_item.get("story") == sid and u_item.get("xy"):
+                tag_s = f"冷房AC {u_item.get('ratedCoolingKw', 2.8)}kW" if u_key == "mainCoolingAc" else f"1F補助AC {u_item.get('ratedCoolingKw', 2.2)}kW"
+                ac_draw_items.append((tag_s, list(u_item["xy"]), str(u_item.get("wallSide") or "N"), str(u_item.get("blowDir") or "S")))
+        if not any("冷房AC" in t for t, *_ in ac_draw_items):
+            rec_m = cool_adv_vp.get("recommendedMain")
+            if rec_m and rec_m.get("story") == sid and rec_m.get("xy"):
+                ac_draw_items.append(("冷房AC 2.8kW", list(rec_m["xy"]), "N", "S"))
+        aux_vd = cool_adv_vp.get("aux1FCoolingVerdict") or {}
+        if sid == "1F" and aux_vd.get("needed") and aux_vd.get("xy") and not any("補助AC" in t for t, *_ in ac_draw_items):
+            ac_draw_items.append((f"1F補助AC {aux_vd.get('recommendedKw', 2.0):.1f}kW", list(aux_vd["xy"]), "E", "W"))
 
+        ac_tags_pending: list[tuple[float, float, str]] = []
+        for ac_tag, ac_xy, wside, bdir in ac_draw_items:
+            ax_px, ay_px = map_pt(ac_xy)
+            if not (vp_bounds[0] <= ax_px <= vp_bounds[2] and vp_bounds[1] <= ay_px <= vp_bounds[3]):
+                continue
+            bw_px, bh_px = (20.0, 7.5) if wside in ("N", "S") else (7.5, 20.0)
+            ac_box = (ax_px - bw_px - 2.0, ay_px - bh_px - 2.0, ax_px + bw_px + 2.0, ay_px + bh_px + 2.0)
+            p1.rect(ax_px - bw_px, ay_px - bh_px, ax_px + bw_px, ay_px + bh_px, fill_rgb=(234, 244, 255), stroke_rgb=INK_TOKENS["bq_blue"], width_px=2.3, radius_px=2.0, halo_px=1.6)
+            p1.line((ax_px - bw_px, ay_px + bh_px), (ax_px + bw_px, ay_px - bh_px), INK_TOKENS["bq_blue"], width_px=1.9)
+            if not any(occ._intersects(ac_box, pr, pad=0.0) for pr in occ.rects):
+                occ.rects.append(ac_box)
+            bvec = {"N": (0.0, -20.0), "S": (0.0, 20.0), "E": (20.0, 0.0), "W": (-20.0, 0.0)}.get(bdir, (0.0, 20.0))
+            p1.block_arrow((ax_px, ay_px), (ax_px + bvec[0], ay_px + bvec[1]), INK_TOKENS["bq_blue"], shaft_px=2.2, head_len_px=8.5, head_w_px=6.8)
+            ac_tags_pending.append((ax_px, ay_px - bh_px - 13.0, ac_tag))
+
+        # 6. Door-Gated Boundary-Orthogonal (`⊥`) Monoline-Bold Block Arrows (`>= 5.0 m³/h`)
         r_by_ref = {r.ref: r for r in s_rooms}
-        flow_labels_pending: list[tuple[float, float, str, tuple[int, int, int]]] = []
+        pair_flows: dict[tuple[str, str], float] = defaultdict(float)
+        max_flow_for_room: dict[str, float] = defaultdict(float)
         for fl in primary_sim.get("flows", []):
-            if float(fl.get("m3h", 0.0)) < 1.0:
-                continue
-            ra = r_by_ref.get(fl["from"])
-            rb = r_by_ref.get(fl["to"])
-            if ra and rb:
-                pa = map_pt(ra.centroid_mm)
-                pb = map_pt(rb.centroid_mm)
-                dx, dy = pb[0] - pa[0], pb[1] - pa[1]
-                L = math.hypot(dx, dy)
-                if L < 24.0:
-                    continue
-                p0 = (pa[0] + 0.25 * dx, pa[1] + 0.25 * dy)
-                p1_pt = (pa[0] + 0.75 * dx, pa[1] + 0.75 * dy)
-                ta = float((sim_by_ref.get(ra.ref) or {}).get("macroTempC", 20.0))
-                tb = float((sim_by_ref.get(rb.ref) or {}).get("macroTempC", 20.0))
-                col = ARROW_FILL_COLORS["red"] if ta >= tb else ARROW_FILL_COLORS["blue"]
-                seg = _draw_office_block_arrow(d1, p0, p1_pt, col, shaft_px=3.5, head_len_px=13.0, head_w_px=9.5)
-                if seg:
-                    occ.arrows.append(seg)
-                    flow_labels_pending.append(((p0[0] + p1_pt[0]) * 0.5, (p0[1] + p1_pt[1]) * 0.5, f"{fl['m3h']:.0f}m³", col))
+            mv = float(fl.get("m3h", 0.0))
+            f_ref, t_ref = str(fl.get("from", "")), str(fl.get("to", ""))
+            if f_ref in r_by_ref and t_ref in r_by_ref and f_ref != t_ref and mv >= 1.0:
+                pair_flows[(f_ref, t_ref)] += mv
+                max_flow_for_room[f_ref] = max(max_flow_for_room[f_ref], mv)
+                max_flow_for_room[t_ref] = max(max_flow_for_room[t_ref], mv)
 
-        vp_bounds = (px0 + 12.0, py0 + 50.0, px0 + pw_cur - 12.0, py0 + ph_cur - 12.0)
+        undirected_pairs: dict[tuple[str, str], tuple[str, str, float]] = {}
+        for (fa, fb), mv in pair_flows.items():
+            key = (fa, fb) if fa < fb else (fb, fa)
+            rev = pair_flows.get((fb, fa), 0.0)
+            if fa < fb or (fb, fa) not in pair_flows:
+                if mv >= rev:
+                    undirected_pairs[key] = (fa, fb, mv - rev if rev < mv * 0.4 else mv)
+                else:
+                    undirected_pairs[key] = (fb, fa, rev - mv if mv < rev * 0.4 else rev)
+
+        flow_labels_pending: list[tuple[float, float, str, tuple[int, int, int]]] = []
+        edge_slot_counter: dict[tuple[str, str], int] = defaultdict(int)
+        for key, (fa, fb, mv) in sorted(undirected_pairs.items(), key=lambda kv: kv[1][2], reverse=True):
+            is_sole_link = (max_flow_for_room[fa] < 5.0 or max_flow_for_room[fb] < 5.0) and mv >= 2.5
+            if mv < 5.0 and not is_sole_link:
+                continue
+            ra, rb = r_by_ref[fa], r_by_ref[fb]
+            slot = edge_slot_counter[key]
+            edge_slot_counter[key] += 1
+            pts_arr = _compute_boundary_arrow_px(
+                _room_render_polys(ra), _room_label_cen(ra),
+                _room_render_polys(rb), _room_label_cen(rb),
+                map_pt, slot_idx=slot, arrow_len_px=40.0,
+            )
+            if not pts_arr:
+                continue
+            ta = _room_winter_c(ra) or 20.0
+            tb = _room_winter_c(rb) or 20.0
+            col = ARROW_FILL_COLORS["red"] if ta >= tb - 0.15 else ARROW_FILL_COLORS["blue"]
+            sw_px = 2.6 if mv < 15.0 else (3.5 if mv < 55.0 else 4.4)
+            seg = p1.block_arrow(pts_arr[0], pts_arr[1], col, shaft_px=sw_px, head_len_px=12.5, head_w_px=sw_px * 2.7)
+            if seg:
+                occ.arrows.append(seg)
+                flow_labels_pending.append((0.5 * (pts_arr[0][0] + pts_arr[1][0]), 0.5 * (pts_arr[0][1] + pts_arr[1][1]), f"{mv:.0f}m³", col))
+
+        # 7. Monoline-Bold Dual-Season `RoomThermalCard` (`[No] 室名` / `暖 XX.X°C │ 冷 XX.X°C`)
+        is_compact_cards = len(s_rooms) >= 8
         for r in s_rooms:
             no = r_idx_map.get(r.ref, 1)
+            wt = _room_winter_c(r)
+            ct = _room_summer_c(r)
             cx, cy = map_pt(_room_label_cen(r))
-            m_rect = _draw_circled_room_marker(d1, cx, cy - 16.0, no, r.story, f_small, radius=13.5)
-            occ.rects.append(m_rect)
+            tl_info = tl_by_ref.get(r.ref) or {}
+            is_excl_risk = bool(tl_info.get("baqoolExcludedRisk"))
+            warn_w = is_excl_risk or (r.zone_kind == "habitable" and wt is not None and wt < 20.0)
+            warn_c = r.zone_kind == "habitable" and ct is not None and ct > 27.0
 
-        for r in s_rooms:
-            sr = sim_by_ref.get(r.ref, {})
-            t_mac = float(sr.get("macroTempC", sr.get("coreLowerTempC", 20.0)))
-            t_perim = float(sr.get("perimeterTempC", t_mac))
-            cx, cy = map_pt(_room_label_cen(r))
-            cold_warn = r.zone_kind == "habitable" and primary_sim.get("mode") == "heating" and t_mac < 20.0
-            t_col = COLORS["red"] if cold_warn else COLORS["black"]
-            border_c = COLORS["red"] if cold_warn else None
-            label = f"{r.name} {t_mac:.1f}℃"
-            tw, th = _text_size(d1, _safe_text(label), f_bold)
-            lx, ly, _ = occ.place_clear(cx, cy + 16.0, tw + 12, th + 8, align="center", bounds=vp_bounds)
-            b_rect = _draw_text_badge(d1, lx, ly, label, f_bold, t_col, align="center", border_rgb=border_c, pad_x=6, pad_y=3)
+            bw_c, bh_c = p1.measure_room_thermal_card(no, r.name, wt, ct, compact=is_compact_cards)
+            lx, ly, _ = occ.place_clear(cx, cy, bw_c + 4.0, bh_c + 4.0, align="center", bounds=vp_bounds)
+            b_rect = p1.room_thermal_card(
+                lx, ly, no, r.story, r.name, wt, ct,
+                compact=is_compact_cards, warn_winter=warn_w, warn_summer=warn_c,
+            )
             occ.rects.append(b_rect)
-            sub_lbl = f"(最小 {t_perim:.1f}℃)"
-            sw, sh = _text_size(d1, _safe_text(sub_lbl), f_cad)
-            sx, sy, s_rect = occ.place_clear(lx, b_rect[3] + sh * 0.5 + 4.0, sw + 8, sh + 4, align="center", bounds=vp_bounds, radii=(0.0, 12.0, 22.0))
-            if not any(occ._intersects(s_rect, pr, pad=1.0) for pr in occ.rects):
-                _draw_text_badge(d1, sx, sy, sub_lbl, f_cad, COLORS["slate"], align="center", pad_x=4, pad_y=2)
-                occ.rects.append(s_rect)
+
+            sub_lbl: str | None = None
+            if is_excl_risk:
+                sub_lbl = "ふかし壁経路 要確認"
+            elif r.story != "1F" and r.overhang_m2 >= 1.0:
+                sub_lbl = f"外気床 {r.overhang_m2:.1f}m²"
+            if sub_lbl:
+                sw, sh = _measure_vec_text(sub_lbl, 11.5, bold=True)
+                sx, sy, s_rect = occ.place_clear(lx, b_rect[3] + sh * 0.5 + 5.0, sw + 14.0, sh + 7.0, align="center", bounds=vp_bounds, radii=(0.0, 14.0, 28.0))
+                if not any(occ._intersects(s_rect, pr, pad=1.5) for pr in occ.rects):
+                    pr_sub = p1.text_tag(
+                        sx, sy, sub_lbl, 11.5,
+                        INK_TOKENS["warning"] if is_excl_risk else INK_TOKENS["text_primary"],
+                        bold=True,
+                        border_rgb=INK_TOKENS["warning"] if is_excl_risk else INK_TOKENS["mono_ink"],
+                        border_w=1.8, pad_x=6.0, pad_y=2.5, radius_px=4.0,
+                    )
+                    occ.rects.append(pr_sub)
+
+        # 8. Monoline-Bold AC tags & `m³` flow boxes
+        for ax_t, ay_t, ac_tag in ac_tags_pending:
+            tw_a, th_a = _measure_vec_text(ac_tag, 12.0, bold=True)
+            lx_a, ly_a, a_cand = occ.place_clear(ax_t, ay_t, tw_a + 14.0, th_a + 7.0, align="center", bounds=vp_bounds)
+            if not any(occ._intersects(a_cand, pr, pad=1.0) for pr in occ.rects):
+                ar = p1.text_tag(lx_a, ly_a, ac_tag, 12.0, INK_TOKENS["bq_blue"], bold=True, fill_rgb=(240, 247, 255), border_rgb=INK_TOKENS["bq_blue"], border_w=2.0, pad_x=6.0, pad_y=2.5, radius_px=4.0)
+                occ.rects.append(ar)
 
         for fx, fy, ftxt, fcol in flow_labels_pending:
-            tw, th = _text_size(d1, _safe_text(ftxt), f_small)
-            px_l, py_l, _ = occ.place_clear(fx, fy, tw + 10, th + 6, align="center", bounds=vp_bounds)
-            f_rect = _draw_text_badge(d1, px_l, py_l, ftxt, f_small, fcol, align="center", pad_x=4, pad_y=2)
-            occ.rects.append(f_rect)
+            tw_f, th_f = _measure_vec_text(ftxt, 12.5, bold=True)
+            px_l, py_l, f_cand = occ.place_clear(fx, fy, tw_f + 12.0, th_f + 6.0, align="center", bounds=vp_bounds)
+            if not any(occ._intersects(f_cand, pr, pad=1.0) for pr in occ.rects):
+                fr = p1.text_tag(px_l, py_l, ftxt, 12.5, fcol, bold=True, border_rgb=fcol, border_w=1.8, pad_x=5.0, pad_y=2.0, radius_px=4.0)
+                occ.rects.append(fr)
 
-    # Render dedicated `床下区割図` Panel (①=給気室 blue, ②=熱源室 red, ③..k=床下)
+    # -------------------------------------------------------------------------
+    # Page 1 Dedicated `床下区割・基礎換気暖房図` Panel (with FP板, ダクト経路, 人通口, 床下AC, 点検口!)
+    # -------------------------------------------------------------------------
     if has_crawl_panel and "B" in panel_rects:
         bx0_p, by0_p, bpw, bph = panel_rects["B"]
-        d1.rectangle([(bx0_p, by0_p), (bx0_p + bpw, by0_p + bph)], outline=(140, 152, 168), width=2)
-        d1.rectangle([(bx0_p, by0_p), (bx0_p + bpw, by0_p + 42)], fill=(242, 246, 251), outline=(140, 152, 168), width=1)
-        d1.text((bx0_p + 18, by0_p + 8), _safe_text(f"床下区割図 (①給気室 / ②熱源室 / ③〜{len(crawl_blocks)}床下)"), fill=COLORS["black"], font=f_h2)
+        p1.rect(bx0_p, by0_p, bx0_p + bpw, by0_p + bph, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.5, radius_px=8.0)
+        p1.rect(bx0_p + 1.5, by0_p + 1.5, bx0_p + bpw - 1.5, by0_p + 44.0, fill_rgb=INK_TOKENS["raised"], radius_px=7.0)
+        p1.line((bx0_p, by0_p + 44.0), (bx0_p + bpw, by0_p + 44.0), INK_TOKENS["mono_ink"], width_px=2.2)
+        p1.rect(bx0_p + 14.0, by0_p + 9.0, bx0_p + 66.0, by0_p + 35.0, fill_rgb=INK_TOKENS["bq_red"], radius_px=4.0)
+        p1.text(bx0_p + 40.0, by0_p + 13.5, "床下", 14.5, (255, 255, 255), bold=True, align="center")
+        p1.text(bx0_p + 78.0, by0_p + 12.0, f"基礎区割・床下熱源プロット (1:給気室 / 2:熱源室 / 3〜{len(crawl_blocks)}:床下)", 18.5, INK_TOKENS["text_primary"], bold=True)
 
         s1_rooms = [r for r in model.rooms if r.story == stories_order[0]]
-        f1_env_tight = (
-            min(r.bbox_mm[0] for r in s1_rooms) - 350.0,
-            min(r.bbox_mm[1] for r in s1_rooms) - 350.0,
-            max(r.bbox_mm[2] for r in s1_rooms) + 350.0,
-            max(r.bbox_mm[3] for r in s1_rooms) + 350.0,
-        ) if s1_rooms else None
-        in_env_bbs = [r.bbox_mm for r in s1_rooms]
+        hx0_1, hy0_1, hx1_1, hy1_1 = _story_tight_bbox(s1_rooms) if s1_rooms else (0.0, 0.0, 9100.0, 7280.0)
+        in_env_bbs = [[hx0_1, hy0_1, hx1_1, hy1_1]]
         for b in crawl_blocks:
             bb = b.get("bbox")
-            if not bb:
-                continue
-            bcx, bcy = (float(bb[0]) + float(bb[2])) * 0.5, (float(bb[1]) + float(bb[3])) * 0.5
-            if f1_env_tight is None or (f1_env_tight[0] <= bcx <= f1_env_tight[2] and f1_env_tight[1] <= bcy <= f1_env_tight[3]):
-                in_env_bbs.append(bb)
-        mx0 = min(bb[0] for bb in in_env_bbs) - 750.0
-        my0 = min(bb[1] for bb in in_env_bbs) - 750.0
-        mx1 = max(bb[2] for bb in in_env_bbs) + 750.0
-        my1 = max(bb[3] for bb in in_env_bbs) + 750.0
-        mcw, mch = bpw - 76, bph - 84
+            if bb:
+                bcx, bcy = (float(bb[0]) + float(bb[2])) * 0.5, (float(bb[1]) + float(bb[3])) * 0.5
+                if hx0_1 - 450.0 <= bcx <= hx1_1 + 450.0 and hy0_1 - 450.0 <= bcy <= hy1_1 + 450.0:
+                    in_env_bbs.append(bb)
+        mx0 = min(bb[0] for bb in in_env_bbs) - 680.0
+        my0 = min(bb[1] for bb in in_env_bbs) - 680.0
+        mx1 = max(bb[2] for bb in in_env_bbs) + 680.0
+        my1 = max(bb[3] for bb in in_env_bbs) + 680.0
+        mcw, mch = bpw - 64.0, bph - 80.0
         msc = min(mcw / max(mx1 - mx0, 1.0), mch / max(my1 - my0, 1.0))
-        mox = bx0_p + 38 + (mcw - (mx1 - mx0) * msc) * 0.5
-        moy = by0_p + 56 + (mch - (my1 - my0) * msc) * 0.5
-        map_b = lambda pt: (mox + (float(pt[0]) - mx0) * msc, moy + (my1 - float(pt[1])) * msc)
+        mox = bx0_p + 32.0 + (mcw - (mx1 - mx0) * msc) * 0.5
+        moy = by0_p + 54.0 + (mch - (my1 - my0) * msc) * 0.5
+        map_b = lambda pt, ox_=mox, oy_=moy, bx0_=mx0, by1_=my1, sc_=msc: (
+            ox_ + (float(pt[0]) - bx0_) * sc_,
+            oy_ + (by1_ - float(pt[1])) * sc_,
+        )
 
-        # Draw subtle 1F CAD underlay clipped tightly to 1F envelope (excludes margin legend tables)
         st1_meta = asm_stories.get(stories_order[0]) or {}
         src1 = os.path.basename(str(st1_meta.get("sourceFile") or fname))
-        bd1 = backdrops_by_file.get(src1) or (next(iter(backdrops_by_file.values()), None))
-        clip_f1 = (f1_env_tight[0] - 250.0, f1_env_tight[1] - 250.0, f1_env_tight[2] + 250.0, f1_env_tight[3] + 250.0) if f1_env_tight else (mx0, my0, mx1, my1)
+        bd1 = backdrops_by_file.get(src1) or next(iter(backdrops_by_file.values()), None)
         if bd1 and (bd1.get("lines") or bd1.get("arcs")):
-            _draw_cad_backdrop_in_viewport(d1, bd1, st1_meta, map_b, clip_f1, occ, f_cad)
+            _draw_vector_cad_backdrop(p1, bd1, st1_meta, map_b, (hx0_1, hy0_1, hx1_1, hy1_1), None, mode="detail_crawl")
 
-        # Draw clipped foundation walls
-        fnd_meta = asm.get("foundation") or {}
-        f1_env = f1_env_tight
-        for fw in (fnd_meta.get("footingWalls") or []):
-            fa, fb = fw["a"], fw["b"]
-            if f1_env and not (f1_env[0] <= fa[0] <= f1_env[2] and f1_env[1] <= fa[1] <= f1_env[3] and f1_env[0] <= fb[0] <= f1_env[2] and f1_env[1] <= fb[1] <= f1_env[3]):
-                continue
-            d1.line([map_b(fa), map_b(fb)], fill=(60, 140, 80), width=3)
+        for epoly in excluded_genkan_polys:
+            if len(epoly) >= 3:
+                p1.polygon(
+                    [map_b(p) for p in epoly],
+                    fill_rgb=(234, 238, 244),
+                    stroke_rgb=(132, 144, 160),
+                    width_px=1.8,
+                    fill_alpha=0.96,
+                    hatch_rgb=(164, 174, 188),
+                    hatch_step_px=11.0,
+                    hatch_width_px=1.2,
+                )
 
-        # Shade ONLY excluded `玄関 土間コンクリート` zones lightly (NEVER exclude `浴室` — official BAQOOL rule!)
-        if excluded_genkan_polys:
-            for epoly in excluded_genkan_polys:
-                if len(epoly) >= 3:
-                    pts_e = [map_b(p) for p in epoly]
-                    d1.polygon(pts_e, fill=(242, 244, 248), outline=(160, 165, 175))
-                    d1.line(pts_e + [pts_e[0]], fill=(160, 165, 175), width=2)
-                    xs_e = [p[0] for p in pts_e]
-                    ys_e = [p[1] for p in pts_e]
-                    d1.line([(min(xs_e), min(ys_e)), (max(xs_e), max(ys_e))], fill=(185, 190, 198), width=1)
-                    d1.line([(min(xs_e), max(ys_e)), (max(xs_e), min(ys_e))], fill=(185, 190, 198), width=1)
-        else:
-            sup_bb = next((cb.get("bbox") for cb in crawl_blocks if int(cb["no"]) == 1 and cb.get("bbox")), None)
-            for r1 in s1_rooms:
-                entries = getattr(r1, "sub_entries", None) or []
-                if not entries:
-                    entries = [{"name": r1.name, "names": [r1.name], "bbox": r1.bbox_mm, "polygon": r1.polygon_mm, "zoneKind": r1.zone_kind}]
-                for ent in entries:
-                    e_name = str(ent.get("name") or "")
-                    e_names = [str(x) for x in (ent.get("names") or [])]
-                    is_genkan = any(k in e_name for k in ("玄関", "ポーチ", "土間")) or any(
-                        ("玄関" in x and "玄関収納" not in x) or "土間" in x or "ポーチ" in x for x in e_names
-                    )
-                    is_pure_hall = ("ホール" in e_name or "ホール" in "".join(e_names)) and not is_genkan
-                    if not is_genkan or is_pure_hall:
-                        continue
-                    ebb = ent.get("bbox") or r1.bbox_mm
-                    if sup_bb and ("ホール" in e_name or any("ホール" in x for x in e_names)):
-                        ox_s = max(0.0, min(float(ebb[2]), float(sup_bb[2])) - max(float(ebb[0]), float(sup_bb[0])))
-                        oy_s = max(0.0, min(float(ebb[3]), float(sup_bb[3])) - max(float(ebb[1]), float(sup_bb[1])))
-                        if ox_s > 250.0 and oy_s > 250.0:
-                            continue
-                    epoly = ent.get("polygon") or []
-                    if len(epoly) >= 3:
-                        pts_e = [map_b(p) for p in epoly]
-                        d1.polygon(pts_e, outline=(160, 165, 175))
-                        d1.line(pts_e + [pts_e[0]], fill=(160, 165, 175), width=2)
-                    else:
-                        ptl = map_b((ebb[0], ebb[3]))
-                        pbr = map_b((ebb[2], ebb[1]))
-                        d1.rectangle([ptl, pbr], outline=(160, 165, 175), width=2)
-
-        # Draw crawlspace 柱芯 polygons: translucent tint for ① 給気室 (blue) and ② 熱源室 (red) so CAD plan stays crisp underneath!
-        b_cen_px: dict[int, tuple[float, float]] = {}
+        b_cen_mm: dict[int, tuple[float, float]] = {}
+        b_polys_mm: dict[int, list[list[list[float]]]] = {}
         ordered_cb = sorted(crawl_blocks, key=lambda b: (2 if int(b["no"]) == 1 else (1 if int(b["no"]) == 2 else 0), int(b["no"])))
-        tint_ov = Image.new("RGBA", p1.size, (0, 0, 0, 0))
-        dtint = ImageDraw.Draw(tint_ov)
         for cb in ordered_cb:
             bno = int(cb["no"])
             bb = cb.get("bbox")
-            c_polys = cb.get("sub_polygons") or ([cb["polygon"]] if cb.get("polygon") else None)
-            if not bb and not c_polys:
+            c_polys = cb.get("sub_polygons") or ([cb["polygon"]] if cb.get("polygon") else ([[[bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]]]] if bb else []))
+            if not c_polys:
                 continue
-            if bno in (1, 2):
-                tfill = (160, 210, 255, 92) if bno == 1 else (255, 165, 165, 74)
-                if c_polys:
-                    for cp in c_polys:
-                        pts_cp = [map_b(p) for p in cp]
-                        if len(pts_cp) >= 3:
-                            dtint.polygon(pts_cp, fill=tfill)
-                else:
-                    dtint.rectangle([map_b((bb[0], bb[3])), map_b((bb[2], bb[1]))], fill=tfill)
-        p1 = Image.alpha_composite(p1.convert("RGBA"), tint_ov).convert("RGB")
-        d1 = ImageDraw.Draw(p1)
-
-        for cb in ordered_cb:
-            bno = int(cb["no"])
-            bb = cb.get("bbox")
-            c_polys = cb.get("sub_polygons") or ([cb["polygon"]] if cb.get("polygon") else None)
-            if not bb and not c_polys:
-                continue
-            col = COLORS["blue"] if bno == 1 else (COLORS["red"] if bno == 2 else (196, 36, 36))
-            lw = 7 if bno in (1, 2) else (4 if len(crawl_blocks) >= 8 else 6)
-            if c_polys:
+            b_polys_mm[bno] = c_polys
+            cen_m = cb.get("centroid") or [((bb[0] + bb[2]) * 0.5), ((bb[1] + bb[3]) * 0.5)]
+            b_cen_mm[bno] = (float(cen_m[0]), float(cen_m[1]))
+            if bno == 1:
+                # `FP板 t=100mm` teal-hatched airtight supply chamber!
                 for cp in c_polys:
-                    pts_cp = [map_b(p) for p in cp]
-                    if len(pts_cp) >= 3:
-                        d1.line(pts_cp + [pts_cp[0]], fill=col, width=lw, joint="curve")
-                cen_mm = cb.get("centroid") or [((bb[0] + bb[2]) * 0.5), ((bb[1] + bb[3]) * 0.5)]
-                b_cen_px[bno] = map_b(cen_mm)
-            else:
-                ptl = map_b((bb[0], bb[3]))
-                pbr = map_b((bb[2], bb[1]))
-                d1.rectangle([ptl, pbr], outline=col, width=lw)
-                b_cen_px[bno] = ((ptl[0] + pbr[0]) * 0.5, (ptl[1] + pbr[1]) * 0.5)
+                    p1.polygon([map_b(p) for p in cp], fill_rgb=(208, 238, 254), fill_alpha=0.48, hatch_rgb=INK_TOKENS["bq_teal"], hatch_step_px=11.0, hatch_width_px=1.1)
+            elif bno == 2:
+                for cp in c_polys:
+                    p1.polygon([map_b(p) for p in cp], fill_rgb=(254, 206, 198), fill_alpha=0.42)
 
-        # Office-style subtle grey ghost 1F room numbers inside 床下区割図 (verify B<->1F overlap at a glance!)
-        b_inner = (bx0_p + 24.0, by0_p + 52.0, bx0_p + bpw - 24.0, by0_p + bph - 24.0)
-        for r1g in s1_rooms:
-            gno = r_idx_map.get(r1g.ref)
-            if gno is None:
-                continue
-            hg_r1 = hashira_room_geom.get(r1g.ref)
-            c1_mm = hg_r1["centroid"] if (hg_r1 and hg_r1.get("centroid")) else r1g.centroid_mm
-            gx, gy = map_b(c1_mm)
-            if b_inner[0] <= gx <= b_inner[2] and b_inner[1] <= gy <= b_inner[3]:
-                d1.ellipse([(gx - 11.5, gy - 11.5), (gx + 11.5, gy + 11.5)], outline=(165, 174, 186), width=1)
-                gtxt = str(gno)
-                gw, gh = _text_size(d1, gtxt, f_cad)
-                d1.text((gx - gw * 0.5, gy - gh * 0.55), gtxt, fill=(150, 160, 174), font=f_cad)
+        for cb in ordered_cb:
+            bno = int(cb["no"])
+            c_polys = b_polys_mm.get(bno) or []
+            col = INK_TOKENS["bq_blue"] if bno == 1 else INK_TOKENS["bq_red"]
+            lw = 5.4 if bno in (1, 2) else (3.8 if len(crawl_blocks) >= 8 else 4.4)
+            for cp in c_polys:
+                pts_cp = [map_b(p) for p in cp]
+                if len(pts_cp) >= 3:
+                    p1.polyline(pts_cp, col, width_px=lw, closed=True, halo_px=2.0)
 
-        # Draw crawlspace-to-crawlspace airflow arrows from baqoolRawResult
+        # `(仮)床下ダクト経路`: Bold Blue Double-Line Duct Path from `給気口` into `①給気室`
+        dpath = list(pp_fnd.get("ductPath") or [])
+        if len(dpath) >= 2:
+            pts_dp = [map_b(pt_d) for pt_d in dpath]
+            for k_d in range(len(pts_dp) - 1):
+                a_d, b_d = pts_dp[k_d], pts_dp[k_d + 1]
+                dx_d, dy_d = b_d[0] - a_d[0], b_d[1] - a_d[1]
+                Ld = math.hypot(dx_d, dy_d)
+                if Ld >= 6.0:
+                    nx_d, ny_d = -dy_d / Ld * 3.2, dx_d / Ld * 3.2
+                    p1.line((a_d[0] + nx_d, a_d[1] + ny_d), (b_d[0] + nx_d, b_d[1] + ny_d), INK_TOKENS["bq_teal"], width_px=2.2)
+                    p1.line((a_d[0] - nx_d, a_d[1] - ny_d), (b_d[0] - nx_d, b_d[1] - ny_d), INK_TOKENS["bq_teal"], width_px=2.2)
+
         b_bounds = (bx0_p + 12.0, by0_p + 50.0, bx0_p + bpw - 12.0, by0_p + bph - 12.0)
-        b_flow_lbls: list[tuple[float, float, str, tuple[int, int, int]]] = []
+        b_pair_flows: dict[tuple[int, int], float] = defaultdict(float)
         for op in raw_openings:
             fn, tn = int(op.get("from", 0)), int(op.get("to", 0))
             mv = float(op.get("m3h", 0.0))
-            if mv < 1.0:
+            if fn in b_cen_mm and tn in b_cen_mm and fn != tn and mv >= 1.0:
+                b_pair_flows[(fn, tn)] += mv
+
+        b_undir: dict[tuple[int, int], tuple[int, int, float]] = {}
+        for (fn, tn), mv in b_pair_flows.items():
+            key_b = (fn, tn) if fn < tn else (tn, fn)
+            rev = b_pair_flows.get((tn, fn), 0.0)
+            if fn < tn or (tn, fn) not in b_pair_flows:
+                b_undir[key_b] = (fn, tn, mv) if mv >= rev else (tn, fn, rev)
+
+        b_flow_lbls: list[tuple[float, float, str, tuple[int, int, int]]] = []
+        for _kb, (fn, tn, mv) in sorted(b_undir.items(), key=lambda kv: kv[1][2], reverse=True):
+            if mv < 5.0 and fn != 1:
                 continue
-            if fn in b_cen_px and tn in b_cen_px:
-                pa, pb = b_cen_px[fn], b_cen_px[tn]
-                dx, dy = pb[0] - pa[0], pb[1] - pa[1]
-                L = math.hypot(dx, dy)
-                if L < 22.0:
-                    continue
-                p0 = (pa[0] + 0.22 * dx, pa[1] + 0.22 * dy)
-                p1_pt = (pa[0] + 0.78 * dx, pa[1] + 0.78 * dy)
-                acol = ARROW_FILL_COLORS["blue"] if fn == 1 else ARROW_FILL_COLORS["red"]
-                seg = _draw_office_block_arrow(d1, p0, p1_pt, acol, shaft_px=3.5, head_len_px=13.0, head_w_px=9.5)
-                if seg:
-                    occ.arrows.append(seg)
-                    b_flow_lbls.append(((p0[0] + p1_pt[0]) * 0.5, (p0[1] + p1_pt[1]) * 0.5, f"{mv:.0f}m³", acol))
+            pts_b = _compute_boundary_arrow_px(
+                b_polys_mm[fn], b_cen_mm[fn],
+                b_polys_mm[tn], b_cen_mm[tn],
+                map_b, arrow_len_px=38.0,
+            )
+            if not pts_b:
+                continue
+            acol = ARROW_FILL_COLORS["blue"] if fn == 1 else ARROW_FILL_COLORS["red"]
+            sw_b = 2.5 if mv < 20.0 else (3.4 if mv < 70.0 else 4.2)
+            seg = p1.block_arrow(pts_b[0], pts_b[1], acol, shaft_px=sw_b, head_len_px=12.0, head_w_px=sw_b * 2.6)
+            if seg:
+                occ.arrows.append(seg)
+                b_flow_lbls.append((0.5 * (pts_b[0][0] + pts_b[1][0]), 0.5 * (pts_b[0][1] + pts_b[1][1]), f"{mv:.0f}m³", acol))
+
+        # `基礎開口希望部 (人通口 ☒)`
+        for jt in (placement_adv.get("recommendedJintsuko") or [])[:8]:
+            jxy = jt.get("xy")
+            if not jxy or len(jxy) < 2:
+                continue
+            jx, jy = map_b(jxy)
+            if not (b_bounds[0] <= jx <= b_bounds[2] and b_bounds[1] <= jy <= b_bounds[3]):
+                continue
+            jw, jh = (13.0, 5.5) if jt.get("orientation") == "H" else (5.5, 13.0)
+            j_box = (jx - jw, jy - jh, jx + jw, jy + jh)
+            if any(occ._intersects(j_box, pr, pad=1.0) for pr in occ.rects):
+                continue
+            p1.rect(jx - jw, jy - jh, jx + jw, jy + jh, fill_rgb=(255, 240, 240), stroke_rgb=INK_TOKENS["bq_red"], width_px=2.0, halo_px=1.2)
+            p1.line((jx - jw, jy - jh), (jx + jw, jy + jh), INK_TOKENS["bq_red"], width_px=1.7)
+            p1.line((jx - jw, jy + jh), (jx + jw, jy - jh), INK_TOKENS["bq_red"], width_px=1.7)
+            occ.rects.append(j_box)
+
+        # `床下暖房用エアコン [／]` + `床下点検口 600角 [☒]`
+        uf_adv_b = placement_adv.get("underfloorAcPlacement") or {}
+        uf_rec_tag_pending: tuple[float, float, str] | None = None
+        for cand_uf in reversed((uf_adv_b.get("candidates") or [])[:2]):
+            uxy = cand_uf.get("xy")
+            if not uxy or len(uxy) < 2:
+                continue
+            ux, uy = map_b(uxy)
+            if not (b_bounds[0] + 10.0 <= ux <= b_bounds[2] - 10.0 and b_bounds[1] + 10.0 <= uy <= b_bounds[3] - 10.0):
+                continue
+            if int(cand_uf.get("rank", 1)) == 1:
+                u_box = (ux - 20.0, uy - 10.0, ux + 20.0, uy + 10.0)
+                p1.rect(ux - 19.0, uy - 9.0, ux + 19.0, uy + 9.0, fill_rgb=(255, 240, 240), stroke_rgb=INK_TOKENS["bq_red"], width_px=2.4, radius_px=2.0, halo_px=1.8)
+                p1.line((ux - 19.0, uy + 9.0), (ux + 19.0, uy - 9.0), INK_TOKENS["bq_red"], width_px=2.0)
+                if not any(occ._intersects(u_box, pr, pad=0.0) for pr in occ.rects):
+                    occ.rects.append(u_box)
+                uf_rec_tag_pending = (ux, uy, f"床下暖房AC 6.0kW ({cand_uf['minHabitableC']:.1f}°C〜)")
+
+        ht_b = (pp.get("underfloorAc") or {}).get("hatch")
+        if ht_b and ht_b.get("xy"):
+            hxb, hyb = map_b(ht_b["xy"])
+            hsb = max(9.5, 280.0 * msc)
+            hb_box = (hxb - hsb - 1.5, hyb - hsb - 1.5, hxb + hsb + 1.5, hyb + hsb + 1.5)
+            if b_bounds[0] <= hb_box[0] and hb_box[2] <= b_bounds[2] and b_bounds[1] <= hb_box[1] and hb_box[3] <= b_bounds[3]:
+                if not any(occ._intersects(hb_box, pr, pad=1.0) for pr in occ.rects):
+                    p1.rect(hxb - hsb, hyb - hsb, hxb + hsb, hyb + hsb, fill_rgb=(245, 255, 248), stroke_rgb=INK_TOKENS["bq_green"], width_px=2.2, halo_px=1.4)
+                    p1.line((hxb - hsb, hyb - hsb), (hxb + hsb, hyb + hsb), INK_TOKENS["bq_green"], width_px=1.8)
+                    p1.line((hxb - hsb, hyb + hsb), (hxb + hsb, hyb - hsb), INK_TOKENS["bq_green"], width_px=1.8)
+                    occ.rects.append(hb_box)
 
         compact_b = len(crawl_blocks) >= 8
-        b_rad = 11.0 if compact_b else 13.0
-        b_font = f_small if compact_b else f_bold
         for cb in crawl_blocks:
             bno = int(cb["no"])
-            if bno not in b_cen_px:
+            if bno not in b_cen_mm:
                 continue
-            cx, cy = b_cen_px[bno]
+            cx, cy = map_b(b_cen_mm[bno])
             bt = raw_temp_by_no.get(bno, float((winter_res or {}).get("heatSourceTempC", 32.0)) if bno == 2 else 20.0)
-            m_rect = _draw_circled_room_marker(d1, cx, cy - (11.0 if compact_b else 14.0), bno, "B", f_small, radius=b_rad)
-            occ.rects.append(m_rect)
-            blbl = (
-                f"{cb.get('name', f'床下{bno}')} {bt:.1f}℃"
-                if (bno in (1, 2) or not compact_b)
-                else f"{bt:.1f}℃"
-            )
-            use_f = f_bold if bno in (1, 2) else b_font
-            tw, th = _text_size(d1, _safe_text(blbl), use_f)
-            lx, ly, _ = occ.place_clear(cx, cy + (12.0 if compact_b else 16.0), tw + 8, th + 5, align="center", bounds=b_bounds)
-            bcol = COLORS["blue"] if bno == 1 else (COLORS["red"] if bno == 2 else COLORS["black"])
-            b_rect = _draw_text_badge(d1, lx, ly, blbl, use_f, bcol, align="center", border_rgb=(bcol if bno in (1, 2) else None), pad_x=(5 if bno in (1, 2) else 3), pad_y=2)
-            occ.rects.append(b_rect)
+            b_name = "給気室" if bno == 1 else ("熱源室" if bno == 2 else ("" if compact_b else cb.get("name", f"床下{bno}")))
+            bw_b, bh_b = p1.measure_room_thermal_card(bno, b_name, bt, None, compact=True)
+            lx_b, ly_b, _ = occ.place_clear(cx, cy, bw_b + 4.0, bh_b + 4.0, align="center", bounds=b_bounds)
+            br = p1.room_thermal_card(lx_b, ly_b, bno, "B", b_name, bt, None, compact=True)
+            occ.rects.append(br)
+
+        if uf_rec_tag_pending is not None:
+            ux, uy, utag = uf_rec_tag_pending
+            tw_u, th_u = _measure_vec_text(utag, 12.0, bold=True)
+            lx_u, ly_u, u_cand = occ.place_clear(ux, uy - 22.0, tw_u + 14.0, th_u + 7.0, align="center", bounds=b_bounds)
+            if not any(occ._intersects(u_cand, pr, pad=1.0) for pr in occ.rects):
+                ur = p1.text_tag(lx_u, ly_u, utag, 12.0, INK_TOKENS["bq_red"], bold=True, fill_rgb=(255, 245, 245), border_rgb=INK_TOKENS["bq_red"], border_w=2.0, pad_x=6.0, pad_y=2.5, radius_px=4.0)
+                occ.rects.append(ur)
 
         for fx, fy, ftxt, fcol in b_flow_lbls:
-            tw, th = _text_size(d1, _safe_text(ftxt), f_small)
-            px_l, py_l, _ = occ.place_clear(fx, fy, tw + 10, th + 6, align="center", bounds=b_bounds)
-            f_rect = _draw_text_badge(d1, px_l, py_l, ftxt, f_small, fcol, align="center", pad_x=4, pad_y=2)
-            occ.rects.append(f_rect)
+            tw_f, th_f = _measure_vec_text(ftxt, 12.0, bold=True)
+            px_l, py_l, f_cand = occ.place_clear(fx, fy, tw_f + 10.0, th_f + 5.5, align="center", bounds=b_bounds)
+            if not any(occ._intersects(f_cand, pr, pad=1.0) for pr in occ.rects):
+                fr = p1.text_tag(px_l, py_l, ftxt, 12.0, fcol, bold=True, border_rgb=fcol, border_w=1.8, pad_x=4.5, pad_y=2.0, radius_px=4.0)
+                occ.rects.append(fr)
 
-    # Bottom Official BAQOOL Annotation Band (Conditions + Disclaimer + 【考察と注意事項】)
-    t_out = float(primary_sim.get("outdoorTempC", -10.0))
-    t_uf = primary_sim.get("underfloorTempC")
-    load_kw = abs(float(primary_sim.get("totalLoadW", 0.0))) / 1000.0
-    uf_str = f"{float(t_uf):.1f}℃" if t_uf is not None else "-"
-    cond_lines = [
-        f"・外気温 {t_out:g}℃、熱源室(床下②) {uf_str} (赤枠=熱源室 / 青枠=①給気室) でSIM入力。",
-        f"・{'暖房負荷' if primary_sim.get('mode') == 'heating' else '冷房負荷'} {load_kw:.2f}kW/h (外皮UA={ua} W/m²K・{grade})",
-        f"・冬季最小居室温度: {(winter_res or {}).get('habitableMinMacroC', (winter_res or {}).get('habitableMinCoreC', '-'))}℃  |  居室間差: {(winter_res or {}).get('habitableSpreadMacroC', (winter_res or {}).get('habitableSpreadC', '-'))}℃",
-        f"・フェーズ: {stage}  |  床下①〜{len(crawl_blocks)} → 1F/2F連番採番",
-    ]
+    # -------------------------------------------------------------------------
+    # Page 1 Official 15-Item BAQOOL Visual Legend Box (`BAQOOL 標準凡例`) + Conditions & Notes
+    # -------------------------------------------------------------------------
+    t_out_w = float((winter_res or primary_sim).get("outdoorTempC", -8.0))
+    t_out_c = float((summer_res or {}).get("outdoorTempC", 33.0))
+    t_uf = (winter_res or primary_sim).get("underfloorTempC")
+    w_load_kw = abs(float((winter_res or {}).get("totalLoadW", 0.0))) / 1000.0
+    c_load_kw = abs(float((summer_res or {}).get("totalLoadW", 0.0))) / 1000.0
+    uf_str = f"{float(t_uf):.1f}°C" if t_uf is not None else "-"
+    w_min_hab = (winter_res or {}).get("habitableMinMacroC", (winter_res or {}).get("habitableMinCoreC", "-"))
+    c_max_hab = (summer_res or {}).get("habitableMaxCoreC", "-")
     notes_lines = _auto_build_notes_lines(uvalue_res, winter_res, summer_res, recs, review_gate)
 
+    def _draw_official_baqool_legend_and_notes(sx0: float, sy0: float, sw: float, sh: float) -> None:
+        is_tall = sh >= 640.0
+        leg_card_h = min(sh * 0.68, 560.0) if is_tall else sh
+        p1.rect(sx0, sy0, sx0 + sw, sy0 + leg_card_h, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.5, radius_px=8.0)
+        p1.rect(sx0 + 1.5, sy0 + 1.5, sx0 + sw - 1.5, sy0 + 42.0, fill_rgb=INK_TOKENS["raised"], radius_px=7.0)
+        p1.line((sx0, sy0 + 42.0), (sx0 + sw, sy0 + 42.0), INK_TOKENS["mono_ink"], width_px=2.2)
+        p1.text(sx0 + 18.0, sy0 + 11.0, "BAQOOL 標準凡例・換気冷暖房器具一覧 (図面プロット記号)", 18.0, INK_TOKENS["text_primary"], bold=True)
+        p1.text(sx0 + sw - 18.0, sy0 + 13.0, f"暖:外気{t_out_w:g}°C/熱源{uf_str} │ 冷:外気{t_out_c:g}°C", 13.0, INK_TOKENS["text_primary"], bold=True, align="right")
+
+        # Dual-Season Summary Strip inside top of Legend Panel
+        ry = sy0 + 52.0
+        if is_tall:
+            half_sw = (sw - 44.0) * 0.5
+            p1.rect(sx0 + 16.0, ry, sx0 + 16.0 + half_sw, ry + 52.0, fill_rgb=INK_TOKENS["raised_warm"], stroke_rgb=INK_TOKENS["bq_red"], width_px=2.0, radius_px=6.0)
+            p1.text(sx0 + 28.0, ry + 7.0, "冬季暖房モード (暖)", 12.5, INK_TOKENS["bq_red"], bold=True)
+            p1.text(sx0 + 28.0, ry + 26.0, f"外気 {t_out_w:g}°C → 熱源② {uf_str} │ 居室最低 {w_min_hab}°C ({w_load_kw:.2f}kW)", 13.5, INK_TOKENS["text_primary"], bold=True)
+
+            cx2 = sx0 + 28.0 + half_sw
+            p1.rect(cx2, ry, cx2 + half_sw, ry + 52.0, fill_rgb=INK_TOKENS["raised_cool"], stroke_rgb=INK_TOKENS["bq_blue"], width_px=2.0, radius_px=6.0)
+            p1.text(cx2 + 12.0, ry + 7.0, "夏季冷房モード (冷)", 12.5, INK_TOKENS["bq_blue"], bold=True)
+            p1.text(cx2 + 12.0, ry + 26.0, f"外気 {t_out_c:g}°C → 上部AC稼働 │ 居室最高 {c_max_hab}°C ({c_load_kw:.2f}kW)", 13.5, INK_TOKENS["text_primary"], bold=True)
+            gy_start = ry + 66.0
+        else:
+            gy_start = ry + 2.0
+
+        # 3-Column × 5-Row Authentic Official 15-Item BAQOOL Legend Matrix!
+        cols_g = 3
+        cell_w = (sw - 36.0) / cols_g
+        avail_h = (sy0 + leg_card_h - 32.0) - gy_start
+        row_h = max(36.0, min(80.0, avail_h / 5.0))
+        for idx_l, (sym_k, title_l, desc_l) in enumerate(OFFICIAL_BAQOOL_LEGEND):
+            col_i = idx_l % cols_g
+            row_i = idx_l // cols_g
+            gx_c = sx0 + 18.0 + col_i * cell_w
+            gy_c = gy_start + row_i * row_h
+            # Crisp monoline-bold cell card around each legend item
+            p1.rect(gx_c, gy_c, gx_c + cell_w - 8.0, gy_c + row_h - 6.0, fill_rgb=(252, 253, 255), stroke_rgb=INK_TOKENS["mono_sub"], width_px=1.6, radius_px=5.0)
+            sym_cy = gy_c + (row_h - 6.0) * 0.5
+            p1.draw_baqool_official_symbol(gx_c + 26.0, sym_cy, sym_k, w_px=34.0, h_px=18.0)
+
+            cnt_v = legend_counts.get(sym_k, 0)
+            if row_h >= 54.0:
+                p1.text(gx_c + 56.0, gy_c + 8.0, title_l, 13.0, INK_TOKENS["text_primary"], bold=True)
+                p1.text(gx_c + 56.0, gy_c + 28.0, desc_l, 11.0, INK_TOKENS["text_secondary"], bold=False)
+            else:
+                p1.text(gx_c + 54.0, sym_cy - 6.5, title_l, 12.0, INK_TOKENS["text_primary"], bold=True)
+
+            if cnt_v > 0:
+                p1.rect(gx_c + cell_w - 50.0, gy_c + 7.0, gx_c + cell_w - 14.0, gy_c + 25.0, fill_rgb=INK_TOKENS["mono_ink"], radius_px=3.5)
+                p1.text(gx_c + cell_w - 32.0, gy_c + 10.0, f"×{cnt_v}", 11.5, (255, 255, 255), bold=True, align="center")
+
+        p1.text(sx0 + 18.0, sy0 + leg_card_h - 22.0, DISCLAIMER_LINES[0], 11.5, INK_TOKENS["text_secondary"], bold=False)
+
+        if is_tall:
+            ny0 = sy0 + leg_card_h + 16.0
+            nh = sh - leg_card_h - 16.0
+            p1.rect(sx0, ny0, sx0 + sw, ny0 + nh, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.5, radius_px=8.0)
+            p1.rect(sx0 + 1.5, ny0 + 1.5, sx0 + sw - 1.5, ny0 + 38.0, fill_rgb=(255, 242, 242), radius_px=7.0)
+            p1.line((sx0, ny0 + 38.0), (sx0 + sw, ny0 + 38.0), INK_TOKENS["mono_ink"], width_px=2.0)
+            p1.text(sx0 + 18.0, ny0 + 9.0, "設計考察・注意事項", 17.0, INK_TOKENS["bq_red"], bold=True)
+            cy_n = ny0 + 48.0
+            lead_n = min(26.0, max(20.0, (nh - 54.0) / max(len(notes_lines), 1)))
+            for ln in notes_lines:
+                if cy_n + 15.0 > ny0 + nh - 8.0:
+                    break
+                txt_u = ln
+                while len(txt_u) > 12 and _measure_vec_text(txt_u, 13.5, bold=True)[0] > sw - 36.0:
+                    txt_u = txt_u[:-2] + "…"
+                p1.text(sx0 + 18.0, cy_n, txt_u, 13.5, INK_TOKENS["text_primary"], bold=True)
+                cy_n += lead_n
+
     if has_crawl_panel and is_two_story_pdf:
-        # Place conditions + disclaimer + notes cleanly inside bottom-right quadrant beside `床下区割図`
         rx0 = margin_x + panel_w + panel_gap
         ry0 = panel_rects["B"][1]
-        rw = panel_w
-        cy = ry0 + 6
-        for ln in cond_lines:
-            d1.text((rx0 + 6, cy), _safe_text(ln), fill=COLORS["black"], font=f_body)
-            cy += 34
-        if t_uf is not None:
-            _draw_text_badge(d1, rx0 + 135, cy + 20, f"熱源室② {float(t_uf):.1f}℃", f_bold, COLORS["red"], align="center", border_rgb=COLORS["red"], pad_x=10, pad_y=5)
-        d1.text((rx0 + 270, cy + 10), _safe_text("凡例: ①床下(赤)  1F(青)  2F(緑)  |  赤矢印=温風  青矢印=冷気/給気"), fill=COLORS["slate"], font=f_small)
-        cy += 58
-        _draw_disclaimer_box(d1, rx0, cy, f_small, w=min(560, rw))
-        ny = cy + 122
-        nh = max(140, (ry0 + panel_rects["B"][3]) - ny)
-        _draw_notes_box(d1, rx0, ny, rw, nh, "【考察と注意事項】", notes_lines, f_h2, f_small, columns=1)
+        _draw_official_baqool_legend_and_notes(rx0, ry0, panel_w, panel_rects["B"][3])
     else:
-        band_y = H - 284
-        cond_x = 58
-        cy = band_y + 4
-        for ln in cond_lines[:3]:
-            d1.text((cond_x, cy), _safe_text(ln), fill=COLORS["black"], font=f_body)
-            cy += 34
-        if t_uf is not None:
-            _draw_text_badge(d1, cond_x + 120, band_y + 130, f"熱源室② {float(t_uf):.1f}℃", f_bold, COLORS["red"], align="center", border_rgb=COLORS["red"], pad_x=10, pad_y=5)
-        d1.text((cond_x, band_y + 174), _safe_text("凡例:  ①床下(赤)  1F(青)  2F(緑)   |   赤矢印=温風上昇   青矢印=冷気/リタン   |   □=推奨床ガラリA案"), fill=COLORS["slate"], font=f_small)
-        _draw_disclaimer_box(d1, 1020, band_y + 4, f_small, w=560)
-        _draw_notes_box(d1, 1610, band_y + 4, W - 1610 - 58, 224, "【考察と注意事項】", notes_lines, f_h2, f_small, columns=1)
+        band_y = H - 320.0
+        leg_w = (W - 2.0 * margin_x) * 0.64
+        _draw_official_baqool_legend_and_notes(margin_x, band_y, leg_w, 288.0)
+        nx0 = margin_x + leg_w + 20.0
+        nw = W - margin_x - nx0
+        p1.rect(nx0, band_y, nx0 + nw, band_y + 288.0, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.5, radius_px=8.0)
+        p1.rect(nx0 + 1.5, band_y + 1.5, nx0 + nw - 1.5, band_y + 40.0, fill_rgb=(255, 242, 242), radius_px=7.0)
+        p1.line((nx0, band_y + 40.0), (nx0 + nw, band_y + 40.0), INK_TOKENS["mono_ink"], width_px=2.0)
+        p1.text(nx0 + 18.0, band_y + 10.0, "設計考察・季節別条件", 17.0, INK_TOKENS["bq_red"], bold=True)
+        p1.text(nx0 + 18.0, band_y + 52.0, f"・冬季暖房: 外気 {t_out_w:g}°C / 熱源② {uf_str} / 最低 {w_min_hab}°C ({w_load_kw:.2f}kW)", 13.5, INK_TOKENS["bq_red"], bold=True)
+        p1.text(nx0 + 18.0, band_y + 78.0, f"・夏季冷房: 外気 {t_out_c:g}°C / 上部AC稼働 / 最高 {c_max_hab}°C ({c_load_kw:.2f}kW)", 13.5, INK_TOKENS["bq_blue"], bold=True)
+        cy_n = band_y + 112.0
+        for ln in notes_lines:
+            txt_u = ln
+            while len(txt_u) > 12 and _measure_vec_text(txt_u, 13.0, bold=True)[0] > nw - 36.0:
+                txt_u = txt_u[:-2] + "…"
+            p1.text(nx0 + 18.0, cy_n, txt_u, 13.0, INK_TOKENS["text_primary"], bold=True)
+            cy_n += 28.0
+
+    if winter_res is not None:
+        winter_res["pdfLayoutQa"] = {"overlapCount": occ.count_overlaps(), "placedBadges": len(occ.rects)}
 
     # =========================================================================
-    # PAGE 2: Official Engineering & `室温確認` Appendix (Crisp White BAQOOL Tables)
+    # PAGE 2: 冬季暖房 vs 夏季冷房 季節別温熱・循環比較シート (Monoline Bold!)
     # =========================================================================
-    p2 = Image.new("RGB", (W, H), (255, 255, 255))
-    d2 = ImageDraw.Draw(p2)
-    _draw_a3_sheet_frame(d2, W, H, "室温確認表・外皮U値監査・床ガラリ比較", right_hdr, f_title, f_small)
-    if input_gate and input_gate.get("mode") == "preview" and input_gate.get("watermark"):
-        _draw_text_badge(d2, 960, 74, "PREVIEW (未確認図面・仮計算)", f_small, COLORS["red"], align="left", border_rgb=COLORS["red"], pad_x=10, pad_y=4)
+    p2 = _VectorPage()
+    p2_right = f"{city}(地域{region_no})  |  外皮性能 UA {ua} W/m²K ({grade}) ηAC {eta}%  |  冬季暖房・夏季冷房 並列比較"
+    _draw_vec_sheet_frame(
+        p2,
+        "季節別 室温・空気循環シミュレーション比較",
+        p2_right,
+        subtitle_tag=("冬季暖房 vs 夏季冷房", INK_TOKENS["mono_ink"]),
+    )
+    occ2 = _OccupancyTracker(W, H)
 
-    # Block 1: Envelope UA / etaAC & Sash Audit Summary
-    y = 126
-    d2.text((58, y), _safe_text("1. 外皮熱性能サマリー (UA値・冷房期ηAC値・断熱等級・個別サッシュ監査)"), fill=COLORS["black"], font=f_h2)
-    y += 38
-    d2.rectangle([(58, y), (W - 58, y + 148)], fill=(250, 252, 255), outline=(140, 152, 168), width=2)
+    def _draw_season_band(band_top: float, band_h: float, *, is_winter: bool) -> None:
+        sim_use = (winter_res if is_winter else summer_res) or primary_sim
+        by_ref_s = winter_by_ref if is_winter else summer_by_ref
+        acc_c = INK_TOKENS["bq_red"] if is_winter else INK_TOKENS["bq_blue"]
+        hdr_bg = INK_TOKENS["raised_warm"] if is_winter else INK_TOKENS["raised_cool"]
+        mode_lbl = "冬季暖房モード (床下暖房エアコン稼働)" if is_winter else "夏季冷房モード (上部冷房エアコン稼働)"
+        short_tag = "暖" if is_winter else "冷"
+        out_t = t_out_w if is_winter else t_out_c
+        ld_kw = w_load_kw if is_winter else c_load_kw
+
+        p2.rect(margin_x, band_top, W - margin_x, band_top + band_h, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.5, radius_px=8.0)
+        p2.rect(margin_x + 1.5, band_top + 1.5, W - margin_x - 1.5, band_top + 46.0, fill_rgb=hdr_bg, radius_px=7.0)
+        p2.line((margin_x, band_top + 46.0), (W - margin_x, band_top + 46.0), INK_TOKENS["mono_ink"], width_px=2.2)
+
+        p2.rect(margin_x + 16.0, band_top + 9.0, margin_x + 114.0, band_top + 37.0, fill_rgb=acc_c, radius_px=4.0)
+        p2.text(margin_x + 65.0, band_top + 14.5, "冬季暖房" if is_winter else "夏季冷房", 14.0, (255, 255, 255), bold=True, align="center")
+        cond_txt = (
+            f"{mode_lbl}  |  外気温 {out_t:g}°C  |  床下熱源設定 {uf_str}  |  暖房負荷 {ld_kw:.2f} kW"
+            if is_winter
+            else f"{mode_lbl}  |  外気温 {out_t:g}°C  |  目標上限 27.0°C以下  |  冷房負荷 {ld_kw:.2f} kW"
+        )
+        p2.text(margin_x + 128.0, band_top + 13.5, cond_txt, 16.0, INK_TOKENS["text_primary"], bold=True)
+
+        gx0, gx1 = W - margin_x - 560.0, W - margin_x - 24.0
+        n_seg = 36
+        seg_w = (gx1 - gx0) / n_seg
+        s_lo, s_hi = (16.0, 26.0) if is_winter else (23.0, 29.0)
+        for ks in range(n_seg):
+            ts = s_lo + (s_hi - s_lo) * (ks + 0.5) / n_seg
+            c_seg = _winter_temp_tint(ts, s_lo, s_hi) if is_winter else _summer_temp_tint(ts, s_lo, s_hi)
+            p2.rect(gx0 + ks * seg_w, band_top + 9.0, gx0 + (ks + 1) * seg_w + 0.5, band_top + 25.0, fill_rgb=c_seg)
+        p2.rect(gx0, band_top + 9.0, gx1, band_top + 25.0, stroke_rgb=INK_TOKENS["mono_ink"], width_px=1.6)
+        ticks = ((16.0, "16°C"), (20.0, "20°C基準"), (23.0, "23°C快適"), (26.0, "26°C")) if is_winter else ((23.0, "23°C涼"), (25.5, "25.5°C適温"), (27.0, "27°C上限"), (29.0, "29°C"))
+        for tv_k, tl_k in ticks:
+            tx_k = gx0 + (tv_k - s_lo) / (s_hi - s_lo) * (gx1 - gx0)
+            p2.text(tx_k, band_top + 28.0, tl_k, 11.0, INK_TOKENS["text_primary"], bold=True, align="center")
+
+        in_top = band_top + 58.0
+        in_h = band_h - 70.0
+        in_w = (W - 2.0 * margin_x - 48.0) * 0.5
+        sub_panels = (
+            [(stories_order[0], "1階 暖房室温マップ" if is_winter else "1階 冷房室温マップ"), (stories_order[1], "2階 暖房室温マップ" if is_winter else "2階 冷房室温マップ")]
+            if is_two_story_pdf
+            else [(stories_order[0], "1階 暖房室温マップ" if is_winter else "1階 冷房室温マップ"), ("B", "床下熱源分布 (冬季稼働)" if is_winter else "冷房気流・AC配置概要")]
+        )
+
+        for sp_i, (sid_s, sp_title) in enumerate(sub_panels):
+            vx0 = margin_x + 16.0 + sp_i * (in_w + 16.0)
+            vy0 = in_top
+            p2.rect(vx0, vy0, vx0 + in_w, vy0 + in_h, fill_rgb=(252, 253, 255), stroke_rgb=INK_TOKENS["mono_sub"], width_px=1.8, radius_px=6.0)
+            p2.text(vx0 + 16.0, vy0 + 10.0, sp_title, 15.5, INK_TOKENS["text_primary"], bold=True)
+            vp_bs = (vx0 + 12.0, vy0 + 36.0, vx0 + in_w - 12.0, vy0 + in_h - 10.0)
+
+            if sid_s != "B":
+                s_rms = [r for r in model.rooms if r.story == sid_s]
+                if not s_rms:
+                    continue
+                hx0, hy0, hx1, hy1 = _story_tight_bbox(s_rms)
+                bx0, by0, bx1, by1 = hx0 - 520.0, hy0 - 520.0, hx1 + 520.0, hy1 + 520.0
+                cw_s, ch_s = in_w - 48.0, in_h - 54.0
+                sc_s = min(cw_s / max(bx1 - bx0, 1.0), ch_s / max(by1 - by0, 1.0))
+                ox_s = vx0 + 24.0 + (cw_s - (bx1 - bx0) * sc_s) * 0.5
+                oy_s = vy0 + 38.0 + (ch_s - (by1 - by0) * sc_s) * 0.5
+                map_s = lambda pt, ox_=ox_s, oy_=oy_s, bx0_=bx0, by1_=by1, sc_=sc_s: (
+                    ox_ + (float(pt[0]) - bx0_) * sc_,
+                    oy_ + (by1_ - float(pt[1])) * sc_,
+                )
+
+                for r in s_rms:
+                    sr = by_ref_s.get(r.ref) or {}
+                    tc = float(sr.get("macroTempC" if is_winter else "coreLowerTempC", sr.get("coreLowerTempC", 22.0 if is_winter else 26.0)))
+                    tint = _winter_temp_tint(tc, 16.0, 26.0) if is_winter else _summer_temp_tint(tc, 23.0, 29.0)
+                    for pr in _room_render_polys(r):
+                        p2.polygon([map_s(p) for p in pr], fill_rgb=tint, fill_alpha=0.48)
+
+                st_m = asm_stories.get(sid_s) or {}
+                sb_name = os.path.basename(str(st_m.get("sourceFile") or fname))
+                bd_s = backdrops_by_file.get(sb_name) or next(iter(backdrops_by_file.values()), None)
+                if bd_s and (bd_s.get("lines") or bd_s.get("arcs")):
+                    _draw_vector_cad_backdrop(p2, bd_s, st_m, map_s, (hx0, hy0, hx1, hy1), None, mode="client_clean")
+
+                for r in s_rms:
+                    for pr in _room_render_polys(r):
+                        p2.polyline([map_s(p) for p in pr], INK_TOKENS["mono_ink"], width_px=2.4, closed=True)
+
+                if is_winter:
+                    for r in s_rms:
+                        rec = recs_by_ref.get(r.ref)
+                        if rec and rec.get("options"):
+                            gx, gy = map_s(rec["options"][0]["xy"])
+                            p2.rect(gx - 12.0, gy - 4.5, gx + 12.0, gy + 4.5, fill_rgb=INK_TOKENS["bq_red"], stroke_rgb=(128, 16, 16), width_px=1.6, radius_px=1.5)
+                else:
+                    c_adv_s = placement_adv.get("coolingAcPlacement") or {}
+                    rec_ms = c_adv_s.get("recommendedMain")
+                    if rec_ms and rec_ms.get("story") == sid_s and rec_ms.get("xy"):
+                        ax2, ay2 = map_s(rec_ms["xy"])
+                        if vp_bs[0] <= ax2 <= vp_bs[2] and vp_bs[1] <= ay2 <= vp_bs[3]:
+                            p2.rect(ax2 - 18.0, ay2 - 7.0, ax2 + 18.0, ay2 + 7.0, fill_rgb=(228, 240, 255), stroke_rgb=INK_TOKENS["bq_blue"], width_px=2.2, radius_px=2.0)
+                            p2.line((ax2 - 18.0, ay2 + 7.0), (ax2 + 18.0, ay2 - 7.0), INK_TOKENS["bq_blue"], width_px=1.8)
+                            occ2.rects.append(p2.text_tag(ax2, ay2 - 19.0, "冷房AC 2.8kW", 11.5, INK_TOKENS["bq_blue"], bold=True, fill_rgb=(255, 255, 255), border_rgb=INK_TOKENS["bq_blue"], border_w=1.8, pad_x=6.0, pad_y=2.0, radius_px=4.0))
+
+                rm_map_s = {r.ref: r for r in s_rms}
+                pf_s: dict[tuple[str, str], float] = defaultdict(float)
+                for fl in sim_use.get("flows", []):
+                    mv = float(fl.get("m3h", 0.0))
+                    fa, fb = str(fl.get("from", "")), str(fl.get("to", ""))
+                    if fa in rm_map_s and fb in rm_map_s and fa != fb and mv >= 12.0:
+                        pf_s[(fa, fb)] += mv
+                drawn_s: set[tuple[str, str]] = set()
+                for (fa, fb), mv in sorted(pf_s.items(), key=lambda kv: kv[1], reverse=True):
+                    ks = (fa, fb) if fa < fb else (fb, fa)
+                    if ks in drawn_s:
+                        continue
+                    rev = pf_s.get((fb, fa), 0.0)
+                    src_r, dst_r, net_m = (rm_map_s[fa], rm_map_s[fb], mv) if mv >= rev else (rm_map_s[fb], rm_map_s[fa], rev)
+                    drawn_s.add(ks)
+                    pts_s = _compute_boundary_arrow_px(_room_render_polys(src_r), _room_label_cen(src_r), _room_render_polys(dst_r), _room_label_cen(dst_r), map_s, arrow_len_px=38.0)
+                    if pts_s:
+                        arr_c = ARROW_FILL_COLORS["red"] if is_winter else ARROW_FILL_COLORS["blue"]
+                        seg_s = p2.block_arrow(pts_s[0], pts_s[1], arr_c, shaft_px=(2.8 if net_m < 40.0 else 3.8), head_len_px=12.0, head_w_px=9.5)
+                        if seg_s:
+                            occ2.arrows.append(seg_s)
+
+                for r in s_rms:
+                    sr = by_ref_s.get(r.ref) or {}
+                    tc = float(sr.get("macroTempC" if is_winter else "coreLowerTempC", sr.get("coreLowerTempC", 22.0 if is_winter else 26.0)))
+                    warn_s = r.zone_kind == "habitable" and ((tc < 20.0) if is_winter else (tc > 27.0))
+                    cx, cy = map_s(_room_label_cen(r))
+                    w_nm, _ = _measure_vec_text(r.name, 14.5, bold=True)
+                    lx_s, ly_s, _ = occ2.place_clear(cx, cy, 114.0 + w_nm, 34.0, align="center", bounds=vp_bs)
+                    cr_s = p2.season_room_card(lx_s, ly_s, r.name, short_tag, tc, is_winter=is_winter, is_warning=warn_s)
+                    occ2.rects.append(cr_s)
+            elif has_crawl_panel and is_winter:
+                s1_r = [r for r in model.rooms if r.story == stories_order[0]]
+                hx0, hy0, hx1, hy1 = _story_tight_bbox(s1_r)
+                bx0, by0, bx1, by1 = hx0 - 520.0, hy0 - 520.0, hx1 + 520.0, hy1 + 520.0
+                cw_s, ch_s = in_w - 48.0, in_h - 54.0
+                sc_b = min(cw_s / max(bx1 - bx0, 1.0), ch_s / max(by1 - by0, 1.0))
+                ox_b = vx0 + 24.0 + (cw_s - (bx1 - bx0) * sc_b) * 0.5
+                oy_b = vy0 + 38.0 + (ch_s - (by1 - by0) * sc_b) * 0.5
+                map_cb = lambda pt, ox_=ox_b, oy_=oy_b, bx0_=bx0, by1_=by1, sc_=sc_b: (
+                    ox_ + (float(pt[0]) - bx0_) * sc_,
+                    oy_ + (by1_ - float(pt[1])) * sc_,
+                )
+                for cb in crawl_blocks:
+                    bno = int(cb["no"])
+                    bt = raw_temp_by_no.get(bno, 22.0)
+                    c_polys = cb.get("sub_polygons") or ([cb["polygon"]] if cb.get("polygon") else [])
+                    fill_c = (196, 226, 254) if bno == 1 else _winter_temp_tint(bt, 16.0, 28.0)
+                    for cp in c_polys:
+                        p2.polygon([map_cb(p) for p in cp], fill_rgb=fill_c, stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.0, fill_alpha=0.48)
+                    if cb.get("centroid") and (bno in (1, 2) or float(cb.get("area_m2", 0.0)) >= 3.5):
+                        cx, cy = map_cb(cb["centroid"])
+                        nm = "給気室" if bno == 1 else ("熱源室" if bno == 2 else f"床下{bno}")
+                        lx_cb, ly_cb, _ = occ2.place_clear(cx, cy, 140.0, 32.0, align="center", bounds=vp_bs)
+                        occ2.rects.append(p2.room_thermal_card(lx_cb, ly_cb, bno, "B", nm, bt, None, compact=True))
+            else:
+                p2.text(vx0 + 28.0, vy0 + 64.0, "平屋 夏季冷房 気流計画のポイント", 18.0, INK_TOKENS["text_primary"], bold=True)
+                p2.text(vx0 + 28.0, vy0 + 104.0, "・床下暖房エアコンは夏季停止し、壁掛冷房エアコン主体で除湿・冷房を行います。", 14.5, INK_TOKENS["text_secondary"], bold=True)
+                p2.text(vx0 + 28.0, vy0 + 138.0, "・第3種24時間換気によりLDKの冷気が廊下・水回り・各洋室へ緩やかに循環します。", 14.5, INK_TOKENS["text_secondary"], bold=True)
+
+    _draw_season_band(100.0, 868.0, is_winter=True)
+    _draw_season_band(988.0, 868.0, is_winter=False)
+
+    # Bottom 4 Monoline-Bold Numeric KPI Cards (`2.4px` `#18202C` frame)
+    w_hab = [_room_winter_c(r) for r in model.rooms if r.zone_kind == "habitable" and _room_winter_c(r) is not None]
+    c_hab = [_room_summer_c(r) for r in model.rooms if r.zone_kind == "habitable" and _room_summer_c(r) is not None]
+    w_range = f"{min(w_hab):.1f}〜{max(w_hab):.1f}°C" if w_hab else "-"
+    w_avg_s = f"平均 {(sum(w_hab)/len(w_hab)):.1f}°C │ 温度差 {(max(w_hab)-min(w_hab)):.1f}°C (外気 {t_out_w:g}°C)" if w_hab else "-"
+    c_range = f"{min(c_hab):.1f}〜{max(c_hab):.1f}°C" if c_hab else "-"
+    c_avg_s = f"平均 {(sum(c_hab)/len(c_hab)):.1f}°C │ 上限27.0°C比 {(max(c_hab)-27.0):+.1f}°C (外気 {t_out_c:g}°C)" if c_hab else "冷房対象外"
+
+    def _clean_loc_tag(raw_s: str, max_len: int = 14) -> str:
+        base = re.sub(r"\s*[（(].*", "", str(raw_s)).strip()
+        return base if len(base) <= max_len else (base[: max_len - 1] + "…")
+
+    uf_rec_card = _clean_loc_tag(((placement_adv.get("underfloorAcPlacement") or {}).get("recommended") or {}).get("label", "熱源室②"))
+    cool_rec_card = _clean_loc_tag(((placement_adv.get("coolingAcPlacement") or {}).get("recommendedMain") or {}).get("label", "2Fホール"))
+
+    total_kw_w = W - 2.0 * margin_x - 3.0 * 20.0
+    widths_kpi = [total_kw_w * 0.22, total_kw_w * 0.26, total_kw_w * 0.26, total_kw_w * 0.26]
+    kpi_items = [
+        ("外皮断熱性能", f"UA {ua} W/m²K", f"{grade} │ {city}(地域{region_no}) ηAC {eta}%", INK_TOKENS["text_primary"]),
+        ("冬季暖房 居室室温レンジ", w_range, w_avg_s, INK_TOKENS["bq_red"]),
+        ("夏季冷房 居室室温レンジ", c_range, c_avg_s, INK_TOKENS["bq_blue"]),
+        ("推奨空調構成", "床下 6.0kW + 冷房 2.8kW", f"暖房: {uf_rec_card} │ 冷房: {cool_rec_card}", INK_TOKENS["text_primary"]),
+    ]
+    ky0 = 1876.0
+    kh = 196.0
+    cur_kx = margin_x
+    for (k_lbl, k_fig, k_ref, k_col), kw_i in zip(kpi_items, widths_kpi):
+        p2.rect(cur_kx, ky0, cur_kx + kw_i, ky0 + kh, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.4, radius_px=8.0)
+        p2.rect(cur_kx + 1.5, ky0 + 1.5, cur_kx + kw_i - 1.5, ky0 + 40.0, fill_rgb=INK_TOKENS["raised"], radius_px=7.0)
+        p2.line((cur_kx, ky0 + 40.0), (cur_kx + kw_i, ky0 + 40.0), INK_TOKENS["mono_ink"], width_px=1.8)
+        p2.text(cur_kx + 20.0, ky0 + 11.0, k_lbl, 14.5, INK_TOKENS["text_primary"], bold=True)
+        p2.text(cur_kx + 20.0, ky0 + 68.0, k_fig, 28.0, k_col, bold=True)
+        p2.text(cur_kx + 20.0, ky0 + 146.0, k_ref, 13.5, INK_TOKENS["text_secondary"], bold=True)
+        cur_kx += kw_i + 20.0
+
+    # =========================================================================
+    # PAGE 3: 技術検算・室温確認表・BAQOOL標準凡例集計・開口風量リスト
+    # =========================================================================
+    p3 = _VectorPage()
+    _draw_vec_sheet_frame(p3, "技術検算・室温確認表・BAQOOL器具集計", right_hdr, subtitle_tag=wm_tag)
+
+    y = 100.0
+    p3.rect(margin_x, y, W - margin_x, y + 132.0, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.4, radius_px=8.0)
     comp = uvalue_res.get("components") or {}
     fnd_c = uvalue_res.get("foundationComparison") or {}
-    d2.text((80, y + 14), _safe_text(f"外皮平均熱貫流率 UA = {ua} W/(m²・K)  |  Q値 = {uvalue_res.get('qValueWM2K', '-')}  |  断熱等級 (地域{uvalue_res.get('region', 6)}): {grade}  |  ηAC={eta}% / ηAH={uvalue_res.get('etaAH', '-')}%  |  採用基礎: 基礎{fnd_c.get('selectedMethod', 'A')} (B/A差 {fnd_c.get('diffPctBvsA', 0):+.1f}%)"), fill=COLORS["blue"], font=f_h2)
-    d2.text(
-        (80, y + 58),
-        _safe_text(
-            f"外壁 U={comp.get('wall', {}).get('u', '-')} ({comp.get('wall', {}).get('areaM2', 0)}m²)   "
-            f"開口部 U={comp.get('window', {}).get('u', '-')} ({comp.get('window', {}).get('areaM2', 0)}m²)   "
-            f"屋根・天井 U={comp.get('roof', {}).get('u', '-')} (上階{comp.get('roof', {}).get('upperM2', 0)} + 下屋{comp.get('roof', {}).get('lowerM2', 0)}m²)   "
-            f"外気床 U={comp.get('overhangFloor', {}).get('u', '-')} ({comp.get('overhangFloor', {}).get('areaM2', 0)}m²)   "
-            f"基礎 Ueq={comp.get('foundation', {}).get('u', '-')} ({comp.get('foundation', {}).get('areaM2', 0)}m²)"
-        ),
-        fill=COLORS["black"],
-        font=f_body,
+    p3.text(margin_x + 24.0, y + 15.0, "1. 外皮熱性能・個別サッシュU値監査", 18.5, INK_TOKENS["text_primary"], bold=True)
+    p3.text(
+        margin_x + 390.0, y + 16.0,
+        f"UA = {ua} W/(m²・K)  │  Q = {uvalue_res.get('qValueWM2K', '-')}  │  {grade} (地域{region_no})  │  ηAC = {eta}% / ηAH = {uvalue_res.get('etaAH', '-')}%  │  基礎{fnd_c.get('selectedMethod', 'A')} (B/A差 {fnd_c.get('diffPctBvsA', 0):+.1f}%)",
+        16.0, INK_TOKENS["bq_blue"], bold=True,
+    )
+    p3.line((margin_x + 20.0, y + 48.0), (W - margin_x - 20.0, y + 48.0), INK_TOKENS["mono_ink"], width_px=1.6)
+    p3.text(
+        margin_x + 24.0, y + 60.0,
+        f"外壁 U={comp.get('wall', {}).get('u', '-')} ({comp.get('wall', {}).get('areaM2', 0)}m²)   "
+        f"開口部 U={comp.get('window', {}).get('u', '-')} ({comp.get('window', {}).get('areaM2', 0)}m²)   "
+        f"屋根 U={comp.get('roof', {}).get('u', '-')} (上階{comp.get('roof', {}).get('upperM2', 0)}+下屋{comp.get('roof', {}).get('lowerM2', 0)}m²)   "
+        f"外気床 U={comp.get('overhangFloor', {}).get('u', '-')} ({comp.get('overhangFloor', {}).get('areaM2', 0)}m²)   "
+        f"基礎 Ueq={comp.get('foundation', {}).get('u', '-')} ({comp.get('foundation', {}).get('areaM2', 0)}m²)",
+        15.0, INK_TOKENS["text_primary"], bold=True,
     )
     missing_s = sorted({s["code"] for s in (uvalue_res.get("sashes") or []) if s.get("u_W_m2K") is None})
     known_s = sum(1 for s in (uvalue_res.get("sashes") or []) if s.get("u_W_m2K") is not None)
-    sash_note = (
-        f"延床面積: {uvalue_res.get('floorAreaM2', 0)} m²  |  外皮面積: {uvalue_res.get('envelopeAreaM2', 0)} m²  |  "
-        f"総熱損失 ΣUA: {uvalue_res.get('totalHeatLossWK', 0)} W/K  |  サッシュ確認: 確定{known_s}件 / 未確認{len(missing_s)}種"
+    p3.text(
+        margin_x + 24.0, y + 94.0,
+        f"延床面積 {uvalue_res.get('floorAreaM2', 0)} m²  │  外皮面積 {uvalue_res.get('envelopeAreaM2', 0)} m²  │  総熱損失 {uvalue_res.get('totalHeatLossWK', 0)} W/K  │  サッシュU値: 確定 {known_s}件 / 未確認 {len(missing_s)}種",
+        14.0, INK_TOKENS["warning"] if missing_s else INK_TOKENS["text_secondary"], bold=True,
     )
-    d2.text((80, y + 102), _safe_text(sash_note), fill=COLORS["red"] if missing_s else COLORS["slate"], font=f_small)
 
-    # Block 2: 室温確認 Table (Winter & Summer)
-    y += 172
-    w_tot = f"{winter_res['totalLoadW']:+.0f}W (床下 {winter_res.get('underfloorTempC', '-')}℃)" if winter_res else "-"
+    # Section 2: Monoline-Bold Dual-Season Room Table
+    y += 150.0
+    w_tot = f"{winter_res['totalLoadW']:+.0f}W (熱源 {winter_res.get('underfloorTempC', '-')}°C)" if winter_res else "-"
     c_tot = f"{summer_res['totalLoadW']:+.0f}W" if summer_res else "-"
-    d2.text((58, y), _safe_text(f"2. 室温確認表 (冬季暖房・夏季冷房 水平3分割平均)   [暖房負荷: {w_tot}  |  冷房負荷: {c_tot}]"), fill=COLORS["black"], font=f_h2)
-    y += 38
-    w_by_ref = {r["ref"]: r for r in (winter_res or {}).get("rooms", [])}
-    c_by_ref = {r["ref"]: r for r in (summer_res or {}).get("rooms", [])}
-    cols_x = [72, 130, 385, 505, 675, 865, 1055, 1255, 1445, 1655, 1865, 2075]
-    headers = ["No", "室名 (階)", "面積m²", "種別", "冬 3分割平均", "冬 水平最小", "水平温度差", "SC%", "夏 3分割平均", "夏 水平最大", "快適点", "室別供給熱量(W)"]
-    d2.rectangle([(58, y), (W - 58, y + 40)], fill=(236, 242, 249), outline=(140, 152, 168), width=1)
-    for cx, htxt in zip(cols_x, headers):
-        d2.text((cx, y + 9), _safe_text(htxt), fill=COLORS["black"], font=f_small)
-    y += 40
+    p3.text(margin_x + 4.0, y, f"2. 季節別 室温確認表 (冬季暖房 / 夏季冷房)     暖房負荷: {w_tot}  │  冷房負荷: {c_tot}", 19.5, INK_TOKENS["text_primary"], bold=True)
+    y += 32.0
+    cols_x = [margin_x + 20.0, margin_x + 88.0, margin_x + 380.0, margin_x + 505.0, margin_x + 690.0, margin_x + 890.0, margin_x + 1090.0, margin_x + 1280.0, margin_x + 1465.0, margin_x + 1675.0, margin_x + 1885.0, margin_x + 2085.0]
+    headers = ["No", "室名 (階)", "面積 m²", "種別", "冬季暖房 平均", "冬季暖房 最小", "暖房水平差", "SC率", "夏季冷房 平均", "夏季冷房 最大", "快適度", "供給熱量 (暖 / 冷 W)"]
+    tbl_top = y
+    p3.rect(margin_x, y, W - margin_x, y + 36.0, fill_rgb=INK_TOKENS["raised"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.0)
+    for ci, (cx_t, htxt) in enumerate(zip(cols_x, headers)):
+        h_col = INK_TOKENS["bq_red"] if ci in (4, 5) else (INK_TOKENS["bq_blue"] if ci in (8, 9) else INK_TOKENS["text_primary"])
+        p3.text(cx_t, y + 9.0, htxt, 14.5, h_col, bold=True)
+    y += 36.0
+
+    max_rows = 24
+    rows_drawn = 0
     for cb in crawl_blocks[:8]:
+        if rows_drawn >= max_rows:
+            break
         bno = int(cb["no"])
         bt = raw_temp_by_no.get(bno, 0.0)
-        d2.rectangle([(58, y), (W - 58, y + 32)], fill=(250, 246, 246) if bno == 2 else (244, 248, 255) if bno == 1 else (255, 255, 255), outline=(208, 214, 222), width=1)
+        rfill = INK_TOKENS["raised_warm"] if bno == 2 else (INK_TOKENS["raised_cool"] if bno == 1 else INK_TOKENS["surface"])
+        p3.rect(margin_x, y, W - margin_x, y + 28.0, fill_rgb=rfill, stroke_rgb=INK_TOKENS["mono_grid"], width_px=1.0)
         vals_b = [
-            str(bno),
-            f"{cb.get('name', f'床下{bno}')} (床下)",
-            f"{float(cb.get('area_m2', 0.0)):.1f}",
-            str(cb.get("zone_kind", "crawlspace")),
-            f"{bt:.1f}℃",
-            "-",
-            "-",
-            "-",
-            "-",
-            "-",
-            "-",
-            "熱源/給気" if bno in (1, 2) else "-",
+            str(bno), f"{cb.get('name', f'床下{bno}')} (床下)", f"{float(cb.get('area_m2', 0.0)):.1f}",
+            "床下区画", f"{bt:.1f}°C", "-", "-", "-", "停止(非稼働)", "-", "-", "熱源/給気" if bno in (1, 2) else "-",
         ]
-        for ci, (cx, val) in enumerate(zip(cols_x, vals_b)):
-            rgb = COLORS["red"] if (bno == 2 and ci in (0, 1, 4)) else (COLORS["blue"] if (bno == 1 and ci in (0, 1, 4)) else COLORS["black"])
-            d2.text((cx, y + 6), _safe_text(str(val)), fill=rgb, font=f_small)
-        y += 32
+        for ci, (cx_t, val) in enumerate(zip(cols_x, vals_b)):
+            rgb_t = INK_TOKENS["bq_red"] if (bno == 2 and ci in (0, 1, 4)) else (INK_TOKENS["bq_blue"] if (bno == 1 and ci in (0, 1, 4)) else (INK_TOKENS["text_muted"] if ci == 8 else INK_TOKENS["text_primary"]))
+            p3.text(cx_t, y + 6.0, val, 14.0, rgb_t, bold=(ci in (0, 1, 4)))
+        y += 28.0
+        rows_drawn += 1
 
-    for idx, r in enumerate(model.rooms[:16], start=1):
-        wr = w_by_ref.get(r.ref, {})
-        cr = c_by_ref.get(r.ref, {})
-        cold_row = wr and r.zone_kind == "habitable" and float(wr.get("macroTempC", wr.get("coreLowerTempC", 99))) < 20.0
-        d2.rectangle([(58, y), (W - 58, y + 32)], fill=(255, 245, 245) if cold_row else (255, 255, 255), outline=(208, 214, 222), width=1)
+    for idx, r in enumerate(model.rooms, start=1):
+        if rows_drawn >= max_rows or y + 28.0 > H - 380.0:
+            break
+        wr = winter_by_ref.get(r.ref, {})
+        cr = summer_by_ref.get(r.ref, {})
+        wt_v = float(wr.get("macroTempC", wr.get("coreLowerTempC", 99))) if wr else 99.0
+        ct_v = float(cr.get("coreLowerTempC", 0)) if cr else 0.0
+        cold_row = bool(wr and r.zone_kind == "habitable" and wt_v < 20.0)
+        hot_row = bool(cr and r.zone_kind == "habitable" and ct_v > 27.0)
+        zfill = (255, 240, 240) if (cold_row or hot_row) else ((246, 249, 253) if idx % 2 == 0 else INK_TOKENS["surface"])
+        p3.rect(margin_x, y, W - margin_x, y + 28.0, fill_rgb=zfill, stroke_rgb=INK_TOKENS["mono_grid"], width_px=1.0)
         w_sup = wr.get("netSupplyW", wr.get("loadW", 0.0)) if wr else 0.0
         c_sup = cr.get("netSupplyW", cr.get("loadW", 0.0)) if cr else 0.0
         g_no = global_no.get(r.ref, idx + len(crawl_blocks))
+        zk_ja = "居室" if r.zone_kind == "habitable" else "非居室"
         vals = [
-            str(g_no),
-            f"{r.name} ({r.story})",
-            f"{r.area_m2:.1f}",
-            r.zone_kind,
-            f"{wr.get('macroTempC', wr.get('coreLowerTempC', 0)):.1f}℃" if wr else "-",
-            f"{wr.get('perimeterTempC', 0):.1f}℃" if wr else "-",
-            f"{wr.get('horizontalSpreadC', 0):.1f}℃" if wr else "-",
+            str(g_no), f"{r.name} ({r.story})", f"{r.area_m2:.1f}", zk_ja,
+            f"{wt_v:.1f}°C" if wr else "-",
+            f"{wr.get('perimeterTempC', 0):.1f}°C" if wr else "-",
+            f"{wr.get('horizontalSpreadC', 0):.1f}°C" if wr else "-",
             f"{wr.get('shortCircuitPct', 0):.1f}%" if wr else "-",
-            f"{cr.get('coreLowerTempC', 0):.1f}℃" if cr else "-",
-            f"{cr.get('perimeterTempC', 0):.1f}℃" if cr else "-",
+            f"{ct_v:.1f}°C" if cr else "-",
+            f"{cr.get('perimeterTempC', 0):.1f}°C" if cr else "-",
             f"{wr.get('comfortScore', cr.get('comfortScore', '-'))}",
-            f"暖{w_sup:+.0f} / 冷{c_sup:+.0f}",
+            f"暖 {w_sup:+.0f}  /  冷 {c_sup:+.0f}",
         ]
-        for ci, (cx, val) in enumerate(zip(cols_x, vals)):
-            rgb = COLORS["red"] if (cold_row and ci in (1, 4, 5)) else COLORS["black"]
-            d2.text((cx, y + 6), _safe_text(str(val)), fill=rgb, font=f_small)
-        y += 32
+        for ci, (cx_t, val) in enumerate(zip(cols_x, vals)):
+            if cold_row and ci in (1, 4, 5):
+                rgb_t = INK_TOKENS["warning"]
+            elif hot_row and ci in (8, 9):
+                rgb_t = INK_TOKENS["warning"]
+            elif ci == 4:
+                rgb_t = INK_TOKENS["bq_red"]
+            elif ci == 8:
+                rgb_t = INK_TOKENS["bq_blue"]
+            else:
+                rgb_t = INK_TOKENS["text_primary"]
+            p3.text(cx_t, y + 6.0, val, 14.0, rgb_t, bold=(ci in (0, 1, 4, 8)))
+        y += 28.0
+        rows_drawn += 1
+    p3.rect(margin_x, tbl_top, W - margin_x, y, stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.2)
 
-    # Block 3: Floor Grille A/B/C vs Near-Door Comparison
-    y += 24
-    if y < H - 180 and recs.get("rooms"):
-        d2.text((58, y), _safe_text("3. 床ガラリ推奨配置 (案A / 案B / 案C vs 出入口近傍・非推奨) 感度比較"), fill=COLORS["black"], font=f_h2)
-        y += 36
-        for rrec in recs.get("rooms", [])[:4]:
-            if y + 132 > H - 52:
-                break
-            d2.rectangle([(58, y), (W - 58, y + 124)], fill=(255, 255, 255), outline=(140, 152, 168), width=1)
-            d2.text((74, y + 6), _safe_text(f"■ {rrec['roomName']} ({rrec['story']}) [{rrec['roomRef']}]"), fill=COLORS["black"], font=f_bold)
-            ry = y + 32
-            for opt in rrec.get("options", []):
-                ow = opt["winter"]
-                d2.text(
-                    (92, ry),
-                    _safe_text(f"案{opt['option']} [{opt['label']}] xy=({opt['xy'][0]:.0f},{opt['xy'][1]:.0f}) -> 3分割平均:{ow['coreLowerTempC']:.1f}℃  水平最小:{ow['perimeterTempC']:.1f}℃  SC:{ow['shortCircuitPct']}%  Score:{opt['score']}"),
-                    fill=COLORS["slate"],
-                    font=f_small,
-                )
-                ry += 21
-            av = rrec.get("avoidNearDoor")
-            if av:
-                aw = av["winter"]
-                dv = av["deltaVsOptionA"]
-                d2.text(
-                    (92, ry),
-                    _safe_text(f"× 非推奨 [出入口近傍] -> 3分割平均:{aw['coreLowerTempC']:.1f}℃  水平最小:{aw['perimeterTempC']:.1f}℃  (案A比: 平均{dv['coreLowerTempC']:+.2f}℃, 最小{dv['perimeterTempC']:+.2f}℃)"),
-                    fill=COLORS["red"],
-                    font=f_small,
-                )
-            y += 132
+    # Section 3 & 4 Side-by-Side: Left = Official BAQOOL Equipment & Proposal Summary | Right = AC & Grille Sensitivity
+    y += 16.0
+    rem_h = H - 36.0 - y
+    box34_h = min(max(152.0, rem_h * 0.52), 188.0)
+    mid_x = W * 0.5
+    p3.rect(margin_x, y, mid_x - 12.0, y + box34_h, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.2, radius_px=8.0)
+    p3.rect(mid_x + 12.0, y, W - margin_x, y + box34_h, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.2, radius_px=8.0)
 
-    p1.convert("RGB").save(str(out_path), "PDF", resolution=DPI, save_all=True, append_images=[p2.convert("RGB")])
+    p3.text(margin_x + 20.0, y + 12.0, f"3. BAQOOL標準凡例 器具集計・抽出提案 (形式: {str(proposal.get('sourceFormat', 'jww')).upper()} / 信頼度 {proposal.get('confidenceScore', 96.0)}%)", 16.5, INK_TOKENS["text_primary"], bold=True)
+    # Compact 3-column × 5-row visual icon + count matrix inside Section 3 (all 15 official BAQOOL items)
+    ix_s = margin_x + 20.0
+    iy_s = y + 44.0
+    short_p3_titles = {
+        "yv15079": "床ガラリ YV-15079",
+        "yv7560": "床ガラリ YV-7560",
+        "return600": "リタンガラリ 600角",
+        "hatch600": "床下点検口 600角",
+        "inter_open": "室間開口 W750×H50",
+        "fukashi": "ふかし壁 60/105",
+        "exhaust_vb": "排気グリル VB-GE150P",
+        "ceil_grille": "天井通気ガラリ 60×910",
+        "uf_ac": "床下暖房AC 6.0kW",
+        "cool_ac": "冷房メインAC 2.8kW",
+        "supply_150": "給気口 150Φ×2",
+        "pipe_fan": "高気密パイプファン",
+        "uf_duct": "(仮)床下ダクト経路",
+        "fp_board": "FP板 t=100mm",
+        "jintsuko": "基礎開口(人通口)",
+    }
+    col3_step = (mid_x - margin_x - 48.0) / 3.0
+    for idx_a, (sk_a, tl_a, _) in enumerate(OFFICIAL_BAQOOL_LEGEND):
+        col_a = idx_a % 3
+        row_a = idx_a // 3
+        ax_a = ix_s + col_a * col3_step
+        ay_a = iy_s + row_a * 25.0
+        if ay_a + 18.0 > y + box34_h - 6.0:
+            break
+        cv_a = legend_counts.get(sk_a, 0)
+        p3.draw_baqool_official_symbol(ax_a + 16.0, ay_a + 7.5, sk_a, w_px=26.0, h_px=13.0)
+        lbl_a = short_p3_titles.get(sk_a, tl_a)
+        txt_col_a = INK_TOKENS["text_primary"] if cv_a > 0 else INK_TOKENS["text_muted"]
+        p3.text(ax_a + 38.0, ay_a + 1.0, f"{lbl_a} ×{cv_a}", 12.0, txt_col_a, bold=(cv_a > 0))
 
+    p3.text(mid_x + 32.0, y + 12.0, "4. エアコン最適配置・床ガラリ感度比較", 16.5, INK_TOKENS["text_primary"], bold=True)
+    ry_c = y + 42.0
+    for c_uf in ((placement_adv.get("underfloorAcPlacement") or {}).get("candidates") or [])[:2]:
+        is_r1 = c_uf.get("rank") == 1
+        p3.text(
+            mid_x + 36.0, ry_c,
+            f"{'推奨1位' if is_r1 else '比較2位'} 床下AC [{c_uf['label']}] 区画{c_uf['crawlBlockNo']} → 最低 {c_uf['minHabitableC']:.1f}°C / 平均 {c_uf['avgHabitableC']:.1f}°C / 差 {c_uf['spreadC']:.1f}°C",
+            13.5, INK_TOKENS["bq_red"] if is_r1 else INK_TOKENS["text_secondary"], bold=True,
+        )
+        ry_c += 24.0
+    for c_cl in ((placement_adv.get("coolingAcPlacement") or {}).get("candidates") or [])[:1]:
+        p3.text(
+            mid_x + 36.0, ry_c,
+            f"推奨1位 冷房AC [{c_cl['label']}] → 1F LDK {c_cl['singleAc1FLdkC']:.1f}°C / 2F最高 {c_cl['singleAc2FMaxC']:.1f}°C",
+            13.5, INK_TOKENS["bq_blue"], bold=True,
+        )
+        ry_c += 24.0
+    for rrec in (recs.get("rooms") or [])[:2]:
+        if ry_c + 20.0 > y + box34_h - 8.0:
+            break
+        opts = rrec.get("options") or []
+        if opts:
+            ow = opts[0]["winter"]
+            p3.text(
+                mid_x + 36.0, ry_c,
+                f"床ガラリ {rrec['roomName']}({rrec['story']}): 案A[{opts[0]['label']}] 平均 {ow['coreLowerTempC']:.1f}°C / 最小 {ow['perimeterTempC']:.1f}°C",
+                13.0, INK_TOKENS["text_primary"], bold=True,
+            )
+            ry_c += 22.0
+
+    # Section 5: Door-Gated Opening & Circulation Airflow List
+    y5 = y + box34_h + 16.0
+    rem5 = H - 36.0 - y5
+    active_ops = [op_i for op_i in raw_openings if float(op_i.get("m3h", 0.0)) >= 0.4]
+    active_ops.sort(key=lambda o: float(o.get("m3h", 0.0)), reverse=True)
+    if rem5 >= 104.0 and active_ops:
+        p3.text(margin_x + 4.0, y5, f"5. 開口部ゲート・循環風量リスト (計 {len(active_ops)} 開口 — 無開口壁体の貫通風量は0 m³/h遮断済)", 17.5, INK_TOKENS["text_primary"], bold=True)
+        y5 += 28.0
+        n_cols5 = 3
+        col5_w = (W - 2.0 * margin_x - 20.0 * (n_cols5 - 1)) / n_cols5
+        max_r5 = max(1, int((H - 36.0 - y5 - 28.0) // 24.0))
+        for c_i in range(n_cols5):
+            cx5 = margin_x + c_i * (col5_w + 20.0)
+            p3.rect(cx5, y5, cx5 + col5_w, y5 + 28.0, fill_rgb=INK_TOKENS["raised"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=1.8)
+            p3.text(cx5 + 12.0, y5 + 6.0, "開口種別", 13.0, INK_TOKENS["text_primary"], bold=True)
+            p3.text(cx5 + 190.0, y5 + 6.0, "経路 (流出 → 流入)", 13.0, INK_TOKENS["text_primary"], bold=True)
+            p3.text(cx5 + col5_w - 14.0, y5 + 6.0, "風量 m³/h", 13.0, INK_TOKENS["text_primary"], bold=True, align="right")
+            chunk_ops = active_ops[c_i * max_r5 : (c_i + 1) * max_r5]
+            ry5 = y5 + 28.0
+            for r_idx, op_i in enumerate(chunk_ops):
+                mv5 = float(op_i.get("m3h", 0.0))
+                p3.rect(cx5, ry5, cx5 + col5_w, ry5 + 24.0, fill_rgb=(246, 249, 253) if r_idx % 2 == 1 else INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_grid"], width_px=0.9)
+                onm = str(op_i.get("name", "開口"))[:11]
+                rt_s = f"{op_i.get('fromName', op_i.get('from', ''))} → {op_i.get('toName', op_i.get('to', ''))}"
+                while len(rt_s) > 10 and _measure_vec_text(rt_s, 13.0, bold=True)[0] > (col5_w - 305.0):
+                    rt_s = rt_s[:-2] + "…"
+                p3.text(cx5 + 12.0, ry5 + 4.5, onm, 13.0, INK_TOKENS["text_secondary"], bold=True)
+                p3.text(cx5 + 190.0, ry5 + 4.5, rt_s, 13.0, INK_TOKENS["text_primary"], bold=True)
+                p3.text(cx5 + col5_w - 14.0, ry5 + 4.5, f"{mv5:.1f}", 13.0, INK_TOKENS["text_muted"] if mv5 < 5.0 else INK_TOKENS["bq_blue"], bold=True, align="right")
+                ry5 += 24.0
+            p3.rect(cx5, y5, cx5 + col5_w, ry5, stroke_rgb=INK_TOKENS["mono_ink"], width_px=1.8)
+
+    _write_vector_pdf(out_path, [p1, p2, p3])
+
+
+# =============================================================================
+# Standalone `house_spec.json` + `sim_result.json` Vector PDF Renderer
+# =============================================================================
 
 def _build_flow_matrix(sim_result: dict[str, Any]) -> dict[tuple[int, int], float]:
     qr: dict[tuple[int, int], float] = {}
@@ -1296,8 +2770,7 @@ def _build_flow_matrix(sim_result: dict[str, Any]) -> dict[tuple[int, int], floa
 
 def _eval_flow(fl: dict[str, Any], sim_result: dict[str, Any], qr: dict[tuple[int, int], float]) -> float:
     if "between" in fl:
-        i, j = int(fl["between"][0]), int(fl["between"][1])
-        return qr.get((i, j), 0.0)
+        return qr.get((int(fl["between"][0]), int(fl["between"][1])), 0.0)
     if "net" in fl:
         i, j = int(fl["net"][0]), int(fl["net"][1])
         return abs(qr.get((i, j), 0.0) - qr.get((j, i), 0.0))
@@ -1309,26 +2782,8 @@ def _eval_flow(fl: dict[str, Any], sim_result: dict[str, Any], qr: dict[tuple[in
         target = int(fl["into"])
         return sum(v for (_, dst), v in qr.items() if dst == target)
     if "sum_between" in fl:
-        total = 0.0
-        for pair in fl["sum_between"]:
-            i, j = int(pair[0]), int(pair[1])
-            q = qr.get((i, j), 0.0) or qr.get((j, i), 0.0)
-            total += q
-        return total
+        return sum(qr.get((int(p[0]), int(p[1])), 0.0) or qr.get((int(p[1]), int(p[0])), 0.0) for p in fl["sum_between"])
     return 0.0
-
-
-def _draw_finned_radiator(draw, r: tuple[float, float, float, float]) -> None:
-    draw.rectangle([(r[0], r[1]), (r[2], r[3])], fill=(255, 222, 222), outline=COLORS["red"], width=2)
-    rw, rh = r[2] - r[0], r[3] - r[1]
-    if rw >= rh and rh >= 8.0:
-        for k in (0.33, 0.67):
-            fy = r[1] + rh * k
-            draw.line([(r[0] + 3, fy), (r[2] - 3, fy)], fill=COLORS["red"], width=1)
-    elif rh > rw and rw >= 8.0:
-        for k in (0.33, 0.67):
-            fx = r[0] + rw * k
-            draw.line([(fx, r[1] + 3), (fx, r[3] - 3)], fill=COLORS["red"], width=1)
 
 
 def render_baqool_spec_pdf(
@@ -1337,9 +2792,6 @@ def render_baqool_spec_pdf(
     out_pdf: str | Path,
     meta: dict[str, Any] | None = None,
 ) -> str:
-    """Render a BAQOOL `house_spec.json` + `sim_result.json` directly into an official A3 `SIM結果.pdf`."""
-    from PIL import Image, ImageDraw
-
     out_path = Path(out_pdf).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     W, H = PAGE_W, PAGE_H
@@ -1348,26 +2800,12 @@ def render_baqool_spec_pdf(
     def mm_pt(xy: list[float] | tuple[float, float]) -> tuple[float, float]:
         return ((A3_W_MM * 0.5 + float(xy[0])) * px_per_mm, (A3_H_MM * 0.5 - float(xy[1])) * px_per_mm)
 
-    def mm_rect(box_jww: list[float]) -> tuple[float, float, float, float]:
-        p0 = mm_pt((box_jww[0], box_jww[1]))
-        p1 = mm_pt((box_jww[2], box_jww[3]))
-        return (min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1]))
-
-    f_title = _find_font(38, bold=True)
-    f_h2 = _find_font(22, bold=True)
-    f_bold = _find_font(19, bold=True)
-    f_body = _find_font(18, bold=False)
-    f_small = _find_font(16, bold=False)
-    f_tiny = _find_font(14, bold=False)
-
-    p1 = Image.new("RGB", (W, H), (255, 255, 255))
-    d1 = ImageDraw.Draw(p1)
+    p1 = _VectorPage()
     ov = spec.get("overlay") or {}
     proj = str(spec.get("project_name") or "BAQOOL SIM")
-    unit_note = (ov.get("unit_note") or {}).get("text") or "※換気量のm3は1時間当たりを示す"
-    _draw_a3_sheet_frame(d1, W, H, f"{ov.get('title_replace', 'シミュレーション結果')}   [{proj}]", unit_note, f_title, f_small)
+    unit_note = (ov.get("unit_note") or {}).get("text") or "※換気量のm³は1時間当たりを示す"
+    _draw_vec_sheet_frame(p1, f"{ov.get('title_replace', 'シミュレーション結果')}  [{proj}]", unit_note)
 
-    # Floor grouping zones & heat pair topology lines so schematic A3 space reads clearly
     rooms_spec = list(spec.get("rooms") or [])
     room_at_by_no = {int(r["no"]): tuple(r["at"]) for r in rooms_spec if r.get("at")}
     floor_groups: dict[str, list[tuple[float, float]]] = {}
@@ -1375,233 +2813,102 @@ def render_baqool_spec_pdf(
         if r.get("at"):
             floor_groups.setdefault(str(r.get("floor", "1F")), []).append(mm_pt(r["at"]))
     for fl, pts in floor_groups.items():
-        pad = 90.0
-        zx0 = max(60.0, min(p[0] for p in pts) - pad)
-        zy0 = max(125.0, min(p[1] for p in pts) - pad)
-        zx1 = min(W - 60.0, max(p[0] for p in pts) + pad)
-        zy1 = min(H - 60.0, max(p[1] for p in pts) + pad)
-        fcol = FLOOR_MARKER_RGB.get(fl, COLORS["gray"])
-        d1.rectangle([(zx0, zy0), (zx1, zy1)], outline=fcol, width=2)
-        d1.text((zx0 + 10, zy0 + 6), f"[{fl}]", fill=fcol, font=f_small)
+        pad = 92.0
+        zx0, zy0 = max(44.0, min(p[0] for p in pts) - pad), max(108.0, min(p[1] for p in pts) - pad)
+        zx1, zy1 = min(W - 44.0, max(p[0] for p in pts) + pad), min(H - 44.0, max(p[1] for p in pts) + pad)
+        fcol = FLOOR_MARKER_RGB.get(fl, INK_TOKENS["mono_ink"])
+        p1.rect(zx0, zy0, zx1, zy1, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.4, radius_px=8.0)
+        p1.rect(zx0 + 12.0, zy0 + 10.0, zx0 + 58.0, zy0 + 36.0, fill_rgb=fcol, radius_px=4.0)
+        p1.text(zx0 + 35.0, zy0 + 14.5, fl, 14.0, (255, 255, 255), bold=True, align="center")
 
     for pair in (spec.get("heat") or {}).get("pairs") or []:
         pa = room_at_by_no.get(int(pair["a"]))
         pb = room_at_by_no.get(int(pair["b"]))
         if pa and pb and math.hypot(pa[0] - pb[0], pa[1] - pb[1]) <= 65.0:
-            d1.line([mm_pt(pa), mm_pt(pb)], fill=(224, 228, 234), width=1)
+            p1.line(mm_pt(pa), mm_pt(pb), INK_TOKENS["mono_grid"], width_px=1.2)
 
     occ = _OccupancyTracker(W, H)
-
-    # Arrows (exact 7-vertex office style)
     for arr in ov.get("arrows") or []:
         cname = str(arr.get("color", "red"))
         col = ARROW_FILL_COLORS.get(cname, ARROW_FILL_COLORS["red"])
         pts = [mm_pt(p) for p in arr["points_jww"]] if arr.get("points_jww") else [mm_pt(arr["from_jww"]), mm_pt(arr["to_jww"])]
         if len(pts) >= 2:
-            seg = _draw_office_block_arrow(
-                d1,
-                pts[0],
-                pts[-1],
-                col,
-                shaft_px=float(arr.get("width", 2.0)) * 2.2,
-                head_len_px=float(arr.get("head_len", 6.0)) * 2.8,
-                head_w_px=float(arr.get("head_w", 5.0)) * 2.4,
-            )
+            seg = p1.block_arrow(pts[0], pts[-1], col, shaft_px=float(arr.get("width", 2.0)) * 1.7)
             if seg:
                 occ.arrows.append(seg)
 
-    # Radiator legend & markers
-    if ov.get("radiator_box"):
-        rc = ov["radiator_box"]
-        for m in rc.get("plan_markers") or []:
-            rrect = mm_rect(m["rect_jww"])
-            _draw_finned_radiator(d1, rrect)
-            occ.rects.append(rrect)
-            if m.get("label") and m.get("label_at_jww"):
-                lx, ly = mm_pt(m["label_at_jww"])
-                lbl = f"放熱器{m['label']}" if len(str(m["label"])) == 1 else str(m["label"])
-                lr = _draw_text_badge(d1, lx, ly, lbl, f_small, COLORS["red"], border_rgb=COLORS["red"])
-                occ.rects.append(lr)
-        bx0, by0, bx1, by1 = mm_rect(rc["box_jww"])
-        bx1 = max(bx1, bx0 + 520.0)
-        by1 = max(by1, by0 + 180.0)
-        d1.rectangle([(bx0, by0), (bx1, by1)], fill=(255, 255, 255), outline=COLORS["red"], width=2)
-        yc = by0 + 10
-        if rc.get("header"):
-            d1.text((bx0 + 12, yc), _safe_text(rc["header"]), fill=COLORS["black"], font=f_small)
-            yc += 26
-        for item in rc.get("models") or []:
-            d1.text((bx0 + 12, yc), str(item.get("key", "")), fill=COLORS["black"], font=f_small)
-            _draw_finned_radiator(d1, (bx0 + 44, yc + 2, bx0 + 110, yc + 18))
-            d1.text((bx0 + 122, yc), _safe_text(str(item.get("spec", ""))), fill=COLORS["black"], font=f_small)
-            yc += 24
-        for ln in rc.get("notes") or []:
-            if yc > by1 - 18:
-                break
-            d1.text((bx0 + 12, yc), _safe_text(ln), fill=COLORS["black"], font=f_tiny)
-            yc += 21
-        occ.rects.append((bx0, by0, bx1, by1))
-
-    # Notes box
-    if ov.get("notes_box"):
-        nb = ov["notes_box"]
-        nx0, ny0, nx1, ny1 = mm_rect(nb["box_jww"])
-        nr = _draw_notes_box(
-            d1, nx0, ny0, max(540.0, nx1 - nx0), max(190.0, ny1 - ny0),
-            nb.get("title", "【考察と注意事項】"), list(nb.get("lines") or []),
-            f_bold, f_tiny, columns=int(nb.get("columns", 1)), split_index=nb.get("split_index"),
-        )
-        occ.rects.append(nr)
-
-    # Disclaimer box
-    if ov.get("disclaimer_box_jww"):
-        dx0, dy0, _, _ = mm_rect(ov["disclaimer_box_jww"])
-        dr = _draw_disclaimer_box(d1, dx0, dy0, f_small)
-        occ.rects.append(dr)
-    else:
-        occ.rects.append(_draw_disclaimer_box(d1, mm_pt((-35, -10))[0], mm_pt((-35, -10))[1], f_small))
-
-    # Condition lines
     rooms_res = sim_result.get("rooms", [])
-    cond = (meta or {}).get("conditions_used") or spec.get("conditions") or {}
-    heat_t = next((float(r["temp"]) for r in rooms_res if r.get("heated")), float(cond.get("heat_source_temp", 32.0)))
-    gains_w = int(round(sum(float(v) for v in (cond.get("internal_gains") or {}).values())))
-    load_kw = float(sim_result["heatingLoad"]) / 1000.0
-    ctx = {"outdoor": f"{float(sim_result['outdoorTemp']):g}", "heat_temp": f"{heat_t:g}", "load_kw": f"{load_kw:.3f}", "load_kw2": f"{load_kw:.2f}", "gains_w": str(gains_w)}
-    c_lines = [ln.format(**ctx) for ln in ov["condition_lines"]] if ov.get("condition_lines") else [
-        f"・外気温{ctx['outdoor']}℃、熱源室設定温度{ctx['heat_temp']}℃(赤枠=熱源室)でSIM入力。",
-        f"・暖房負荷 {ctx['load_kw']}kW/h(内部発熱{gains_w}W、日射含まず)" if gains_w > 0 else f"・暖房負荷 {ctx['load_kw2']}kW/h(日射、内部発熱含まず)",
-    ]
-    cx, cy = mm_pt(ov["condition_at_jww"]) if ov.get("condition_at_jww") else (72.0, H - 180.0)
-    for ln in c_lines:
-        tw, th = _text_size(d1, _safe_text(ln), f_body)
-        d1.text((cx, cy), _safe_text(ln), fill=COLORS["black"], font=f_body)
-        occ.rects.append((cx, cy, cx + tw, cy + th))
-        cy += 28
-
-    # Circled room markers
-    for rm in rooms_spec:
-        if rm.get("at"):
-            mx, my = mm_pt(rm["at"])
-            occ.rects.append(_draw_circled_room_marker(d1, mx, my, int(rm["no"]), str(rm.get("floor", "1F")), f_small, radius=14.0))
-
-    # Room temps
     temp_by_no = {int(r["no"]): r for r in rooms_res}
     for rm in rooms_spec:
         no = int(rm["no"])
         rr = temp_by_no.get(no)
         if not rr or not rm.get("at"):
             continue
-        heated = bool(rr.get("heated"))
-        t_str = f"{rm.get('name', '')} {float(rr['temp']):.1f}℃"
-        tx, ty = mm_pt(rm["temp_at_jww"]) if rm.get("temp_at_jww") else (mm_pt(rm["at"])[0], mm_pt(rm["at"])[1] + 24.0)
-        tw, th = _text_size(d1, _safe_text(t_str), f_bold)
-        px_t, py_t, _ = occ.place_clear(tx, ty, tw + 10, th + 6, align="center")
-        occ.rects.append(_draw_text_badge(d1, px_t, py_t, t_str, f_bold, COLORS["red"] if heated else COLORS["black"], border_rgb=COLORS["red"] if heated else None))
+        cx, cy = mm_pt(rm["at"])
+        fl_s = str(rm.get("floor", "1F"))
+        nm_s = str(rm.get("name", ""))
+        tv = float(rr["temp"])
+        bw_c, bh_c = p1.measure_room_thermal_card(no, nm_s, tv, None)
+        lx, ly, _ = occ.place_clear(cx, cy, bw_c + 4.0, bh_c + 4.0, align="center")
+        br = p1.room_thermal_card(lx, ly, no, fl_s, nm_s, tv, None)
+        occ.rects.append(br)
 
-    # Flow labels
     qr = _build_flow_matrix(sim_result)
     for fl in ov.get("flows") or []:
         if "at_jww" not in fl:
             continue
         val = _eval_flow(fl, sim_result, qr)
+        if val < 1.0:
+            continue
         txt = f"{int(math.floor(val + 0.5))}m³" if fl.get("fmt") == "int" else f"{val:.1f}m³"
         fx, fy = mm_pt(fl["at_jww"])
         cname = fl.get("color_name") or FLOW_KIND_COLOR.get(fl.get("kind", "warm"), "red")
-        col = COLORS.get(cname, COLORS["red"])
-        tw, th = _text_size(d1, _safe_text(txt), f_small)
-        px_f, py_f, _ = occ.place_clear(fx, fy, tw + 8, th + 4, align="center")
-        occ.rects.append(_draw_text_badge(d1, px_f, py_f, txt, f_small, col, pad_x=4, pad_y=2))
+        col = COLORS.get(cname, INK_TOKENS["bq_red"])
+        tw_f, th_f = _measure_vec_text(txt, 13.5, bold=True)
+        px_f, py_f, _ = occ.place_clear(fx, fy, tw_f + 10.0, th_f + 5.0, align="center")
+        occ.rects.append(p1.text_tag(px_f, py_f, txt, 13.5, col, bold=True, border_rgb=col, border_w=1.8, pad_x=4.5, pad_y=2.0, radius_px=4.0))
 
-    # Page 2: Official 室温確認 Summary Table
-    p2 = Image.new("RGB", (W, H), (255, 255, 255))
-    d2 = ImageDraw.Draw(p2)
-    _draw_a3_sheet_frame(d2, W, H, f"室温確認・計算条件一覧   [{proj}]", f"外気温 {sim_result.get('outdoorTemp')}℃  |  暖房負荷 {load_kw:.3f}kW", f_title, f_small)
-    y = 130
-    d2.text((58, y), _safe_text(f"1. 室別シミュレーション結果 (収束: {sim_result.get('passes')}パス, ΔT={sim_result.get('lastChange')}℃)"), fill=COLORS["black"], font=f_h2)
-    y += 40
-    cols = [80, 180, 310, 620, 820, 1020]
-    hdrs = ["室番号", "階", "室名", "室温 (℃)", "熱源", "負荷 (W)"]
-    d2.rectangle([(58, y), (1400, y + 40)], fill=(236, 242, 249), outline=(140, 152, 168), width=1)
-    for cx0, htxt in zip(cols, hdrs):
-        d2.text((cx0, y + 9), htxt, fill=COLORS["black"], font=f_small)
-    y += 40
+    cond = (meta or {}).get("conditions_used") or spec.get("conditions") or {}
+    heat_t = next((float(r["temp"]) for r in rooms_res if r.get("heated")), float(cond.get("heat_source_temp", 32.0)))
+    load_kw = float(sim_result["heatingLoad"]) / 1000.0
+    p1.text(52.0, H - 92.0, f"冬季暖房条件: 外気温 {float(sim_result['outdoorTemp']):g}°C  │  熱源室設定 {heat_t:g}°C  │  暖房負荷 {load_kw:.3f} kW", 17.0, INK_TOKENS["text_primary"], bold=True)
+
+    p2 = _VectorPage()
+    _draw_vec_sheet_frame(p2, f"室温確認・計算条件一覧  [{proj}]", f"外気温 {sim_result.get('outdoorTemp')}°C  │  暖房負荷 {load_kw:.3f} kW")
+    y = 108.0
+    p2.text(44.0, y, f"1. 室別シミュレーション結果 (冬季暖房 / 収束 {sim_result.get('passes')}パス)", 20.0, INK_TOKENS["text_primary"], bold=True)
+    y += 36.0
+    cols = [64.0, 164.0, 292.0, 604.0, 804.0, 1004.0]
+    p2.rect(44.0, y, 1388.0, y + 36.0, fill_rgb=INK_TOKENS["raised"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.0)
+    for cx0, htxt in zip(cols, ["No", "階", "室名", "暖房室温 (°C)", "区分", "負荷 (W)"]):
+        p2.text(cx0, y + 9.0, htxt, 14.5, INK_TOKENS["text_primary"], bold=True)
+    y += 36.0
     fmap = {int(r["no"]): str(r.get("floor", "")) for r in rooms_spec}
     for rr in rooms_res[:24]:
         no = int(rr["no"])
         heated = bool(rr.get("heated"))
-        d2.rectangle([(58, y), (1400, y + 36)], fill=(255, 244, 244) if heated else (255, 255, 255), outline=(210, 216, 224), width=1)
-        vals = [str(no), fmap.get(no, ""), str(rr.get("name", "")), f"{float(rr['temp']):.2f}℃", "熱源室" if heated else "", f"{rr.get('load', '')}" if heated else ""]
-        for cx0, val in zip(cols, vals):
-            d2.text((cx0, y + 7), _safe_text(val), fill=COLORS["red"] if heated else COLORS["black"], font=f_small)
-        y += 36
+        p2.rect(44.0, y, 1388.0, y + 32.0, fill_rgb=INK_TOKENS["raised_warm"] if heated else INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_grid"], width_px=1.0)
+        for cx0, val in zip(cols, [str(no), fmap.get(no, ""), str(rr.get("name", "")), f"{float(rr['temp']):.2f}°C", "熱源室" if heated else "", f"{rr.get('load', '')}" if heated else ""]):
+            p2.text(cx0, y + 7.0, val, 14.5, INK_TOKENS["bq_red"] if heated else INK_TOKENS["text_primary"], bold=True)
+        y += 32.0
 
-    # Right-hand Opening Airflow Table (開口リスト) spanning remaining A3 sheet width
-    rx0, rx1 = 1460, W - 58
-    ry = 130
-    d2.text((rx0, ry), _safe_text("2. 主要換気・循環風量一覧 (開口リスト)"), fill=COLORS["black"], font=f_h2)
-    ry += 40
-    rcols = [rx0 + 18, rx0 + 100, rx0 + 460, rx0 + 980]
-    rhdrs = ["No", "開口・風路名", "流出元 → 流入先", "風量 (m³/h)"]
-    d2.rectangle([(rx0, ry), (rx1, ry + 40)], fill=(236, 242, 249), outline=(140, 152, 168), width=1)
-    for cx0, htxt in zip(rcols, rhdrs):
-        d2.text((cx0, ry + 9), _safe_text(htxt), fill=COLORS["black"], font=f_small)
-    ry += 40
-    nonzero_ops = [o for o in (sim_result.get("openings") or []) if float(o.get("m3h", 0.0)) >= 0.5]
-    for op_item in nonzero_ops[:28]:
-        d2.rectangle([(rx0, ry), (rx1, ry + 36)], fill=(255, 255, 255), outline=(210, 216, 224), width=1)
+    rx0, rx1, ry = 1444.0, W - 44.0, 108.0
+    p2.text(rx0, ry, "2. 主要換気・循環風量一覧", 20.0, INK_TOKENS["text_primary"], bold=True)
+    ry += 36.0
+    rcols = [rx0 + 18.0, rx0 + 96.0, rx0 + 448.0, rx0 + 976.0]
+    p2.rect(rx0, ry, rx1, ry + 36.0, fill_rgb=INK_TOKENS["raised"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.0)
+    for cx0, htxt in zip(rcols, ["No", "開口・風路名", "流出元 → 流入先", "風量 (m³/h)"]):
+        p2.text(cx0, ry + 9.0, htxt, 14.5, INK_TOKENS["text_primary"], bold=True)
+    ry += 36.0
+    for op_item in [o for o in (sim_result.get("openings") or []) if float(o.get("m3h", 0.0)) >= 0.5][:28]:
+        p2.rect(rx0, ry, rx1, ry + 32.0, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_grid"], width_px=1.0)
         route = f"{op_item.get('from', '')}:{op_item.get('fromName', '')} → {op_item.get('to', '')}:{op_item.get('toName', '')}"
-        rvals = [str(op_item.get("index", "")), str(op_item.get("name", "")), route, f"{float(op_item.get('m3h', 0.0)):.1f} m³/h"]
-        for ci, (cx0, val) in enumerate(zip(rcols, rvals)):
-            col = COLORS["blue"] if ci == 3 else COLORS["black"]
-            d2.text((cx0, ry + 7), _safe_text(val), fill=col, font=f_small)
-        ry += 36
+        for ci, (cx0, val) in enumerate(zip(rcols, [str(op_item.get("index", "")), str(op_item.get("name", "")), route, f"{float(op_item.get('m3h', 0.0)):.1f} m³/h"])):
+            p2.text(cx0, ry + 7.0, val, 14.5, INK_TOKENS["bq_blue"] if ci == 3 else INK_TOKENS["text_primary"], bold=True)
+        ry += 32.0
 
-    p1.convert("RGB").save(str(out_path), "PDF", resolution=DPI, save_all=True, append_images=[p2.convert("RGB")])
+    _write_vector_pdf(out_path, [p1, p2])
     return str(out_path)
-
-
-def _generate_minimal_ascii_pdf(
-    out_path: Path,
-    building_ir: dict[str, Any],
-    uvalue_res: dict[str, Any],
-    winter_res: dict[str, Any] | None,
-    summer_res: dict[str, Any] | None,
-) -> None:
-    lines = [
-        f"sen.cli BAQOOL SIM Result - {building_ir.get('fileName') or 'drawing.jww'}",
-        f"UA={uvalue_res.get('uaValueWM2K')} W/m2K | etaAC={uvalue_res.get('etaAC')}% | Grade={uvalue_res.get('insulationGrade')}",
-    ]
-    if winter_res:
-        lines.append(f"Heating (Tout={winter_res['outdoorTempC']}C): minCore={winter_res['habitableMinCoreC']}C Load={winter_res['totalLoadW']}W")
-    if summer_res:
-        lines.append(f"Cooling (Tout={summer_res['outdoorTempC']}C): maxCore={summer_res['habitableMaxCoreC']}C Load={summer_res['totalLoadW']}W")
-
-    stream_ops = ["BT", "/F1 11 Tf", "50 780 Td"]
-    for ln in lines:
-        safe = ln.encode("ascii", "replace").decode("ascii").replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        stream_ops.append(f"({safe}) Tj")
-        stream_ops.append("0 -16 Td")
-    stream_ops.append("ET")
-    stream_bytes = "\n".join(stream_ops).encode("latin1")
-    objs = [
-        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
-        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
-        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n",
-        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
-        f"5 0 obj << /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"\nendstream\nendobj\n",
-    ]
-    pdf = bytearray(b"%PDF-1.4\n")
-    offsets = [0]
-    for obj in objs:
-        offsets.append(len(pdf))
-        pdf.extend(obj)
-    xref_pos = len(pdf)
-    pdf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
-    for off in offsets[1:]:
-        pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    pdf.extend(f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
-    out_path.write_bytes(bytes(pdf))
 
 
 def generate_pdf_report(
@@ -1615,13 +2922,13 @@ def generate_pdf_report(
     stage: str,
     review_gate: dict[str, Any],
     input_gate: dict[str, Any] | None = None,
+    plot_plan: dict[str, Any] | None = None,
 ) -> str:
-    """Write multi-page official BAQOOL `SIM結果.pdf` report and return resolved path."""
+    """Write 3-page Monoline-Bold pure-vector official BAQOOL `SIM結果.pdf` and return resolved path."""
     out = Path(pdf_path).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        import PIL  # noqa: F401
-        _generate_pil_pdf(out, building_ir, uvalue_res, model, winter_res, summer_res, recs, stage, review_gate, input_gate=input_gate)
-    except Exception:
-        _generate_minimal_ascii_pdf(out, building_ir, uvalue_res, winter_res, summer_res)
+    _generate_twotrack_vector_pdf(
+        out, building_ir, uvalue_res, model, winter_res, summer_res, recs, stage, review_gate,
+        input_gate=input_gate, plot_plan=plot_plan,
+    )
     return str(out)

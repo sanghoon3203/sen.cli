@@ -1845,8 +1845,7 @@ def plan_baqool_plot(
             and not _is_toilet_room(r)
             and not _is_stair_room(r)
             and str(r.get("zoneKind")) != "bath"
-            and "浴室" not in _room_label(r)
-            and "UB" not in _room_label(r).upper()
+            and _room_label(r) not in ("浴室", "UB")
             and float(r.get("areaM2") or 0.0) >= 3.0
         ]
         # Prefer study/habitable far from cooling AC / return grille

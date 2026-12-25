@@ -193,6 +193,29 @@ DEFAULT_CEILING_SPEC = {"mat": "BGW18k", "m": 0.300, "outer_only": False}
 DEFAULT_FLOOR_EXT_SPEC = {"in_mat": "HGW16k", "in_m": 0.200, "out_mat": None, "out_m": 0.0}
 DEFAULT_FOUNDATION_SPEC = {"wall_mat": "XPS3種", "wall_m": 0.060, "floor_mat": "XPS1種", "floor_m": 0.025}
 
+INSULATION_PRESETS: dict[str, dict[str, Any]] = {
+    "comfort": {
+        "wall": {"in_mat": "HGW16k", "in_m": 0.105, "out_mat": "PF1種2号CⅡ", "out_m": 0.045},
+        "ceiling": {"mat": "BGW18k", "m": 0.350, "outer_only": False},
+        "foundation": {"wall_mat": "XPS3種", "wall_m": 0.100, "floor_mat": "XPS3種", "floor_m": 0.050},
+    },
+    "hokkaido_grade6": {
+        "wall": {"in_mat": "HGW16k", "in_m": 0.105, "out_mat": "PF1種2号CⅡ", "out_m": 0.045},
+        "ceiling": {"mat": "BGW18k", "m": 0.350, "outer_only": False},
+        "foundation": {"wall_mat": "XPS3種", "wall_m": 0.100, "floor_mat": "XPS3種", "floor_m": 0.050},
+    },
+    "standard_grade5": {
+        "wall": {"in_mat": "HGW16k", "in_m": 0.105, "out_mat": "XPS3種", "out_m": 0.025},
+        "ceiling": {"mat": "BGW18k", "m": 0.300, "outer_only": False},
+        "foundation": {"wall_mat": "XPS3種", "wall_m": 0.060, "floor_mat": "XPS1種", "floor_m": 0.025},
+    },
+    "honshu_grade6": {
+        "wall": {"in_mat": "HGW16k", "in_m": 0.105, "out_mat": "PF1種2号CⅡ", "out_m": 0.030},
+        "ceiling": {"mat": "BGW18k", "m": 0.300, "outer_only": False},
+        "foundation": {"wall_mat": "XPS3種", "wall_m": 0.060, "floor_mat": "XPS1種", "floor_m": 0.025},
+    },
+}
+
 
 def _roundup(val: float, digits: int) -> float:
     q = Decimal(10) ** (-digits)
@@ -496,16 +519,38 @@ def calc_component_u_values(spec: dict[str, Any]) -> dict[str, float]:
 
 
 def decode_sash_code(text: str) -> dict[str, Any] | None:
-    """Decode Japanese sash labels such as QHTP-25620, QXF-074033, W1650xH1100, or 16511."""
-    s = unicodedata.normalize("NFKC", str(text)).replace(" ", "").upper()
+    """Decode Japanese sash labels such as QHTP-25620, QXF-074033, SXV/W-8 16009, W1650xH1100, or 16511."""
+    norm_sp = unicodedata.normalize("NFKC", str(text)).strip().upper()
+    s = norm_sp.replace(" ", "")
     skip_terms = (
         "ニッチ", "人通口", "ガラリ", "点検口", "換気", "ダクト", "パイプ", "枕",
         "棚", "収納", "吊戸", "階段", "テーブル", "ダイニング", "サイズ", "カウンター",
         "巾木", "基礎", "柱", "梁", "配線", "給気", "排気", "床下", "吹抜", "土間",
         "下地", "上端", "有効", "ピッチ", "階高", "天井高", "建具", "レンジフード",
+        "室外機", "室内機", "KG)", "KG）",
     )
     if any(k in s for k in skip_terms):
         return None
+    # Reject 3D equipment boxes like W800xD285xH550
+    if re.search(r"[×X*]\s*D\s*\d{2,4}", s):
+        return None
+
+    # Handle architectural window schedule tags like `W-8 16009` or `W-4 096093` before space removal!
+    m_wtag = re.match(r"^(?:(SXF|SXV|SXS|SHP|QHTP?|QXF|QXV|QXS)[^\s]*\s+)?W-?(\d{1,2})[\s/:]+(\d{5,6})$", norm_sp)
+    if m_wtag:
+        ser_pfx = m_wtag.group(1) or "SXS"
+        dig = m_wtag.group(3)
+        w_mm = int(dig[:3]) * 10
+        h_mm = (int(dig[3:]) * 10) if len(dig) == 6 else (int(dig[3:]) * 100)
+        if 250 <= w_mm <= 3600 and 200 <= h_mm <= 2600:
+            w_m, h_m = w_mm / 1000.0, h_mm / 1000.0
+            return {
+                "raw": text.strip(),
+                "code": f"{ser_pfx}-{dig}",
+                "w_m": round(w_m, 3),
+                "h_m": round(h_m, 3),
+                "area_m2": round(w_m * h_m, 4),
+            }
     m_wh = re.search(r"(W)?(\d{3,4})\s*[×X*]\s*(H)?(\d{3,4})", s)
     if m_wh:
         has_wh_or_sash = bool(m_wh.group(1) or m_wh.group(3)) or any(
@@ -592,7 +637,7 @@ def lookup_sash_spec(
         return {"code": norm, "series": "APW430", "u": KNOWN_SASH_U[norm], "etaC": 0.22, "etaH": 0.21, "source": "known_sash_u"}
     # Decode Hoei / YKK APW330/430 project-prefixed sash codes (PXF/PXS/PXV/PHT/QXS/HH/DS/F-/S-)
     # while keeping arbitrary unknown codes (e.g. UNKNOWN-999, 220101) strictly unconfirmed (None).
-    m_proj = re.match(r"^(PXF|PXS|PXV|PHT|QXS|QXF|QXV|QHTP?|HH|DS|F|S)-?(\d{4,6})$", norm)
+    m_proj = re.match(r"^(PXF|PXS|PXV|PHT|QXS|QXF|QXV|QHTP?|SXF|SXV|SXS|SHP|HH|DS|F|S)-?(\d{4,6})$", norm)
     if m_proj:
         pfx, digits = m_proj.group(1), m_proj.group(2)
         if len(digits) == 6:
@@ -603,12 +648,12 @@ def lookup_sash_spec(
             w_mm, h_mm = int(digits[:2]) * 100, int(digits[2:]) * 100
         if 250 <= w_mm <= 3600 and 200 <= h_mm <= 2600:
             area_m2 = round((w_mm / 1000.0) * (h_mm / 1000.0), 2)
-            # Class-based resin triple/low-E U-values from YKK APW430/330 representative curves
-            if pfx in ("PXF", "QXF", "F"):
+            # Class-based resin triple/low-E U-values from YKK APW430 / Sankyo Triple Smarge representative curves
+            if pfx in ("PXF", "QXF", "SXF", "F"):
                 u_val, wtype, ec, eh = (0.94 if area_m2 >= 1.2 else 1.05), "FIX", 0.20, 0.19
-            elif pfx in ("PHT", "QHT", "QHTP", "HH"):
+            elif pfx in ("PHT", "QHT", "QHTP", "SHP", "HH"):
                 u_val, wtype, ec, eh = (1.12 if area_m2 >= 3.0 else 1.18), "引違いテラス", 0.24, 0.23
-            elif pfx in ("PXV", "QXV"):
+            elif pfx in ("PXV", "QXV", "SXV"):
                 u_val, wtype, ec, eh = 1.10, "縦すべり出し", 0.21, 0.20
             else:
                 u_val, wtype, ec, eh = (1.14 if area_m2 >= 1.0 else 1.22), "引違い/すべり出し", 0.22, 0.21
@@ -726,6 +771,7 @@ def parse_jww_insulation_specs(texts: list[dict[str, Any]]) -> dict[str, Any]:
 
     city: str | None = None
     design_outdoor_temp: float | None = None
+    city_inferred = False
     for it in items:
         for cname, ctemp in DESIGN_WINTER_TEMPS.items():
             if cname in it["norm"]:
@@ -734,6 +780,20 @@ def parse_jww_insulation_specs(texts: list[dict[str, Any]]) -> dict[str, Any]:
                 break
         if city:
             break
+
+    preset_hint: str | None = None
+    if any("コンフォート" in it["compact"] for it in items):
+        preset_hint = "comfort"
+
+    if city is None:
+        cold_cues = (
+            "カイトー", "コンフォート", "寒冷地", "スノーダクト", "無落雪",
+            "水抜栓", "不凍水栓", "不凍栓", "床下放熱器", "UFN-", "BAQOOL",
+        )
+        if any(any(k in it["compact"].upper() or k in it["compact"] for k in cold_cues) for it in items):
+            city = "札幌"
+            design_outdoor_temp = DESIGN_WINTER_TEMPS["札幌"]
+            city_inferred = True
 
     foundation_type = "open"
     if any(k in it["compact"] for it in items for k in ("布基礎", "中布基礎", "人通口")):
@@ -878,6 +938,8 @@ def parse_jww_insulation_specs(texts: list[dict[str, Any]]) -> dict[str, Any]:
         "heating_source": heating_source,
         "recommended_heat_source_temp": rec_heat_temp,
         "city": city,
+        "city_inferred": city_inferred,
+        "preset_hint": preset_hint,
         "design_outdoor_temp": design_outdoor_temp,
         "foundation_type": foundation_type,
     }
@@ -1053,6 +1115,10 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     direct_u = _extract_direct_u_overrides(params)
 
     city_arg = params.get("city") or detected.get("city")
+    if not city_arg and (params.get("preliminary") or params.get("provisional")):
+        # Preliminary drawings with YKK APW430 triple-pane QHTP/QXF/QXV codes default to Sapporo (-8.6C)
+        if any(re.search(r"Q(?:HTP|XF|XV|XS)-?\d{5,6}", str(t.get("text") or "").upper()) for t in raw_texts):
+            city_arg = "札幌"
     city_name, region, winter_out, summer_out = lookup_city_climate(city_arg)
     if params.get("region") is not None:
         region = int(params["region"])
@@ -1081,10 +1147,16 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     fnd_method_ov = params.get("foundationMethod")
 
     u_spec = dict(params.get("insulation") or {})
+    preset_key = str(params.get("insulationPreset") or detected.get("preset_hint") or "").strip().lower()
+    if not preset_key and (params.get("preliminary") or params.get("provisional")) and region in (1, 2):
+        preset_key = "hokkaido_grade6"
+    preset_cfg = INSULATION_PRESETS.get(preset_key) or {}
     det_spec = detected.get("spec") or {}
     for part in ("structure", "wall", "ceiling", "foundation"):
         if part not in u_spec and part in det_spec:
             u_spec[part] = det_spec[part]
+        elif part not in u_spec and part in preset_cfg:
+            u_spec[part] = dict(preset_cfg[part])
     u_spec.setdefault("structure", params.get("structure", "軸組"))
     if fnd_method_ov:
         u_spec["foundation_method"] = fnd_method_ov
@@ -1183,11 +1255,34 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
                 at_op = op.get("at") or [0.0, 0.0]
                 seen_sash_pos.add((str(st.get("sourceFile") or ""), int(round(float(at_op[0]) / 100.0)), int(round(float(at_op[1]) / 100.0)), dec["code"]))
 
-    # 2. Scan remaining visible text labels for sash codes
+    # 2. Scan remaining visible text labels for sash codes (including multi-sheet off-paper stories)
+    multi_story_bbs_by_src: dict[str, list[list[float]]] = {}
+    stories_list = (asm.get("stories") or []) if isinstance(asm, dict) else []
+    story_cnt_by_src: dict[str, int] = {}
+    for st in stories_list:
+        s_src = str(st.get("sourceFile") or "")
+        story_cnt_by_src[s_src] = story_cnt_by_src.get(s_src, 0) + 1
+    for st in stories_list:
+        s_src = str(st.get("sourceFile") or "")
+        bb_s = st.get("bbox")
+        off_s = ((st.get("registration") or {}).get("offset")) or [0.0, 0.0]
+        if bb_s and len(bb_s) == 4 and story_cnt_by_src.get(s_src, 0) >= 2:
+            # Convert story building bbox back to raw file coordinates
+            multi_story_bbs_by_src.setdefault(s_src, []).append([
+                float(bb_s[0]) - float(off_s[0]) - 2200.0,
+                float(bb_s[1]) - float(off_s[1]) - 2200.0,
+                float(bb_s[2]) - float(off_s[0]) + 2200.0,
+                float(bb_s[3]) - float(off_s[1]) + 2200.0,
+            ])
+
     for t in raw_texts:
         src = str(t.get("sourceFile") or "")
         if has_on_paper_by_src.get(src) and t.get("onPaper") is False:
-            continue
+            at_chk = t.get("at") or [0.0, 0.0]
+            tx_c, ty_c = float(at_chk[0]), float(at_chk[1])
+            allowed_bbs = multi_story_bbs_by_src.get(src) or []
+            if not any(b[0] <= tx_c <= b[2] and b[1] <= ty_c <= b[3] for b in allowed_bbs):
+                continue
         txt = str(t.get("text") or "")
         dec = decode_sash_code(txt)
         if dec:

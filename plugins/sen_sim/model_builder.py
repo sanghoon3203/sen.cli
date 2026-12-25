@@ -18,8 +18,14 @@ from .baqool_solver import (
     solve_house_spec,
     solve_required_heat_source_temp,
 )
+from .block_zuke_auditor import audit_block_zuke
 from .hashira_grid import build_hashira_grid_zoning
 from .physics import BuildingModel, RoomZone, solve_room_subzones
+from .placement_advisor import (
+    apply_physical_chase_constraints,
+    map_text_to_story,
+    story_inner_bbox,
+)
 
 GRILLE_LADDER: list[tuple[str, int, str, float]] = [
     ("yv-7560", 1, "YV-7560", 0.0086),
@@ -29,7 +35,7 @@ GRILLE_LADDER: list[tuple[str, int, str, float]] = [
     ("yv-150170", 2, "YV-150170×2", 0.1500),
 ]
 
-EXCLUDED_GRILLE_KW = ("玄関", "土間", "ポーチ", "バルコニー", "ベランダ", "浴室", "UB")
+EXCLUDED_GRILLE_KW = ("玄関", "土間", "ポーチ", "バルコニー", "ベランダ")
 
 HIDDEN_PRIORITY = {"cupboard": 0, "ps": 1, "closet": 2, "exposed": 3}
 
@@ -307,38 +313,35 @@ def scan_existing_baqool_annotations(
             max(b[3] for b in bbs) + 250.0,
         ]
 
-    f1_inner_bb = _story_inner_bb(story_1f)
-    f2_inner_bb = _story_inner_bb(story_2f)
+    f1_inner_bb = story_inner_bbox(story_1f)
+    f2_inner_bb = story_inner_bbox(story_2f)
+    if f1_inner_bb:
+        f1_inner_bb = [f1_inner_bb[0] - 350.0, f1_inner_bb[1] - 350.0, f1_inner_bb[2] + 350.0, f1_inner_bb[3] + 350.0]
+    if f2_inner_bb:
+        f2_inner_bb = [f2_inner_bb[0] - 350.0, f2_inner_bb[1] - 350.0, f2_inner_bb[2] + 350.0, f2_inner_bb[3] + 350.0]
     skip_tokens = (
         ":", "：", "室外機", "リモコン", "サーモ", "設置しない",
         "城東テクノ", "1箇所", "木製", "FRP", "FRR", "施工例", "余長", "ダクト経路",
     )
 
     for tv in raw_texts:
-        if tv.get("onPaper") is False:
-            continue
         txt = unicodedata.normalize("NFKC", str(tv.get("text") or "")).strip()
-        if not txt or len(txt) > 40:
+        if not txt or len(txt) > 58:
             continue
         if any(bad in txt for bad in skip_tokens):
             continue
         up = txt.upper()
-        sf = os.path.basename(str(tv.get("sourceFile") or ""))
-        if s2_src and sf == s2_src:
-            off = s2_off
-            st_id = "2F"
-            inner_bb = f2_inner_bb
-        else:
-            off = s1_off
-            st_id = "1F"
-            inner_bb = f1_inner_bb
-        at = tv.get("at") or [0.0, 0.0]
-        pt = [round(float(at[0]) + float(off[0]), 1), round(float(at[1]) + float(off[1]), 1)]
-        if st_id == "1F" and inner_bb is not None:
-            if not (inner_bb[0] <= pt[0] <= inner_bb[2] and inner_bb[1] <= pt[1] <= inner_bb[3]):
-                continue
-        if st_id == "2F" and inner_bb is not None:
-            if not (inner_bb[0] <= pt[0] <= inner_bb[2] and inner_bb[1] <= pt[1] <= inner_bb[3]):
+        is_uf_ac_txt = ("床下エアコン" in txt or "床下AC" in up or "床下暖房用AC" in up)
+        pad_allow = 2600.0 if is_uf_ac_txt else 1600.0
+        mapped = map_text_to_story(tv, story_1f, story_2f, f1_inner_bb, f2_inner_bb, max_pad_mm=pad_allow)
+        if not mapped:
+            continue
+        st_id, pt_t, _ = mapped
+        pt = [round(pt_t[0], 1), round(pt_t[1], 1)]
+        inner_bb = f2_inner_bb if st_id == "2F" else f1_inner_bb
+        box_pad = 2500.0 if is_uf_ac_txt else 900.0
+        if inner_bb is not None:
+            if not (inner_bb[0] - box_pad <= pt[0] <= inner_bb[2] + box_pad and inner_bb[1] - box_pad <= pt[1] <= inner_bb[3] + box_pad):
                 continue
 
         if up == "UP":
@@ -376,8 +379,8 @@ def _build_baqool_crawlspace_blocks(
     def _is_excl_1f(rz: RoomZone) -> bool:
         return (
             rz.zone_kind in ("bath", "exterior")
-            or rz.name == "玄関"
-            or any(k in rz.name for k in ("ポーチ", "土間", "浴室", "UB"))
+            or rz.name in ("玄関", "浴室", "UB")
+            or any(k in rz.name for k in ("ポーチ", "土間"))
         )
 
     excl_1f_bbs = [list(r.bbox_mm) for r in r1_rooms if _is_excl_1f(r)]
@@ -1022,7 +1025,8 @@ def build_baqool_spec_from_ir(
         r1_rooms = [r for r in other_rooms if r.story == base_story]
         r2_rooms = [r for r in other_rooms if r.story != base_story]
     else:
-        r2_rooms = other_rooms
+        exact_2f = [r for r in other_rooms if r.story == "2F"]
+        r2_rooms = exact_2f if exact_2f else other_rooms
     has_2f = len(r2_rooms) > 0
 
     ldk_cands = [
@@ -1069,7 +1073,7 @@ def build_baqool_spec_from_ir(
     exhaust_tower_m = float(
         params.get("exhaustTowerM")
         or sec_sum.get("exhaustTowerM")
-        or ((fl2_m + ch2_m + 0.4) if has_2f else (fl1_m + ch1_m + 0.8))
+        or ((fl2_m + ch2_m + 2.2) if has_2f else (fl1_m + ch1_m + 1.8))
     )
     exhaust_tower_m = round(round(exhaust_tower_m * 10.0) / 10.0, 1)
 
@@ -1488,12 +1492,60 @@ def build_baqool_spec_from_ir(
                 "ratio": 0.8,
             })
 
+        # Door-Gated Inter-Room Coupling:
+        # When real CAD interior openings are present on this story, ONLY couple adjacent rooms `(ra, rb)`
+        # across walls that actually contain an interior door / sliding-door / archway (never across solid doorless walls!).
+        cad_door_pts: list[tuple[float, float]] = []
         for op_cad in st.get("openings") or []:
             if op_cad.get("exterior"):
                 continue
-            # Handled via room adjacency if rooms aren't attached to opening directly
-        # Connect adjacent rooms cleanly according to bath / open / standard swing-sliding
+            okind = str(op_cad.get("kind") or "")
+            if okind == "window":
+                continue
+            at_op = op_cad.get("at") or []
+            if len(at_op) >= 2:
+                cad_door_pts.append((float(at_op[0]), float(at_op[1])))
+        has_cad_doors_on_story = len(cad_door_pts) > 0
+
+        def _pt_dist_to_room(px: float, py: float, rz_chk: RoomZone) -> float:
+            polys_c = [p for p in (rz_chk.sub_polygons_mm or ([rz_chk.polygon_mm] if rz_chk.polygon_mm else [])) if p and len(p) >= 3]
+            if polys_c:
+                best_d = 1e12
+                for pl in polys_c:
+                    np = len(pl)
+                    inside = False
+                    jj = np - 1
+                    for ii in range(np):
+                        xi, yi = float(pl[ii][0]), float(pl[ii][1])
+                        xj, yj = float(pl[jj][0]), float(pl[jj][1])
+                        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+                            inside = not inside
+                        jj = ii
+                    if inside:
+                        return 0.0
+                    for ii in range(np):
+                        ax_p, ay_p = float(pl[ii][0]), float(pl[ii][1])
+                        bx_p, by_p = float(pl[(ii + 1) % np][0]), float(pl[(ii + 1) % np][1])
+                        vx_p, vy_p = bx_p - ax_p, by_p - ay_p
+                        l2_p = vx_p * vx_p + vy_p * vy_p
+                        t_p = max(0.0, min(1.0, ((px - ax_p) * vx_p + (py - ay_p) * vy_p) / l2_p)) if l2_p > 1e-6 else 0.0
+                        d_p = math.hypot(px - (ax_p + t_p * vx_p), py - (ay_p + t_p * vy_p))
+                        if d_p < best_d:
+                            best_d = d_p
+                return best_d
+            bbs_c = rz_chk.sub_bboxes_mm or [rz_chk.bbox_mm]
+            return min(
+                math.hypot(max(0.0, max(bb[0] - px, px - bb[2])), max(0.0, max(bb[1] - py, py - bb[3])))
+                for bb in bbs_c
+            )
+
         s_rooms = [r for r in all_rooms if r.story == sid]
+        room_coupled_peers: dict[int, set[int]] = {}
+        for db_e in doorless_bounds:
+            room_coupled_peers.setdefault(int(db_e["from"]), set()).add(int(db_e["to"]))
+            room_coupled_peers.setdefault(int(db_e["to"]), set()).add(int(db_e["from"]))
+
+        blocked_touching_fallbacks: list[tuple[RoomZone, RoomZone, float]] = []
         for i in range(len(s_rooms)):
             for j in range(i + 1, len(s_rooms)):
                 ra, rb = s_rooms[i], s_rooms[j]
@@ -1517,8 +1569,10 @@ def build_baqool_spec_from_ir(
                 key = (min(na, nb), max(na, nb))
                 if key in seen_pair_ops:
                     continue
-                seen_pair_ops.add(key)
                 if is_virtual_open:
+                    seen_pair_ops.add(key)
+                    room_coupled_peers.setdefault(na, set()).add(nb)
+                    room_coupled_peers.setdefault(nb, set()).add(na)
                     doorless_bounds.append({
                         "name": f"{sid}開放境界({na}-{nb})",
                         "from": na,
@@ -1530,11 +1584,17 @@ def build_baqool_spec_from_ir(
                         "ratio": 0.8,
                     })
                 elif ra.zone_kind == "bath" or rb.zone_kind == "bath":
+                    seen_pair_ops.add(key)
+                    room_coupled_peers.setdefault(na, set()).add(nb)
+                    room_coupled_peers.setdefault(nb, set()).add(na)
                     other_ops.append({"name": "浴室気密戸(上)", "from": na, "to": nb, "alpha_a": 0.001, "z": round(z_base + 1.9, 2)})
                     other_ops.append({"name": "浴室気密戸(下)", "from": na, "to": nb, "alpha_a": 0.001, "z": z_base})
                 elif (ra.zone_kind == "stair" or rb.zone_kind == "stair") and any(
                     k in ra.name or k in rb.name for k in ("ホール", "廊下", "LDK")
                 ):
+                    seen_pair_ops.add(key)
+                    room_coupled_peers.setdefault(na, set()).add(nb)
+                    room_coupled_peers.setdefault(nb, set()).add(na)
                     doorless_bounds.append({
                         "name": f"{sid}階段接続({na}-{nb})",
                         "from": na,
@@ -1546,8 +1606,43 @@ def build_baqool_spec_from_ir(
                         "ratio": 0.8,
                     })
                 else:
+                    has_shared_door = (not has_cad_doors_on_story) or any(
+                        _pt_dist_to_room(ox, oy, ra) <= 380.0 and _pt_dist_to_room(ox, oy, rb) <= 380.0
+                        for ox, oy in cad_door_pts
+                    )
+                    if has_shared_door:
+                        seen_pair_ops.add(key)
+                        room_coupled_peers.setdefault(na, set()).add(nb)
+                        room_coupled_peers.setdefault(nb, set()).add(na)
+                        target_list = inter_1f if is_r1_sid else inter_2f
+                        target_list.append({"from": na, "to": nb, "h_type": "h50", "h_count": 1, "uc_count": 1})
+                    else:
+                        blocked_touching_fallbacks.append((ra, rb, float(slen or 0.5)))
+
+        # Safety connectivity fallback: if a room had an undetected CAD door and ended up with 0 same-story links,
+        # connect it ONLY to its single most plausible circulation neighbor (Hall/Corridor > Washroom > LDK).
+        for rz_iso in s_rooms:
+            n_iso = room_no_by_ref[rz_iso.ref]
+            if room_coupled_peers.get(n_iso):
+                continue
+            cands_iso = []
+            for ra_f, rb_f, sl_f in blocked_touching_fallbacks:
+                peer_r = rb_f if ra_f.ref == rz_iso.ref else (ra_f if rb_f.ref == rz_iso.ref else None)
+                if peer_r is None:
+                    continue
+                is_hall_p = 2 if any(k in peer_r.name for k in ("ホール", "廊下", "階段")) else (1 if "洗面" in peer_r.name else 0)
+                cands_iso.append((is_hall_p, sl_f, peer_r))
+            if cands_iso:
+                cands_iso.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                best_peer = cands_iso[0][2]
+                np_best = room_no_by_ref[best_peer.ref]
+                key_iso = (min(n_iso, np_best), max(n_iso, np_best))
+                if key_iso not in seen_pair_ops:
+                    seen_pair_ops.add(key_iso)
+                    room_coupled_peers.setdefault(n_iso, set()).add(np_best)
+                    room_coupled_peers.setdefault(np_best, set()).add(n_iso)
                     target_list = inter_1f if is_r1_sid else inter_2f
-                    target_list.append({"from": na, "to": nb, "h_type": "h50", "h_count": 1, "uc_count": 1})
+                    target_list.append({"from": n_iso, "to": np_best, "h_type": "h50", "h_count": 1, "uc_count": 1})
 
     if r1_rooms and ldk_room.ref in room_no_by_ref and stair_or_hall_1f.ref in room_no_by_ref:
         n_ldk = room_no_by_ref[ldk_room.ref]
@@ -1594,6 +1689,7 @@ def build_baqool_spec_from_ir(
     for rz in r1_rooms:
         if (
             rz.zone_kind in ("bath", "stair")
+            or rz.name in ("浴室", "UB")
             or any(k in rz.name for k in EXCLUDED_GRILLE_KW)
             or rz.overhang_m2 >= rz.area_m2 * 0.65
             or rz.area_m2 < 1.2
@@ -1939,6 +2035,20 @@ def build_baqool_spec_from_ir(
         "heat": {"exterior": heat_ext, "pairs": heat_pairs},
     }
 
+    bz_audit = (
+        audit_block_zuke(
+            building_ir,
+            hg,
+            r1_rooms,
+            r2_rooms,
+            st1_meta,
+            st2_meta,
+            f1_cells_by_ref=hg.get("f1_cells_by_ref"),
+            f2_cells_by_ref=hg.get("f2_cells_by_ref"),
+        )
+        if hg is not None
+        else None
+    )
     audit = {
         "foundationAudit": foundation_audit,
         "chaseAudit": chase_audit,
@@ -1949,7 +2059,11 @@ def build_baqool_spec_from_ir(
         "hashiraRoomGeom": hashira_room_geom,
         "excludedGenkanPolys": (hg["excluded_genkan_polys"] if hg is not None else []),
         "hashiraGrid": ({"xs": hg["xs"], "ys": hg["ys"], "total1FM2": hg["total_1f_grid_area_m2"], "total2FM2": hg["total_2f_grid_area_m2"]} if hg is not None else None),
+        "blockZukeAudit": bz_audit,
+        "repairsApplied": (hg.get("repairs_applied") or []) if hg is not None else [],
     }
+    excluded_2f = apply_physical_chase_constraints(building_ir, model, spec, audit)
+    audit["excluded2FChases"] = excluded_2f
     return spec, audit
 
 
@@ -1963,9 +2077,9 @@ def optimize_baqool_v2(
     """Run coupled BAQOOL solver with automatic grille/ふかし壁 optimization and 2.5D mapping."""
     params = params or {}
     grilles_xy = grilles_xy or {}
-    preview = bool(params.get("preview", False))
-    target_hab = float(params.get("targetHabitableMinC", 23.0))
-    target_nonhab = float(params.get("targetNonHabitableMinC", 20.0))
+    preview = bool(params.get("preview", False) or params.get("preliminary", False) or params.get("provisional", False))
+    target_hab = float(params.get("targetHabitableMinC", 20.0 if params.get("preliminary") else 23.0))
+    target_nonhab = float(params.get("targetNonHabitableMinC", 18.0 if params.get("preliminary") else 20.0))
     target_spread = float(params.get("targetMaxSpreadC", 3.5))
 
     spec, audit = build_baqool_spec_from_ir(building_ir, uval, model, params)
@@ -2197,8 +2311,11 @@ def optimize_baqool_v2(
         "hashiraRoomGeom": audit.get("hashiraRoomGeom") or {},
         "excludedGenkanPolys": audit.get("excludedGenkanPolys") or [],
         "hashiraGrid": audit.get("hashiraGrid"),
+        "blockZukeAudit": audit.get("blockZukeAudit"),
+        "repairsApplied": audit.get("repairsApplied") or [],
         "globalNoByRef": room_no_by_ref,
         "existingCadHints": audit.get("existingCadHints") or {},
+        "excluded2FChases": audit.get("excluded2FChases") or [],
         "ductAudit": sim_meta.get("duct_audit", audit["chaseAudit"]),
         "foundationAudit": audit["foundationAudit"],
         "chaseAudit": audit["chaseAudit"],

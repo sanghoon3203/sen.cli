@@ -19,11 +19,13 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sen_sim.block_extract import build_model_from_block_spec, extract_block_plot
+from sen_sim.equipment_symbols import extract_equipment_and_proposal
 from sen_sim.excel_export import export_sen_sim_xlsx
 from sen_sim.manifest import evaluate_input_manifest
 from sen_sim.model_builder import optimize_baqool_v2, run_baqool_block_mode
 from sen_sim.pdf_report import generate_pdf_report
 from sen_sim.physics import extract_building_model, solve_scenario
+from sen_sim.placement_advisor import build_placement_and_deadzone_advice
 from sen_sim.plot_pdf import build_plot_jww_ops, generate_plot_pdf
 from sen_sim.plot_planner import plan_baqool_plot
 from sen_sim.proof_pdf import generate_extraction_proof_pdf
@@ -39,9 +41,10 @@ def _evaluate_review_gate(
 ) -> dict[str, Any]:
     """Check designer confirmation gate (居室 >=23.0C, spread <=3.5C, 非居室 >=20.0C, cooling <=27.0C)."""
     params = params or {}
-    t_hab_min = float(params.get("targetHabitableMinC", 23.0))
+    is_prelim = bool(params.get("preliminary") or params.get("provisional"))
+    t_hab_min = float(params.get("targetHabitableMinC", 20.0 if is_prelim else 23.0))
     t_spread_max = float(params.get("targetMaxSpreadC", 3.5))
-    t_nonhab_min = float(params.get("targetNonHabitableMinC", 20.0))
+    t_nonhab_min = float(params.get("targetNonHabitableMinC", 18.0 if is_prelim else 20.0))
 
     reasons: list[str] = []
     nonhab_warnings: list[str] = []
@@ -52,6 +55,8 @@ def _evaluate_review_gate(
         h_spread = float(winter_res.get("habitableSpreadMacroC", winter_res.get("habitableSpreadC", 0.0)))
         if h_spread > t_spread_max:
             reasons.append(f"冬季居室間温度差 {h_spread:.2f}℃ > {t_spread_max:.1f}℃")
+        for ex in (winter_res.get("excluded2FChases") or []):
+            reasons.append(f"2F {ex.get('roomName')} ふかし壁経路不可(BAQOOL対象外リスク)")
         nh_min = winter_res.get("nonHabitableMinMacroC")
         if nh_min is not None and float(nh_min) < t_nonhab_min:
             nonhab_warnings.append(f"非居室最小温度 {float(nh_min):.2f}℃ < {t_nonhab_min:.1f}℃")
@@ -268,10 +273,35 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
                 })
             diagnostics.append({"level": "info", "message": f"Stage 2 Pass {iteration}: 作図済み床ガラリ({len(committed_grilles)}件)を検証し最終結果・図面を確定"})
 
+    placement_advice = build_placement_and_deadzone_advice(
+        building_ir,
+        uval,
+        model,
+        winter_final,
+        summer_final,
+        upper_ac_audit,
+        cool_params,
+    )
     if winter_final is not None:
         winter_final["upperCoolingAcAudit"] = upper_ac_audit
+        winter_final["placementAdvisor"] = placement_advice
     if summer_final is not None:
         summer_final["upperCoolingAcAudit"] = upper_ac_audit
+        summer_final["placementAdvisor"] = placement_advice
+
+    extraction_proposal = extract_equipment_and_proposal(
+        building_ir,
+        model,
+        uval,
+        winter_res=winter_final,
+        summer_res=summer_final,
+        upper_ac_audit=upper_ac_audit,
+        recs=recs,
+    )
+    if winter_final is not None:
+        winter_final["extractionProposal"] = extraction_proposal
+    if summer_final is not None:
+        summer_final["extractionProposal"] = extraction_proposal
 
     review_gate = _evaluate_review_gate(winter_final, summer_final, params)
     if review_gate["requiresDesignerReview"]:
@@ -326,6 +356,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             stage,
             review_gate,
             input_gate=manifest,
+            plot_plan=plot_plan,
         )
 
     xlsx_written = None
@@ -358,11 +389,16 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             "etaAH": uval.get("etaAH"),
             "heating": winter_final,
             "cooling": summer_final,
+            "pdfLayoutQa": (winter_final or {}).get("pdfLayoutQa"),
+            "blockZukeAudit": (winter_final or {}).get("blockZukeAudit"),
+            "extractionProposal": extraction_proposal,
+            "equipmentLegend": extraction_proposal.get("equipmentLegend"),
             "recommendations": recs,
             "committedGrilles": committed_grilles,
             "foundationAudit": (winter_final or {}).get("foundationAudit"),
             "chaseAudit": (winter_final or {}).get("chaseAudit"),
             "upperCoolingAcAudit": upper_ac_audit,
+            "placementAdvisor": placement_advice,
             "heatSourceGuidance": (winter_final or {}).get("heatSourceGuidance"),
             "reviewGate": review_gate,
             "plotPlan": plot_plan,

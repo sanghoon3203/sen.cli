@@ -36,10 +36,12 @@ def _lerp(a: tuple[float, float], b: tuple[float, float], t: float) -> tuple[flo
 
 def generate_room_candidates(room: RoomZone) -> list[dict[str, Any]]:
     """Generate interior candidate coordinates and the diagnostic near-door comparison point."""
-    bb = room.bbox_mm
-    win = room.window_pt_mm
-    ex = room.exit_pt_mm
-    cen = room.centroid_mm
+    # For merged wet-core blocks (`浴室・脱衣室` / `浴室・UT`), place floor grilles in the washroom/UT sub-box (`sub_bboxes_mm[0]`)
+    sub_bbs = getattr(room, "sub_bboxes_mm", None) or []
+    bb = list(sub_bbs[0]) if (room.name.startswith("浴室・") and len(sub_bbs) >= 2) else room.bbox_mm
+    win = _clamp_inside_bbox(room.window_pt_mm, bb, 120.0) if room.name.startswith("浴室・") else room.window_pt_mm
+    ex = _clamp_inside_bbox(room.exit_pt_mm, bb, 120.0) if room.name.startswith("浴室・") else room.exit_pt_mm
+    cen = ((bb[0] + bb[2]) * 0.5, (bb[1] + bb[3]) * 0.5) if room.name.startswith("浴室・") else room.centroid_mm
 
     # 1. Window-perimeter candidate: 350mm inward from primary exterior window face
     win_in = _clamp_inside_bbox(_lerp(win, cen, 0.20), bb, 300.0)
@@ -97,9 +99,9 @@ def recommend_grilles(
     t_sup_w = float(winter_res.get("underfloorTempC") or 24.5)
 
     rooms_recs: list[dict[str, Any]] = []
-    excluded_kw = ("玄関", "土間", "ポーチ", "バルコニー", "ベランダ", "浴室", "UB")
+    excluded_kw = ("玄関", "土間", "ポーチ", "バルコニー", "ベランダ")
     for rz in model.rooms:
-        if rz.zone_kind not in ("habitable", "non-habitable") or rz.area_m2 < 3.0:
+        if rz.zone_kind not in ("habitable", "non-habitable") or rz.area_m2 < 3.0 or rz.name in ("浴室", "UB"):
             continue
         if any(k in rz.name for k in excluded_kw):
             continue

@@ -111,7 +111,7 @@ pub const ROOM_WORDS: &[&str] = &[
     "ファミリールーム", "フリースペース", "玄関", "ホール", "廊下", "洗面", "洗面スペース", "脱衣", "脱衣所",
     "ユーティリティー", "ユーティリティ", "浴室", "トイレ", "便所", "食品庫", "家事室", "サンルーム",
     "収納", "押入", "物入", "納戸", "SIC", "WIC", "FCL", "SCL", "クローゼット", "ファミリークローク", "シューズクローク",
-    "ポーチ", "バルコニー", "ベランダ", "テラス", "パントリー", "ランドリー", "居間", "台所", "UB",
+    "ポーチ", "バルコニー", "ベランダ", "ルーフバルコニー", "インナーバルコニー", "フラットルーフ", "陸屋根", "ロジア", "ウッドデッキ", "アルコーブ", "テラス", "パントリー", "ランドリー", "居間", "台所", "UB",
     "吹抜", "吹き抜け", "VOID", "階段", "階段室", "ロフト", "小屋裏", "土間",
 ];
 
@@ -137,11 +137,26 @@ pub fn classify_room_zone(names: &[String]) -> &'static str {
     let is_habitable = ["LDK", "DK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "寝室", "主寝室", "子供", "書斎", "居間", "台所", "ファミリールーム", "フリースペース", "サンルーム"]
         .iter()
         .any(|w| joined.contains(w) || upper.contains(w) || compact.contains(w) || compact_upper.contains(w));
+    let is_indoor_ancillary = ["シューズクローク", "玄関", "ホール", "廊下", "収納", "トイレ", "洗面", "脱衣", "ユーティリ", "WIC", "SCL", "SIC", "納戸", "パントリー", "食品庫"]
+        .iter()
+        .any(|w| joined.contains(w) || upper.contains(w) || compact.contains(w) || compact_upper.contains(w));
     if has_void_word && !is_habitable {
         "void"
     } else if joined.contains("階段") && !is_habitable {
         "stair"
-    } else if (joined.contains("バルコニー") || joined.contains("ベランダ") || joined.contains("テラス") || joined.contains("ポーチ")) && !is_habitable {
+    } else if (joined.contains("バルコニー")
+        || joined.contains("ベランダ")
+        || joined.contains("フラットルーフ")
+        || joined.contains("陸屋根")
+        || joined.contains("ロジア")
+        || joined.contains("ウッドデッキ")
+        || joined.contains("アルコーブ")
+        || joined.contains("テラス")
+        || joined.contains("ポーチ")
+        || joined.contains("風除室"))
+        && !is_habitable
+        && !is_indoor_ancillary
+    {
         "exterior"
     } else if (joined.contains("浴室") || upper.contains("UB")) && !is_habitable {
         "bath"
@@ -152,21 +167,31 @@ pub fn classify_room_zone(names: &[String]) -> &'static str {
     }
 }
 pub fn is_room_name(t: &str) -> bool {
-    let n = t.chars().count();
+    let trimmed = t.trim();
+    let n = trimmed.chars().count();
+    if !(2..=15).contains(&n) { return false; }
+    // Reject directional switch/circulation notes ("ポーチへ", "リビングへ") and disclaimer annotations ("※...", "...:...")
+    if trimmed.ends_with('へ') || trimmed.starts_with('※') || trimmed.starts_with('*') || trimmed.starts_with('＊') {
+        return false;
+    }
+    if trimmed.contains(':') || trimmed.contains('：') {
+        return false;
+    }
     // "UB1616" is the size code of a unit bath, written inside the 浴室
-    if t.starts_with("UB") && t[2..].starts_with(|c: char| c.is_ascii_digit()) { return false; }
-    let compact = strip_mid_dots(t);
+    if trimmed.starts_with("UB") && trimmed[2..].starts_with(|c: char| c.is_ascii_digit()) { return false; }
+    let compact = strip_mid_dots(trimmed);
     let compact_up = compact.to_ascii_uppercase();
     let skip = [
         "台", "機", "器", "冷蔵庫", "冷凍庫", "車庫", "金庫", "ボックス", "図", "参照", "詳細",
         "ホールダウン", "パネル", "推奨", "サイズ", "ナリ", "地中梁",
         "コンクリート", "コン", "ナシ", "なし", "無し", "範囲", "下地",
         "上端", "見切", "取付", "配管", "ダクト", "ガラリ", "点検口", "人通口", "ニッチ",
+        "用途", "使用しない", "対象外", "照明", "スポット", "スイッチ", "カーテン",
     ];
-    let hit = t.ends_with('室')
-        || has_standalone_ut(t)
-        || ROOM_WORDS.iter().any(|w| t.contains(w) || compact.contains(w) || compact_up.contains(w));
-    (2..=15).contains(&n) && hit && !skip.iter().any(|w| t.contains(w))
+    let hit = trimmed.ends_with('室')
+        || has_standalone_ut(trimmed)
+        || ROOM_WORDS.iter().any(|w| trimmed.contains(w) || compact.contains(w) || compact_up.contains(w));
+    hit && !skip.iter().any(|w| trimmed.contains(w))
 }
 /// "GL+545", "1FL", "設計GL", "軒高", "最高の高さ", "CH=2,430": a height reference, which only sections and elevations carry.
 pub fn is_level_text(t: &str) -> bool {
@@ -211,17 +236,21 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
             Shape::Text { text, h, .. } => {
                 texts += 1;
                 let t = text.as_str();
-                let n = t.chars().count();
-                let is_ref_note = t.contains("参照") || t.starts_with('※') || t.contains("による");
+                let t_folded = super::prim::fold(t);
+                let t_compact: String = t_folded.chars().filter(|c| !c.is_whitespace()).collect();
+                let n = t_compact.chars().count();
+                let is_ref_note = t_compact.contains("参照") || t_compact.starts_with('※') || t_compact.contains("による");
                 if n <= 20 && !is_ref_note {
-                    if let Some(hit) = TITLES.iter().find(|x| t.contains(x.0)) {
+                    if let Some(hit) = TITLES.iter().find(|x| t_compact.contains(x.0)) {
                         // a drawing title is a short text; taller letters make it more surely the title
                         let paper_h = h / scale;
                         if seen_titles.insert((hit.1, hit.0)) {
                             let w = hit.2 * if paper_h >= 3.5 { 1.5 } else { 1.0 } * if n <= 12 { 1.0 } else { 0.6 };
                             add(hit.1, w, format!("title text \"{}\"", hit.0), &mut evidence);
                         }
-                        if title.as_ref().is_none_or(|x| paper_h > x.0) { title = Some((paper_h, t.to_owned())); }
+                        // Prefer architectural drawing titles ("plan", "foundation", "section") over side-margin legend titles ("schedule")
+                        let title_rank = if matches!(hit.1, "plan" | "foundation" | "section" | "elevation") { paper_h + 100.0 } else { paper_h };
+                        if title.as_ref().is_none_or(|x| title_rank > x.0) { title = Some((title_rank, t_compact.clone())); }
                     }
                 }
                 if is_room_name(t) { rooms += 1; }
@@ -432,7 +461,10 @@ pub fn views(flat: &Flat, file_name: Option<&str>, group_name: &dyn Fn(u8) -> St
         let mut prims: Vec<usize> = ps.iter().flat_map(|p| p.prims.iter().copied()).collect();
         prims.sort_unstable();
         let mut v = classify(flat, &prims, scale, hint);
-        if is_fnd_group(group) && v.kind != "foundation" {
+        let non_fnd_title = v.title.as_deref().is_some_and(|t| {
+            ["配置", "立面", "断面", "矩計", "変更履歴", "展開"].iter().any(|k| t.contains(k))
+        });
+        if is_fnd_group(group) && v.kind != "foundation" && !non_fnd_title {
             v.kind = "foundation";
             v.confidence = v.confidence.max(0.92);
             v.evidence.push(format!("foundation: layer group {:X} name \"{}\"", group, group_name(group)));

@@ -305,7 +305,11 @@ fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>, has_habitable:
         }
     }
     if let Some(fname) = source_file {
-        if let Some((id, kind, ord)) = norm_story_tag(fname) {
+        let base_fn = fname.rsplit(['/', '\\']).next().unwrap_or(fname);
+        if base_fn.contains("基礎") && !base_fn.contains("平面") {
+            return ("FND", "foundation", 0, true);
+        }
+        if let Some((id, kind, ord)) = norm_story_tag(base_fn) {
             if !(has_habitable && id == "FND") {
                 return (id, kind, ord, true);
             }
@@ -314,8 +318,13 @@ fn detect_story(flat: &Flat, v: &View, source_file: Option<&str>, has_habitable:
     // Short heading text inside the view
     for &pi in &v.prims {
         if let Shape::Text { text, .. } = &flat.prims[pi].shape {
-            if text.chars().count() <= 18 && (text.contains("平面") || text.contains("階") || text.contains('F') || text.contains("小屋裏") || text.contains("ロフト")) {
-                if let Some((id, kind, ord)) = norm_story_tag(text) {
+            let t_fold = super::prim::fold(text);
+            let t_comp: String = t_fold.chars().filter(|c| !c.is_whitespace()).collect();
+            if t_comp.chars().count() <= 18
+                && !t_comp.contains("変更履歴")
+                && (t_comp.contains("平面") || t_comp.contains("階") || t_comp.contains('F') || t_comp.contains("小屋裏") || t_comp.contains("ロフト"))
+            {
+                if let Some((id, kind, ord)) = norm_story_tag(&t_comp) {
                     if !(has_habitable && id == "FND") {
                         return (id, kind, ord, true);
                     }
@@ -688,12 +697,24 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             }
             match v.kind {
                 "plan" | "foundation" => {
-                    let fname_is_fnd = src_file.is_some_and(|n| n.contains("基礎"));
-                    if v.kind == "foundation" && !v.on_paper && !fname_is_fnd {
+                    let base_fn = src_file.map(|n| n.rsplit(['/', '\\']).next().unwrap_or(n)).unwrap_or("");
+                    if !base_fn.contains("平面") && !base_fn.contains("基礎") && ["立面", "断面", "矩計", "配置", "展開", "建物概要"].iter().any(|k| base_fn.contains(k)) {
+                        continue;
+                    }
+                    let fname_is_fnd = base_fn.contains("基礎");
+                    let explicit_fnd_title = v.title.as_deref().is_some_and(|t| {
+                        (t.contains("基礎伏図") || t.contains("床下区画") || t.contains("床下区割"))
+                            && !t.contains("変更履歴")
+                    });
+                    if v.kind == "foundation" && !v.on_paper && !fname_is_fnd && !explicit_fnd_title {
                         continue;
                     }
                     let pl = plan(&model.flat, v, &model.roles[vi]);
-                    if pl.rooms.is_empty() && (!v.on_paper || pl.walls.len() < 4) {
+                    let explicit_plan_title = v.title.as_deref().is_some_and(|t| {
+                        (t.contains("1階平面") || t.contains("2階平面") || t.contains("3階平面"))
+                            && !t.contains("変更履歴")
+                    });
+                    if pl.rooms.is_empty() && (!v.on_paper && !explicit_plan_title || pl.walls.len() < 4) {
                         continue;
                     }
                     if v.kind == "foundation" {
@@ -778,14 +799,18 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             if on_paper_explicit_ids.contains(&(s.source_file, s.story_id.clone())) {
                 return false;
             }
-            // Reject views sitting far outside the printable sheet frame (>260 mm margin) or tagged as commercial scratch drafts
+            // Reject views sitting far outside the printable sheet frame unless they carry an explicit multi-sheet story title (e.g. side-by-side A3 sheets up to 4 pages = 1700 mm)
             let sc = s.view.scale.max(1.0);
             let pb = [s.view.bbox[0] / sc, s.view.bbox[1] / sc, s.view.bbox[2] / sc, s.view.bbox[3] / sc];
             let pbox = s.model.flat.paper.map(|(_, b)| b).unwrap_or([-210.0, -148.5, 210.0, 148.5]);
-            let far_off = pb[2] < pbox[0] - 260.0
-                || pb[0] > pbox[2] + 260.0
-                || pb[3] < pbox[1] - 260.0
-                || pb[1] > pbox[3] + 260.0;
+            let has_plan_title = s.view.title.as_deref().is_some_and(|t| {
+                (t.contains("平面") || t.contains("基礎伏図")) && !t.contains("変更履歴")
+            });
+            let max_margin = if has_plan_title && s.plan.rooms.len() >= 3 { 1800.0 } else { 260.0 };
+            let far_off = pb[2] < pbox[0] - max_margin
+                || pb[0] > pbox[2] + max_margin
+                || pb[3] < pbox[1] - max_margin
+                || pb[1] > pbox[3] + max_margin;
             if far_off {
                 return false;
             }

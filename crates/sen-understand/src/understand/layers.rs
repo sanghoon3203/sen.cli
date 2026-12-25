@@ -22,30 +22,32 @@ pub struct LayerRole {
 
 const NAMES: &[(&str, &[&str])] = &[
     ("frame", &["図枠", "表題", "タイトル"]),
-    ("grid", &["通り芯", "通芯", "通り心", "基準線"]),
+    ("grid", &["通り芯", "通芯", "通り心", "基準線", "グリッド", "グリット"]),
     ("dimension", &["寸法"]),
     ("text", &["文字", "室名", "注記"]),
     ("insulation", &["ネオマ", "eps", "グラスウール", "断熱", "gw"]),
     ("window", &["窓", "サッシ"]),
     ("door", &["ドア", "引戸", "扉"]),
     ("openings", &["建具", "開口"]),
-    ("hatch", &["ハッチ"]),
+    ("hatch", &["ハッチ", "目地", "タイル", "斜線"]),
     ("fill", &["色塗", "塗潰", "ベタ"]),
     ("furniture", &["家具"]),
-    ("equipment", &["設備", "ガラリ", "機器", "記号", "衛生", "電気"]),
+    ("equipment", &["設備", "住設", "ガラリ", "機器", "記号", "衛生", "電気", "換気", "空調", "プロット", "火報", "点検口"]),
     ("aux", &["補助", "下書"]),
-    ("column", &["柱"]),
+    ("column", &["柱", "スタッド", "荷重点"]),
     ("structure", &["梁", "基礎", "土台", "構造", "スラブ"]),
-    ("wall", &["壁", "躯体", "間仕切"]),
-    ("roof", &["屋根", "庇"]),
+    ("wall", &["壁", "躯体", "間仕切", "仕上げ", "区画線", "内部造作"]),
+    ("roof", &["屋根", "庇", "下屋", "外部造作"]),
     ("stair", &["階段"]),
     ("site", &["敷地", "道路", "外構", "境界"]),
+    ("other", &["その他"]),
 ];
 
 /// The role a layer name states. Jw_cad's default names ("1-3レイヤ") and list-like names say nothing.
 pub fn role_of_name(name: &str) -> Option<&'static str> {
     let n = sen_core::roles::norm(name);
     if n.is_empty() || n.matches(',').count() >= 3 || n.ends_with("レイヤ") { return None; }
+    if n == "枠" { return Some("frame"); }
     NAMES.iter().find(|(_, words)| words.iter().any(|w| n.contains(w))).map(|x| x.0)
 }
 
@@ -97,7 +99,16 @@ pub fn roles(flat: &Flat, v: &View, layer_name: &dyn Fn(u8, u8) -> String) -> Ve
                 else if a.aux as f64 / n >= 0.7 { Some("aux") }
                 else if pattern >= 0.7 && a.count >= 50 { Some("hatch") }
                 else { None };
-            let conv = if kind == "sheet" { None } else { convention(kind, layer) };
+            let conv = if kind == "sheet" {
+                None
+            } else {
+                match convention(kind, layer) {
+                    // In Jw_cad, layer 0 (`3:0`, `4:0`) is the default active layer of each group and frequently holds
+                    // the main solid architectural walls alongside color-9 aux lines. Do not ban it as `aux-grid` when dense.
+                    Some("aux-grid") if a.count.saturating_sub(a.aux) >= 80 && pattern < 0.45 => Some("wall-core"),
+                    other => other,
+                }
+            };
             let (role, source) = if kind == "sheet" { ("frame", "content") }
                 else if let Some(r) = role_of_name(&name) { (r, "name") }
                 else if let Some(r) = content { (r, "content") }

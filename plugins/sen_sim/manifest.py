@@ -14,9 +14,14 @@ def evaluate_input_manifest(
     params: dict[str, Any] | None = None,
     block_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Check 6 mandatory engineering inputs and decide strict pass vs preview-only mode."""
+    """Check 6 engineering inputs; block strict deliverables unless `preview` / `preliminary` (`仮提案`) is enabled."""
     params = params or {}
-    preview = bool(params.get("preview", False))
+    strict_gate = bool(params.get("strictGate", False))
+    preview = False if strict_gate else bool(
+        params.get("preview", False)
+        or params.get("preliminary", False)
+        or params.get("provisional", False)
+    )
     asm = building_ir.get("assembly") or {}
     views = building_ir.get("views") or []
     detected = uval.get("detectedSpecs") or {}
@@ -197,11 +202,11 @@ def evaluate_input_manifest(
         status = "PREVIEW_ESTIMATED"
         passed = True
         actionable_prompt = (
-            "PREVIEW(仮計算)モード: 未入力項目("
+            "仮提案(標準仕様補完)モード: 未確定項目("
             + ", ".join(c["label"] for c in missing_items)
-            + ")は標準補完値で計算されています。"
+            + ")は標準プリセット値で試算しています。"
         )
-        watermark = "PREVIEW — 未確認図面・推定条件を含む仮計算"
+        watermark = "仮提案シミュレーション（最終基礎伏図・仕様確定前の事前検証）"
     else:
         status = "VERIFIED_COMPLETE"
         passed = True

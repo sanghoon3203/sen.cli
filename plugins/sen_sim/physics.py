@@ -164,11 +164,27 @@ def _strip_mid_dots(s: str) -> str:
     return re.sub(r"[・･.\s　]+", "", str(s))
 
 
+def _is_room_note_token(s: str) -> bool:
+    t = unicodedata.normalize("NFKC", str(s)).strip()
+    if not t:
+        return True
+    if t.startswith(("(", "（", "※", "*", "＊")):
+        return True
+    if t.endswith("へ") and len(t) >= 3:
+        return True
+    bad_phrases = (
+        "用途に供しない", "使用しない", "対象外", "設置不可", "火災警報器",
+        "消防法", "検定品", "平面図", "凡例", "換気量",
+    )
+    return any(bp in t for bp in bad_phrases)
+
+
 def _pick_primary_room_name(names: list[Any], area_m2: float) -> str:
-    """Prefer lived-in names (LDK > 洋室/主寝室 > 洗面/UT > 浴室 > トイレ > 玄関・ホール) over storage labels."""
-    cleaned = [str(n).strip() for n in names if str(n).strip() and not str(n).strip().startswith("(")]
+    """Prefer lived-in names (LDK > 洋室/主寝室 > 書斎 > 洗面/UT > 浴室 > トイレ > 玄関・ホール) over notes & storage labels."""
+    raw_nonempty = [str(n).strip() for n in names if str(n).strip()]
+    cleaned = [n for n in raw_nonempty if not _is_room_note_token(n)]
     if not cleaned:
-        return "Room"
+        cleaned = [n for n in raw_nonempty if not n.startswith(("(", "（"))] or ["Room"]
     has_ldk_any = any("LDK" in _strip_mid_dots(n).upper() for n in cleaned)
     if not has_ldk_any:
         has_genkan = any("玄関" in n and "玄関収納" not in n for n in cleaned)
@@ -185,8 +201,9 @@ def _pick_primary_room_name(names: list[Any], area_m2: float) -> str:
         (("トイレ", "WC", "ＷＣ", "便所"), None),
         (("玄関・ホール", "玄関ホール", "ホール", "廊下", "玄関"), None),
         (("階段",), None),
-        (("WIC", "WCL", "FCL"), None),
+        (("WIC", "WCL", "FCL", "ウォークインクローゼット"), "WIC"),
         (("パントリー", "食品庫", "クローゼット", "CL", "土間収納", "SCL", "SIC", "収納", "物入", "押入", "納戸"), None),
+        (("吹抜", "吹き抜け"), "吹抜"),
     ]
     for kws, canonical in priority_groups:
         for n in cleaned:
@@ -206,7 +223,7 @@ def _pick_primary_room_name(names: list[Any], area_m2: float) -> str:
 def _is_small_absorbable_storage(name: str, area_m2: float) -> bool:
     s = _strip_mid_dots(name)
     up = s.upper()
-    if any(k in up for k in ("LDK", "リビング", "ダイニング", "洋室", "和室", "主寝室", "寝室", "書斎", "洗面", "脱衣", "ユーティリティ", "浴室", "UB", "トイレ", "WC", "玄関", "ホール", "廊下", "階段", "WIC", "WCL")):
+    if any(k in up for k in ("LDK", "リビング", "ダイニング", "洋室", "和室", "主寝室", "寝室", "書斎", "洗面", "脱衣", "ユーティリティ", "浴室", "UB", "トイレ", "WC", "玄関", "ホール", "廊下", "階段", "WIC", "WCL", "ウォークイン")):
         if not any(k in s for k in ("玄関収納", "埋込収納", "階段下収納", "洗面収納", "トイレ収納")):
             return False
     if any(k in s for k in ("埋込収納", "階段下収納", "玄関収納")):
@@ -410,6 +427,9 @@ def _consolidate_story_rooms(
     open_boundaries: list[dict[str, Any]],
     story_texts: list[dict[str, Any]],
     story_id: str,
+    story_stairs: list[dict[str, Any]] | None = None,
+    story_walls: list[dict[str, Any]] | None = None,
+    story_openings: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Apply BAQOOL '1 lived-in space = 1 block number' rules without mutating non-overlapping synthetic tests."""
     items: list[dict[str, Any]] = []
@@ -421,6 +441,16 @@ def _consolidate_story_rooms(
         area = max(float(r.get("areaM2") or r.get("area") or 6.0), 0.3)
         names = [str(n).strip() for n in (r.get("names") or ["Room"]) if str(n).strip()]
         pname = _pick_primary_room_name(names, area)
+        p_comp = _strip_mid_dots(pname)
+        if any(
+            k in p_comp
+            for k in (
+                "吹抜", "吹き抜け", "風除室", "ポーチ", "バルコニー", "ベランダ",
+                "フラットルーフ", "陸屋根", "ルーフバルコニー", "インナーバルコニー",
+                "テラス", "ロジア", "ウッドデッキ", "アルコーブ", "FRP防水",
+            )
+        ):
+            continue
         ref_id = str(r.get("ref", f"{story_id}:room:{len(items) + 1}"))
         poly_raw = [[float(p[0]), float(p[1])] for p in (r.get("polygon") or []) if len(p) >= 2]
         poly_use = poly_raw if len(poly_raw) >= 3 else _rect_poly_from_bb(bb)
@@ -449,6 +479,25 @@ def _consolidate_story_rooms(
         })
     if not items:
         return items
+
+    # Drop tiny (< 2.2 m²) detached margin legend boxes (e.g. fire-alarm / stair symbol legend > 1.2 m outside house)
+    core_items = [it for it in items if it["areaM2"] >= 2.5 or it["zoneKind"] in ("habitable", "bath")]
+    if len(core_items) >= 2 and len(items) > len(core_items):
+        cx0 = min(it["bbox"][0] for it in core_items)
+        cy0 = min(it["bbox"][1] for it in core_items)
+        cx1 = max(it["bbox"][2] for it in core_items)
+        cy1 = max(it["bbox"][3] for it in core_items)
+        filtered_items: list[dict[str, Any]] = []
+        for it in items:
+            if it["areaM2"] < 2.2:
+                b = it["bbox"]
+                dx_out = max(cx0 - b[2], 0.0, b[0] - cx1)
+                dy_out = max(cy0 - b[3], 0.0, b[1] - cy1)
+                if math.hypot(dx_out, dy_out) > 1200.0:
+                    continue
+            filtered_items.append(it)
+        if filtered_items:
+            items = filtered_items
 
     by_ref = {it["ref"]: it for it in items}
     for ob in open_boundaries or []:
@@ -505,19 +554,35 @@ def _consolidate_story_rooms(
             else:
                 raw_mid = (bb[0] + bb[2]) * 0.5 if split_axis == "X" else (bb[1] + bb[3]) * 0.5
                 lo_first, hi_first = bed_labels[0], bed_labels[1]
+            poly_src_bed = it["polygon"] if len(it["polygon"]) >= 3 else _rect_poly_from_bb(bb)
             if split_axis == "X":
                 cut = bb[0] + round((raw_mid - bb[0]) / 455.0) * 455.0
+                if len(poly_src_bed) >= 6:
+                    near_vx = [float(p[0]) for p in poly_src_bed if bb[0] + 910.0 <= float(p[0]) <= bb[2] - 910.0 and abs(float(p[0]) - raw_mid) <= 280.0]
+                    if near_vx:
+                        cut = min(near_vx, key=lambda vx: abs(vx - raw_mid))
                 cut = max(bb[0] + 910.0, min(bb[2] - 910.0, cut))
-                frac = (cut - bb[0]) / max(dx_b, 1.0)
-                bb_a, bb_b = [bb[0], bb[1], cut, bb[3]], [cut, bb[1], bb[2], bb[3]]
+                poly_a = _clip_poly_halfplane(poly_src_bed, bb, 0, cut, keep_le=True)
+                poly_b = _clip_poly_halfplane(poly_src_bed, bb, 0, cut, keep_le=False)
             else:
                 cut = bb[1] + round((raw_mid - bb[1]) / 455.0) * 455.0
+                if len(poly_src_bed) >= 6:
+                    near_vy = [float(p[1]) for p in poly_src_bed if bb[1] + 910.0 <= float(p[1]) <= bb[3] - 910.0 and abs(float(p[1]) - raw_mid) <= 280.0]
+                    if near_vy:
+                        cut = min(near_vy, key=lambda vy: abs(vy - raw_mid))
                 cut = max(bb[1] + 910.0, min(bb[3] - 910.0, cut))
-                frac = (cut - bb[1]) / max(dy_b, 1.0)
-                bb_a, bb_b = [bb[0], bb[1], bb[2], cut], [bb[0], cut, bb[2], bb[3]]
-            if 0.25 <= frac <= 0.75:
-                poly_a = [[bb_a[0], bb_a[1]], [bb_a[2], bb_a[1]], [bb_a[2], bb_a[3]], [bb_a[0], bb_a[3]]]
-                poly_b = [[bb_b[0], bb_b[1]], [bb_b[2], bb_b[1]], [bb_b[2], bb_b[3]], [bb_b[0], bb_b[3]]]
+                poly_a = _clip_poly_halfplane(poly_src_bed, bb, 1, cut, keep_le=True)
+                poly_b = _clip_poly_halfplane(poly_src_bed, bb, 1, cut, keep_le=False)
+            if len(poly_a) >= 3 and len(poly_b) >= 3:
+                raw_aa = _poly_area_mm2(poly_a) / 1e6
+                raw_ab = _poly_area_mm2(poly_b) / 1e6
+                tot_ab = max(raw_aa + raw_ab, 1e-6)
+                frac = raw_aa / tot_ab
+            else:
+                frac = 0.0
+            if 0.22 <= frac <= 0.78:
+                bb_a = _poly_bbox(poly_a)
+                bb_b = _poly_bbox(poly_b)
                 area_a = round(it["areaM2"] * frac, 2)
                 area_b = round(it["areaM2"] * (1.0 - frac), 2)
                 split_out.append({
@@ -639,12 +704,20 @@ def _consolidate_story_rooms(
                     in_texts = [(unicodedata.normalize("NFKC", tt), tx, ty) for tt, tx, ty in _texts_in_bb(bb)]
                     sep_lbl_n = unicodedata.normalize("NFKC", sep_lbl)
                     sep_pts = [(tx, ty) for tt, tx, ty in in_texts if sep_lbl_n in tt or tt == sep_lbl_n]
-                    # Also include nearby 帖 cue for sep room; keep LDK/kitchen cues strictly separate
+                    # Also include nearby 帖 cue for sep room; keep LDK/kitchen/吹抜/staircase cues strictly separate!
                     ldk_pts = [
                         (tx, ty) for tt, tx, ty in in_texts
-                        if any(k in _strip_mid_dots(tt).upper() for k in ("LDK", "リビング", "ダイニング", "キッチン", "食品庫", "パントリー"))
+                        if any(k in _strip_mid_dots(tt).upper() for k in ("LDK", "リビング", "ダイニング", "キッチン", "食品庫", "パントリー", "上部吹抜", "吹抜", "階段"))
+                        or tt.strip().upper() == "UP"
                         or ("帖" in tt and sep_pts and math.hypot(tx - sep_pts[0][0], ty - sep_pts[0][1]) > 1400.0)
                     ]
+                    for st_o in story_stairs or []:
+                        sbb_o = st_o.get("bbox")
+                        if sbb_o and len(sbb_o) == 4 and not (int(st_o.get("steps") or 0) <= 5 and float(st_o.get("pitchMm") or 0.0) >= 275.0):
+                            scx_o = 0.5 * (float(sbb_o[0]) + float(sbb_o[2]))
+                            scy_o = 0.5 * (float(sbb_o[1]) + float(sbb_o[3]))
+                            if bb[0] - 200.0 <= scx_o <= bb[2] + 200.0 and bb[1] - 200.0 <= scy_o <= bb[3] + 200.0:
+                                ldk_pts.append((scx_o, scy_o))
                     if sep_pts and ldk_pts:
                         sx = sum(p[0] for p in sep_pts) / len(sep_pts)
                         sy = sum(p[1] for p in sep_pts) / len(sep_pts)
@@ -690,26 +763,30 @@ def _consolidate_story_rooms(
                                 if sc > best_sep_score:
                                     best_sep_score = sc
                                     best_sep = (axis, cut, sep_is_lo, p_lo, p_hi, a_lo, a_hi)
-                        # Corner-box peel for door-enclosed utility/laundry room (e.g. ランドリースペース tucked on north edge beside kitchen/pantry)
-                        if best_sep is None and is_util_sep:
+                        # Corner-box peel for door-enclosed utility/laundry OR corner bedroom (e.g. 洋室A tucked in corner beside 上部吹抜/stair!)
+                        if best_sep is None:
                             # Build candidate 2-cut corner box around (sx, sy) snapped to reflex vertices / 455mm module
                             vx_cands = sorted({round(float(pt[0]), 1) for pt in poly_src} | {round(bb[0] + k * 455.0, 1) for k in range(int((bb[2] - bb[0]) / 455.0) + 1)})
                             vy_cands = sorted({round(float(pt[1]), 1) for pt in poly_src} | {round(bb[1] + k * 455.0, 1) for k in range(int((bb[3] - bb[1]) / 455.0) + 1)})
+                            max_span_c = 2200.0 if is_util_sep else 3500.0
+                            min_a_c = 2.0 if is_util_sep else 4.2
+                            max_a_c = 6.5 if is_util_sep else 11.5
+                            tgt_a_c = 3.3 if is_util_sep else 7.2
                             best_box = None
                             best_box_sc = -1e9
                             for cx_cut in vx_cands:
                                 if not (bb[0] + 900.0 <= cx_cut <= bb[2] - 900.0):
                                     continue
                                 x_le = sx <= cx_cut
-                                if abs(sx - cx_cut) > 2200.0:
+                                if abs(sx - cx_cut) > max_span_c:
                                     continue
                                 for cy_cut in vy_cands:
                                     if not (bb[1] + 900.0 <= cy_cut <= bb[3] - 900.0):
                                         continue
                                     y_le = sy <= cy_cut
-                                    if abs(sy - cy_cut) > 2200.0:
+                                    if abs(sy - cy_cut) > max_span_c:
                                         continue
-                                    # Ensure no LDK/kitchen cue lies inside this corner box
+                                    # Ensure no LDK/kitchen/吹抜/stair cue lies inside this corner box
                                     if any(((px <= cx_cut) == x_le) and ((py <= cy_cut) == y_le) for px, py in ldk_pts):
                                         continue
                                     p_sub = _clip_poly_halfplane(poly_src, bb, 0, cx_cut, keep_le=x_le)
@@ -719,14 +796,14 @@ def _consolidate_story_rooms(
                                     if len(p_sub) < 3:
                                         continue
                                     a_sub = _poly_area_mm2(p_sub) / 1e6
-                                    if not (2.0 <= a_sub <= 6.5):
+                                    if not (min_a_c <= a_sub <= max_a_c):
                                         continue
                                     b_sub = _poly_bbox(p_sub)
                                     w_s, h_s = (b_sub[2] - b_sub[0]) / 1000.0, (b_sub[3] - b_sub[1]) / 1000.0
-                                    if min(w_s, h_s) < 1.1:
+                                    if min(w_s, h_s) < (1.1 if is_util_sep else 1.75):
                                         continue
                                     comp_s = a_sub / max(w_s * h_s, 0.1)
-                                    sc_b = comp_s - abs(a_sub - 3.3) * 0.12 - abs(w_s - h_s) * 0.08
+                                    sc_b = comp_s - abs(a_sub - tgt_a_c) * 0.10 - abs(w_s - h_s) * 0.06
                                     if sc_b > best_box_sc:
                                         best_box_sc = sc_b
                                         best_box = (cx_cut, x_le, cy_cut, y_le, p_sub, a_sub)
@@ -744,7 +821,7 @@ def _consolidate_story_rooms(
                                     ref_u = f"{it['ref']}_u"
                                     ref_m = f"{it['ref']}_m"
                                     c_util = _make_split_child(it, ref_u, sep_lbl, [sep_lbl], p_sub, a_sub, ref_m)
-                                    c_util["zoneKind"] = "non-habitable"
+                                    c_util["zoneKind"] = "non-habitable" if is_util_sep else "habitable"
                                     c_main = dict(it)
                                     c_main["ref"] = ref_m
                                     c_main["primaryName"] = "LDK"
@@ -964,7 +1041,7 @@ def _consolidate_story_rooms(
                     continue
             items.append(it)
 
-    # 2. Absorb small storage / closet / pantry alcoves into best adjacent lived-in room
+    # 2. Helper to merge sub-rooms preserving exact subPolygons (never union bbox)
     def _merge_into(parent: dict[str, Any], child: dict[str, Any], new_name: str | None = None) -> None:
         pb, cb = parent["bbox"], child["bbox"]
         parent["bbox"] = [min(pb[0], cb[0]), min(pb[1], cb[1]), max(pb[2], cb[2]), max(pb[3], cb[3])]
@@ -977,16 +1054,163 @@ def _consolidate_story_rooms(
         parent["subBboxes"] = list(parent.get("subBboxes") or [list(pb)]) + list(child.get("subBboxes") or [list(cb)])
         parent["subEntries"] = list(parent.get("subEntries") or []) + list(child.get("subEntries") or [])
         parent["virtualOpenPeers"] = list(dict.fromkeys(list(parent.get("virtualOpenPeers") or []) + list(child.get("virtualOpenPeers") or [])))
-        # Drop stale single polygon when merged so downstream renders exact `subPolygons` (never union bbox)
         parent["polygon"] = []
         if new_name:
             parent["primaryName"] = new_name
 
+    # 2a. Merge oversized `階段` / back-kitchen `収納` polygon (>= 3.2 m², e.g. open living-stair `スリット階段` or back-kitchen bay) into adjacent `LDK` FIRST
+    if story_id == "1F" and len(items) > 1:
+        merged_kwing = True
+        while merged_kwing and len(items) > 1:
+            merged_kwing = False
+            ldk_i = next((i for i, it in enumerate(items) if it["primaryName"] in ("LDK", "リビング", "ダイニング・キッチン")), None)
+            if ldk_i is None:
+                break
+            big_st_i = None
+            for i, it in enumerate(items):
+                if i == ldk_i:
+                    continue
+                is_stair_wing = (
+                    ("階段" in it["primaryName"] or any("階段" in n for n in it["names"]) or it["zoneKind"] == "stair")
+                    and it["areaM2"] >= 6.5
+                )
+                is_adj_kitchen_bay = (
+                    it["primaryName"] in ("LDK", "キッチン", "K", "台所")
+                    and items[ldk_i]["primaryName"] == "LDK"
+                    and (
+                        _shared_edge_len_bbox(items[ldk_i]["bbox"], it["bbox"], tol=1050.0) >= 1200.0
+                        or _shared_edge_len_bbox(items[ldk_i]["bbox"], it["bbox"]) >= 600.0
+                        or it["ref"] in items[ldk_i]["openRefs"]
+                    )
+                )
+                is_kitchen_storage_wing = (
+                    any(k in it["primaryName"] for k in ("収納", "物入"))
+                    and it["areaM2"] >= 3.2
+                    and any(
+                        any(kw in unicodedata.normalize("NFKC", tt) for kw in ("キッチン", "IH", "レンジフード", "食器棚", "カップボード", "コンロ"))
+                        for tt, _, _ in _texts_in_bb(it["bbox"], pad=120.0)
+                    )
+                )
+                if is_adj_kitchen_bay or ((is_stair_wing or is_kitchen_storage_wing) and (
+                    _shared_edge_len_bbox(items[ldk_i]["bbox"], it["bbox"]) >= 600.0 or it["ref"] in items[ldk_i]["openRefs"]
+                )):
+                    big_st_i = i
+                    break
+            if big_st_i is not None:
+                _merge_into(items[ldk_i], items[big_st_i], new_name="LDK")
+                items[ldk_i]["zoneKind"] = "habitable"
+                items.pop(big_st_i)
+                merged_kwing = True
+
+    # 2b. Merge doorless open-archway (`アキカベ` / `openRefs`) WIC / ウォークインクローゼット (< 5.0 m²) ONLY into its open-connected bedroom
+    changed_wic = True
+    while changed_wic and len(items) > 1:
+        changed_wic = False
+        for i_w, it_w in enumerate(items):
+            nm_w = _strip_mid_dots(it_w["primaryName"]).upper()
+            if not (("WIC" in nm_w or "WCL" in nm_w or "ウォークイン" in nm_w) and it_w["areaM2"] < 5.0 and it_w["openRefs"]):
+                continue
+            open_beds = [
+                j for j, cand in enumerate(items)
+                if j != i_w and cand["zoneKind"] == "habitable" and (cand["ref"] in it_w["openRefs"] or it_w["ref"] in cand["openRefs"])
+            ]
+            if len(open_beds) == 1:
+                _merge_into(items[open_beds[0]], it_w)
+                items.pop(i_w)
+                changed_wic = True
+                break
+
+    def _is_solid_wall_between(b1: list[float], b2: list[float]) -> bool:
+        """Return True when `story_walls` forms a continuous wall (>=68% coverage) with NO door/opening across the shared edge of `b1` and `b2`."""
+        if not story_walls:
+            return False
+        x_ov = min(b1[2], b2[2]) - max(b1[0], b2[0])
+        y_ov = min(b1[3], b2[3]) - max(b1[1], b2[1])
+        # Horizontal shared interface
+        if x_ov >= 250.0:
+            for ya in (b1[1], b1[3]):
+                for yb in (b2[1], b2[3]):
+                    if abs(ya - yb) <= 320.0:
+                        ym = 0.5 * (ya + yb)
+                        xa, xb = max(b1[0], b2[0]), min(b1[2], b2[2])
+                        has_op = any(
+                            len(op.get("at") or []) >= 2
+                            and abs(float(op["at"][1]) - ym) <= 260.0
+                            and xa - 150.0 <= float(op["at"][0]) <= xb + 150.0
+                            for op in (story_openings or [])
+                        )
+                        if has_op:
+                            return False
+                        w_cov = sum(
+                            max(0.0, min(xb, max(float(w["a"][0]), float(w["b"][0]))) - max(xa, min(float(w["a"][0]), float(w["b"][0]))))
+                            for w in story_walls
+                            if len(w.get("a") or []) >= 2 and len(w.get("b") or []) >= 2
+                            and abs(float(w["a"][1]) - float(w["b"][1])) <= 20.0
+                            and abs(0.5 * (float(w["a"][1]) + float(w["b"][1])) - ym) <= 200.0
+                        )
+                        if w_cov >= (xb - xa) * 0.68:
+                            return True
+        # Vertical shared interface
+        if y_ov >= 250.0:
+            for xa in (b1[0], b1[2]):
+                for xb in (b2[0], b2[2]):
+                    if abs(xa - xb) <= 320.0:
+                        xm = 0.5 * (xa + xb)
+                        ya, yb = max(b1[1], b2[1]), min(b1[3], b2[3])
+                        has_op = any(
+                            len(op.get("at") or []) >= 2
+                            and abs(float(op["at"][0]) - xm) <= 260.0
+                            and ya - 150.0 <= float(op["at"][1]) <= yb + 150.0
+                            for op in (story_openings or [])
+                        )
+                        if has_op:
+                            return False
+                        w_cov = sum(
+                            max(0.0, min(yb, max(float(w["a"][1]), float(w["b"][1]))) - max(ya, min(float(w["a"][1]), float(w["b"][1]))))
+                            for w in story_walls
+                            if len(w.get("a") or []) >= 2 and len(w.get("b") or []) >= 2
+                            and abs(float(w["a"][0]) - float(w["b"][0])) <= 20.0
+                            and abs(0.5 * (float(w["a"][0]) + float(w["b"][0])) - xm) <= 200.0
+                        )
+                        if w_cov >= (yb - ya) * 0.68:
+                            return True
+        return False
+
+    def _has_closed_door_on_box(bb_chk: list[float]) -> bool:
+        """Return True if a physical interior door (not window/open archway) sits on `bb_chk` perimeter."""
+        for op in (story_openings or []):
+            if op.get("exterior"):
+                continue
+            okind = str(op.get("kind") or "")
+            osub = str(op.get("doorSubtype") or "")
+            if okind not in ("door", "sliding-door", "folding-door") or osub in ("window", "open"):
+                continue
+            at = op.get("at") or []
+            if len(at) < 2:
+                continue
+            ox, oy = float(at[0]), float(at[1])
+            on_v = (abs(ox - bb_chk[0]) <= 260.0 or abs(ox - bb_chk[2]) <= 260.0) and (bb_chk[1] - 200.0 <= oy <= bb_chk[3] + 200.0)
+            on_h = (abs(oy - bb_chk[1]) <= 260.0 or abs(oy - bb_chk[3]) <= 260.0) and (bb_chk[0] - 200.0 <= ox <= bb_chk[2] + 200.0)
+            if on_v or on_h:
+                return True
+        return False
+
+    # 2c. Absorb small reach-in storage / closet / pantry alcoves ONLY into directly adjacent rooms (never jumping across solid walls!)
+    skip_small_refs: set[str] = set()
+    for it_p in items:
+        if (
+            any(k in it_p["primaryName"] for k in ("食品庫", "パントリー"))
+            and float(it_p["areaM2"]) >= 2.0
+            and not it_p["openRefs"]
+            and _has_closed_door_on_box(it_p["bbox"])
+        ):
+            # Walk-in door-enclosed pantry (>= 2.0 m² with explicit CAD door) stays standalone block
+            skip_small_refs.add(it_p["ref"])
     changed = True
     while changed and len(items) > 1:
         changed = False
         small_idx = next(
-            (i for i, it in enumerate(items) if _is_small_absorbable_storage(it["primaryName"], it["areaM2"])),
+            (i for i, it in enumerate(items) if it["ref"] not in skip_small_refs and _is_small_absorbable_storage(it["primaryName"], it["areaM2"])),
             None,
         )
         if small_idx is None:
@@ -998,14 +1222,21 @@ def _consolidate_story_rooms(
         for j, cand in enumerate(items):
             if j == small_idx:
                 continue
-            elen = _shared_edge_len_bbox(child["bbox"], cand["bbox"])
+            c_name = cand["primaryName"]
+            # Standalone Toilet Rule: NEVER absorb external hallway/bedroom closets into standalone `トイレ` (only built-in `埋込収納`)!
+            if ("トイレ" in c_name or c_name.upper() == "WC") and "埋込収納" not in cn:
+                continue
+            elen = max(
+                _shared_edge_len_bbox(child["bbox"], sb_c)
+                for sb_c in (cand.get("subBboxes") or [cand["bbox"]])
+            )
             is_open = cand["ref"] in child["openRefs"] or child["ref"] in cand["openRefs"]
             if not is_open and elen < 250.0:
                 continue
-            # Never absorb into another tiny storage room if a lived-in room touches
+            if story_id != "1F" and not is_open and any(_is_solid_wall_between(child["bbox"], sb_c) for sb_c in (cand.get("subBboxes") or [cand["bbox"]])):
+                continue
             cand_live = 0 if _is_small_absorbable_storage(cand["primaryName"], cand["areaM2"]) else 1
             pref = 0
-            c_name = cand["primaryName"]
             if any(k in cn for k in ("パントリー", "食品庫")) and any(k in c_name for k in ("LDK", "ダイニング", "キッチン", "DK", "K")):
                 pref = 4
             elif any(k in cn for k in ("土間収納", "SCL", "SIC", "玄関収納")) and ("玄関" in c_name or "ホール" in c_name):
@@ -1023,22 +1254,33 @@ def _consolidate_story_rooms(
                 best_score = score
                 best_j = j
         if best_j is None:
-            # Fallback: absorb detached small closet/storage separated by a stairwell/gap into nearest same-floor room
+            # Fallback ONLY for direct wall-thickness gap (<= 450mm), OR tiny < 1.0 m² built-in cabinet within 1.4m of LDK!
             cb = child["bbox"]
             ccen = ((cb[0] + cb[2]) * 0.5, (cb[1] + cb[3]) * 0.5)
             near_cands = []
             for j, cand in enumerate(items):
                 if j == small_idx or _is_small_absorbable_storage(cand["primaryName"], cand["areaM2"]):
                     continue
-                kb = cand["bbox"]
-                kcen = ((kb[0] + kb[2]) * 0.5, (kb[1] + kb[3]) * 0.5)
-                # Edge-to-edge gap between bboxes
-                gx = max(0.0, max(cb[0] - kb[2], kb[0] - cb[2]))
-                gy = max(0.0, max(cb[1] - kb[3], kb[1] - cb[3]))
-                gap = math.hypot(gx, gy)
-                if gap <= 2600.0:
+                if ("トイレ" in cand["primaryName"] or cand["primaryName"].upper() == "WC") and "埋込収納" not in cn:
+                    continue
+                if story_id != "1F" and any(_is_solid_wall_between(cb, kb) for kb in (cand.get("subBboxes") or [cand["bbox"]])):
+                    continue
+                min_gap = min(
+                    math.hypot(max(0.0, max(cb[0] - kb[2], kb[0] - cb[2])), max(0.0, max(cb[1] - kb[3], kb[1] - cb[3])))
+                    for kb in (cand.get("subBboxes") or [cand["bbox"]])
+                )
+                child_bb_a = max(0.01, (cb[2] - cb[0]) * (cb[3] - cb[1]) / 1.0e6)
+                is_tiny_cab_to_ldk = (
+                    (child["areaM2"] < 1.85 or child_bb_a < 1.85)
+                    and cand["zoneKind"] == "habitable"
+                    and any(k in cand["primaryName"] for k in ("LDK", "キッチン", "ダイニング", "リビング"))
+                )
+                max_allow_gap = 2500.0 if is_tiny_cab_to_ldk else 450.0
+                if min_gap <= max_allow_gap:
+                    kb0 = cand["bbox"]
+                    kcen = ((kb0[0] + kb0[2]) * 0.5, (kb0[1] + kb0[3]) * 0.5)
                     hab_pri = 0 if cand["zoneKind"] == "habitable" else 1
-                    near_cands.append((hab_pri, gap, _dist(ccen, kcen), j))
+                    near_cands.append((hab_pri, min_gap, _dist(ccen, kcen), j))
             if near_cands:
                 near_cands.sort()
                 best_j = near_cands[0][3]
@@ -1047,7 +1289,19 @@ def _consolidate_story_rooms(
             items.pop(small_idx)
             changed = True
         else:
-            break
+            # If a small (< 1.4 m²) closet opens onto an unlabeled 2F stair landing/corridor (walled off from adjacent bedrooms), merge into `ホール`!
+            hall_cand_j = (
+                next((j for j, cand in enumerate(items) if j != small_idx and any(k in cand["primaryName"] for k in ("ホール", "廊下", "階段"))), None)
+                if story_id != "1F" and child["areaM2"] < 1.4 and story_walls
+                else None
+            )
+            if hall_cand_j is not None:
+                _merge_into(items[hall_cand_j], child)
+                items.pop(small_idx)
+                changed = True
+            else:
+                skip_small_refs.add(child["ref"])
+                changed = True
 
     # 3. Merge open 1F `玄関` + small `ホール` (< 5.0 m²) into `玄関・ホール`
     if story_id == "1F" and len(items) > 1:
@@ -1065,29 +1319,65 @@ def _consolidate_story_rooms(
                 ent_r["zoneKind"] = "non-habitable"
                 items.pop(hall_i)
 
-    # 3b. Merge adjacent `浴室` + `脱衣室` into a single wet-zone block `浴室・脱衣室` (matches official BAQOOL shinkawa/sai/office plots)
+    # 3b. Merge adjacent `浴室` (UB) + `脱衣室 / UT / ユーティリティー / 洗面` into ONE wet-core block (no separate 浴室 block number!)
     if len(items) > 1:
         bath_i = next((i for i, it in enumerate(items) if it["zoneKind"] == "bath" or any(k in it["primaryName"] for k in ("浴室", "UB"))), None)
         if bath_i is not None:
             bath_r = items[bath_i]
-            datsui_i = next(
-                (
-                    i for i, it in enumerate(items)
-                    if i != bath_i
-                    and any(k in it["primaryName"] for k in ("脱衣", "洗面脱衣", "脱衣洗面"))
-                    and "トイレ" not in it["primaryName"]
-                    and (
-                        _shared_edge_len_bbox(bath_r["bbox"], it["bbox"]) >= 400.0
-                        or it["ref"] in bath_r["openRefs"]
-                        or bath_r["ref"] in it["openRefs"]
+            wet_cands: list[tuple[int, int, float, int]] = []
+            for i, it in enumerate(items):
+                if i == bath_i:
+                    continue
+                pn_w = it["primaryName"]
+                pn_up = _strip_mid_dots(pn_w).upper()
+                if "トイレ" in pn_w or "WC" in pn_up:
+                    continue
+                is_datsui = any(k in pn_w for k in ("脱衣", "洗面脱衣", "脱衣洗面"))
+                is_ut = any(k in pn_w for k in ("ユーティリ", "ランドリー")) or pn_up == "UT" or pn_up.startswith(("UT(", "UT（"))
+                is_senmen = "洗面" in pn_w
+                if not (is_datsui or is_ut or is_senmen):
+                    continue
+                s_len = max(
+                    _shared_edge_len_bbox(bath_r["bbox"], sb)
+                    for sb in (it.get("subBboxes") or [it["bbox"]])
+                )
+                is_open_w = it["ref"] in bath_r["openRefs"] or bath_r["ref"] in it["openRefs"]
+                if s_len < 400.0 and not is_open_w:
+                    continue
+                # Prefer the partner room that actually shares the bathroom door (`story_openings`)
+                has_bdoor = 0
+                for op in (story_openings or []):
+                    if op.get("exterior") or str(op.get("kind") or "") == "window":
+                        continue
+                    at = op.get("at") or []
+                    if len(at) < 2:
+                        continue
+                    ox, oy = float(at[0]), float(at[1])
+                    d_b = math.hypot(max(0.0, max(bath_r["bbox"][0] - ox, ox - bath_r["bbox"][2])), max(0.0, max(bath_r["bbox"][1] - oy, oy - bath_r["bbox"][3])))
+                    d_w = min(
+                        math.hypot(max(0.0, max(sb[0] - ox, ox - sb[2])), max(0.0, max(sb[1] - oy, oy - sb[3])))
+                        for sb in (it.get("subBboxes") or [it["bbox"]])
                     )
-                ),
-                None,
-            )
-            if datsui_i is not None:
-                _merge_into(bath_r, items[datsui_i], new_name="浴室・脱衣室")
-                bath_r["zoneKind"] = "non-habitable"
-                items.pop(datsui_i)
+                    if d_b <= 340.0 and d_w <= 340.0:
+                        has_bdoor = 1
+                        break
+                kw_pri = 2 if is_datsui else (1 if is_ut else 0)
+                wet_cands.append((has_bdoor, kw_pri, s_len, i))
+            if wet_cands:
+                wet_cands.sort(reverse=True)
+                datsui_i = wet_cands[0][3]
+                partner_r = items[datsui_i]
+                p_nm = partner_r["primaryName"]
+                if "脱衣" in p_nm:
+                    merged_wet_name = "浴室・脱衣室"
+                elif any(k in p_nm for k in ("ユーティリ", "ランドリー")) or _strip_mid_dots(p_nm).upper().startswith("UT"):
+                    merged_wet_name = "浴室・UT"
+                else:
+                    merged_wet_name = "浴室・洗面室"
+                # Merge bath INTO wet partner so subBboxes[0] remains the washroom/UT floor area (for grille placement!)
+                _merge_into(partner_r, bath_r, new_name=merged_wet_name)
+                partner_r["zoneKind"] = "non-habitable"
+                items.pop(bath_i)
 
     # 3c. On 2F, always include adjacent `階段` into `2F ホール` -> `階段・ホール` (gap-free stairwell + hall block)
     if story_id != "1F" and len(items) > 1:
@@ -1105,7 +1395,7 @@ def _consolidate_story_rooms(
             it["zoneKind"] = "non-habitable"
         elif any(k in pn for k in ("LDK", "リビング", "ダイニング", "キッチン", "洋室", "和室", "主寝室", "寝室", "書斎", "フリースペース")):
             it["zoneKind"] = "habitable"
-        elif "浴室・脱衣室" in pn:
+        elif pn.startswith("浴室・") or "・浴室" in pn or "浴室・脱衣室" in pn:
             it["zoneKind"] = "non-habitable"
         elif any(k in pn for k in ("浴室", "UB")):
             it["zoneKind"] = "bath"
@@ -1136,7 +1426,15 @@ def extract_building_model(
     stories = asm.get("stories") if isinstance(asm, dict) else None
     raw_stories: list[dict[str, Any]] = []
     if stories:
-        raw_stories = [s for s in stories if s.get("kind") in ("floor", "attic")]
+        floor_cands = [s for s in stories if s.get("kind") in ("floor", "attic")]
+        non_aux = [
+            s for s in floor_cands
+            if not any(
+                k in str(s.get("sourceFile") or "").replace("\\", "/").split("/")[-1]
+                for k in ("基礎", "配置", "立面", "断面", "矩計", "凡例", "概要")
+            )
+        ]
+        raw_stories = non_aux if non_aux else floor_cands
     if not raw_stories:
         for vi, v in enumerate(building_ir.get("views") or []):
             el = v.get("elements") or {}
@@ -1221,6 +1519,9 @@ def extract_building_model(
             list(st.get("openBoundaries") or []),
             s_texts_reg,
             sid,
+            story_stairs=list(st.get("stairs") or []),
+            story_walls=list(st.get("walls") or []),
+            story_openings=list(st.get("openings") or []),
         )
         # Keep consolidated lived-in rooms visible to downstream planner/PDF/XLSX when `building_ir` has assembly
         if isinstance(st, dict) and consolidated_rooms and params.get("consolidateRooms", True):
@@ -1758,15 +2059,28 @@ def _solve_energy(
                 aux_node = ldk_aux.idx
                 aux_cap_w = aux_1f_w * shf
         guard_blocked = model.has_underfloor and str(hvac_cfg.get("coolingZone", "")).lower() == "underfloor"
-        # Summer circulation + downward cold-air sinking across 吹抜 / open doorways
-        void_sink_mult = 1.25 if hvac_cfg.get("coolingOverVoid") else 1.0
-        for r in model.rooms:
-            if r.idx != src_node:
-                d_m = _dist(r.centroid_mm, ac_room.centroid_mm) / 1000.0 + (1.4 if (r.story != ac_room.story and hvac_cfg.get("coolingOverVoid")) else (1.6 if r.story != ac_room.story else 0.0))
-                mix_ua = 35.0 * void_sink_mult * math.exp(-d_m / 9.0)
+        closed_room_ac = bool(hvac_cfg.get("closedRoomCooling", False))
+        # Summer circulation across open bedroom doorways & downward cold-air sinking across 階段 / 吹抜
+        # (Disabled when AC is trapped inside a closed individual room!)
+        if not closed_room_ac:
+            void_sink_mult = 1.30 if hvac_cfg.get("coolingOverVoid") else 1.05
+            for r in model.rooms:
+                if r.idx == src_node or r.zone_kind == "bath":
+                    continue
+                same_fl = r.story == ac_room.story
+                d_m = _dist(r.centroid_mm, ac_room.centroid_mm) / 1000.0
+                if same_fl:
+                    # Open bedroom doors on 2F (per BAQOOL plot note: 生活上ドア開放が基本)
+                    mix_ua = 135.0 * math.exp(-d_m / 8.5)
+                else:
+                    # Gravity sinking of chilled 2F hall air down open stairwell / 吹抜 into 1F
+                    mix_ua = 68.0 * void_sink_mult * math.exp(-d_m / 9.5)
                 add_cond(src_node, r.idx, mix_ua)
+            # Target average 2F comfort by biasing hall setpoint 1.6C cooler so AC doesn't short-cycle at 0.9kW while bedrooms sit at 30C
+            if any(k in ac_room.name for k in ("階段", "ホール", "廊下")):
+                target_set = max(23.5, setpoint_c - 1.6)
         for r1_idx, r2_idx, va in model.void_pairs:
-            add_cond(r1_idx, r2_idx, 22.0 * va)
+            add_cond(r1_idx, r2_idx, 28.0 * va)
 
     if guard_blocked:
         theta = _solve_linear(K, b_base)
@@ -1971,8 +2285,15 @@ def solve_room_subzones(
     shading = float(solar_shading) if solar_shading is not None else (0.45 if mode == "cooling" else 0.12)
     q_sol = room.solar_win_w_factor * shading
 
-    # Exact net thermal supply entering this room from macro network
-    q_net_supply = ua_tot * (macro_temp_c - outdoor_temp_c) + ua_gnd * (macro_temp_c - T_g) - q_sol - q_gain
+    # Exact net thermal supply from macro network (`sum == q_macro_bal` -> `residual_w == 0`),
+    # while directional jet `q_jet` distributes spatial grille effect (`f_sup[i] - 1/3`) with strict sign!
+    q_macro_bal = ua_tot * (macro_temp_c - outdoor_temp_c) + ua_gnd * (macro_temp_c - T_g) - q_sol - q_gain
+    raw_jet = supply_air_m3h * HEAT_CAPACITY_M3H_WK * (supply_temp_c - macro_temp_c)
+    if mode == "heating":
+        q_jet = max(q_macro_bal, max(0.0, raw_jet))
+    else:
+        q_jet = min(q_macro_bal, min(0.0, raw_jet))
+    q_net_supply = q_macro_bal
 
     # Horizontal supply distribution from floor grille distance + exit short-circuit fraction (sum == 1.0)
     L_band = max(0.7, span_m / 3.0)
@@ -1995,7 +2316,15 @@ def solve_room_subzones(
         [0.0, k_adj, -d2],
     ]
     b = [
-        -(ua_band[i] * outdoor_temp_c + ua_gnd_band[i] * T_g + g_i * macro_temp_c + sol_frac[i] * q_sol + (q_gain / 3.0) + f_sup[i] * q_net_supply)
+        -(
+            ua_band[i] * outdoor_temp_c
+            + ua_gnd_band[i] * T_g
+            + g_i * macro_temp_c
+            + sol_frac[i] * q_sol
+            + (q_gain / 3.0)
+            + f_sup[i] * q_jet
+            + (q_macro_bal - q_jet) / 3.0
+        )
         for i in range(3)
     ]
     t0, t1, t2 = _solve_linear(A, b)
