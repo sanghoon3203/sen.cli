@@ -3969,6 +3969,30 @@
         "etaCGain": 0.45,
         "etaHGain": 0.47,
         "source": "jis_a_2102_catalog"
+      },
+      "QXS-116113": {
+        "windowType": "横すべり出し窓",
+        "wMm": 1200,
+        "hMm": 1170,
+        "areaM2": 1.4,
+        "u": 1.01,
+        "etaCShading": 0.22,
+        "etaHShading": 0.21,
+        "etaCGain": 0.41,
+        "etaHGain": 0.43,
+        "source": "jis_a2102_calibrated"
+      },
+      "QXF-160036": {
+        "windowType": "FIX窓",
+        "wMm": 1640,
+        "hMm": 400,
+        "areaM2": 0.66,
+        "u": 1.09,
+        "etaCShading": 0.21,
+        "etaHShading": 0.2,
+        "etaCGain": 0.4,
+        "etaHGain": 0.42,
+        "source": "jis_a2102_calibrated"
       }
     },
     "APW431": {
@@ -11821,6 +11845,30 @@
         "etaCGain": 0.55,
         "etaHGain": 0.58,
         "source": "jis_a_2102_catalog"
+      },
+      "QXS-116113": {
+        "windowType": "横すべり出し窓",
+        "wMm": 1200,
+        "hMm": 1170,
+        "areaM2": 1.4,
+        "u": 1.36,
+        "etaCShading": 0.35,
+        "etaHShading": 0.33,
+        "etaCGain": 0.56,
+        "etaHGain": 0.59,
+        "source": "jis_a2102_calibrated"
+      },
+      "QXF-160036": {
+        "windowType": "FIX窓",
+        "wMm": 1640,
+        "hMm": 400,
+        "areaM2": 0.66,
+        "u": 1.49,
+        "etaCShading": 0.31,
+        "etaHShading": 0.29,
+        "etaCGain": 0.49,
+        "etaHGain": 0.52,
+        "source": "jis_a2102_calibrated"
       }
     },
     "APW331": {

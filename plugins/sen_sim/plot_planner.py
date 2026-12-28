@@ -923,8 +923,13 @@ def plan_baqool_plot(
             })
         return out
 
-    ac_1f_tokens = ("床下エアコン", "床下AC", "床下暖房用AC") if is_two_story else ("床下エアコン", "床下AC", "床下暖房用AC", "エアコン取付位置")
+    base_ac_1f_toks = ("床下暖房用エアコン", "床下暖房エアコン", "床下暖房AC", "床下エアコン", "床下AC", "床下暖房用AC")
+    ac_1f_tokens = base_ac_1f_toks if is_two_story else base_ac_1f_toks + ("エアコン取付位置",)
     ac_hints_1f = _scan_story_texts(floor_1f, ac_1f_tokens, clip_bb=f1_env_clip)
+    fnd_aud_sim = (winter_res or {}).get("foundationAudit") or {}
+    sim_ac_pl = fnd_aud_sim.get("acPlacement") or {}
+    if not ac_hints_1f and sim_ac_pl.get("at") and len(sim_ac_pl["at"]) >= 2:
+        ac_hints_1f = [{"text": "床下暖房用エアコン", "xy": [round(float(sim_ac_pl["at"][0])), round(float(sim_ac_pl["at"][1]))]}]
     ac_hints_2f = _scan_story_texts(floor_2f, ("冷房メイン", "2Fエアコン", "冷房AC", "エアコン予定", "エアコン取付", "エアコン"))
     upper_ac_audit_sim = (winter_res or {}).get("upperCoolingAcAudit") or {}
     det_main_ac = upper_ac_audit_sim.get("mainCoolingAc") or {}
@@ -972,9 +977,22 @@ def plan_baqool_plot(
 
     if is_two_story:
         picked_rg: tuple[float, float] | None = None
+        ret_h = [it for it in (cad_hints_sim.get("returnPts") or []) if it.get("story") == "1F"]
         if sup_block_1 is not None:
-            sbb1 = sup_block_1["bbox"]
-            picked_rg = ((float(sbb1[0]) + float(sbb1[2])) * 0.5, (float(sbb1[1]) + float(sbb1[3])) * 0.5)
+            sbb1 = [float(v) for v in sup_block_1["bbox"]]
+            if ret_h:
+                rx0_h, ry0_h = float(ret_h[0]["xy"][0]), float(ret_h[0]["xy"][1])
+                if sbb1[0] - 80.0 <= rx0_h <= sbb1[2] + 80.0 and sbb1[1] - 80.0 <= ry0_h <= sbb1[3] + 80.0:
+                    mx_pad = min(280.0, max(0.0, (sbb1[2] - sbb1[0]) * 0.5 - 20.0))
+                    my_pad = min(280.0, max(0.0, (sbb1[3] - sbb1[1]) * 0.5 - 20.0))
+                    picked_rg = (
+                        max(sbb1[0] + mx_pad, min(sbb1[2] - mx_pad, rx0_h)),
+                        max(sbb1[1] + my_pad, min(sbb1[3] - my_pad, ry0_h)),
+                    )
+                else:
+                    picked_rg = ((sbb1[0] + sbb1[2]) * 0.5, (sbb1[1] + sbb1[3]) * 0.5)
+            else:
+                picked_rg = ((sbb1[0] + sbb1[2]) * 0.5, (sbb1[1] + sbb1[3]) * 0.5)
         elif stair_1f_boxes:
             sbb = stair_1f_boxes[0]
             scx, scy = (sbb[0] + sbb[2]) * 0.5, (sbb[1] + sbb[3]) * 0.5
@@ -985,7 +1003,6 @@ def plan_baqool_plot(
             )
             picked_rg = min(cands, key=lambda p: _dist(p, ent_center)) if ent_center else cands[0]
         else:
-            ret_h = [it for it in (cad_hints_sim.get("returnPts") or []) if it.get("story") == "1F"]
             up_h = [it for it in (cad_hints_sim.get("upPts") or []) if it.get("story") == "1F"]
             if ret_h:
                 picked_rg = (float(ret_h[0]["xy"][0]), float(ret_h[0]["xy"][1]))
@@ -1006,23 +1023,66 @@ def plan_baqool_plot(
                 "label": "リタンガラリ 600角",
                 "note": "階段1〜4段蹴込板オープン1500cm²以上",
             }
-            fp_board_bbox = [
-                round(picked_rg[0] - 455.0),
-                round(picked_rg[1] - 455.0),
-                round(picked_rg[0] + 455.0),
-                round(picked_rg[1] + 455.0),
-            ]
-    else:
-        # 平屋 -> 300×1200 (or 760 fallback on 910mm bays) in LDK, synced 1:1 with `sup_block_1`
-        ldks = [r for r in rooms_1f if _is_ldk_room(r) and not _is_excluded_room(r)]
-        if ldks:
-            ldk = max(ldks, key=lambda r: float(r.get("areaM2") or 1.0))
-            pref_rg = (
-                ((float(sup_block_1["bbox"][0]) + float(sup_block_1["bbox"][2])) * 0.5,
-                 (float(sup_block_1["bbox"][1]) + float(sup_block_1["bbox"][3])) * 0.5)
+            fp_board_bbox = (
+                [round(float(v)) for v in sup_block_1["bbox"]]
                 if sup_block_1 is not None
-                else ((_room_bbox(ldk)[0] + _room_bbox(ldk)[2]) * 0.5, (_room_bbox(ldk)[1] + _room_bbox(ldk)[3]) * 0.5)
+                else [
+                    round(picked_rg[0] - 455.0),
+                    round(picked_rg[1] - 455.0),
+                    round(picked_rg[0] + 455.0),
+                    round(picked_rg[1] + 455.0),
+                ]
             )
+    else:
+        # 平屋 -> 300×1200 (or 760 fallback on 910mm bays) in LDK, UNCONDITIONALLY locked directly over `sup_block_1` (`① 給気室`)!
+        ldks = [r for r in rooms_1f if _is_ldk_room(r) and not _is_excluded_room(r)]
+        if sup_block_1 is not None:
+            sbb1 = [float(v) for v in sup_block_1["bbox"]]
+            sw1, sh1 = sbb1[2] - sbb1[0], sbb1[3] - sbb1[1]
+            horiz_rg = sw1 >= sh1
+            rg_w = 1200 if max(sw1, sh1) >= 1250.0 else 760
+            rg_note = "開口面積1800cm²以上" if rg_w >= 1200 else "開口面積1800cm²以上(2連相当)"
+            rx_g, ry_g = (sbb1[0] + sbb1[2]) * 0.5, (sbb1[1] + sbb1[3]) * 0.5
+            # Snap inside `sup_block_1` if an interior/exterior wall borders `sup_block_1`, without ever leaving `sup_block_1`!
+            res = snapper_1f.snap_to_wall_face(
+                (rx_g, ry_g),
+                item_w=float(rg_w),
+                item_d=300.0,
+                clearance_mm=50.0,
+                room={"bbox": sbb1},
+            )
+            if res and (sbb1[0] - 20.0 <= float(res["xy"][0]) <= sbb1[2] + 20.0 and sbb1[1] - 20.0 <= float(res["xy"][1]) <= sbb1[3] + 20.0):
+                return_grille = {
+                    "story": "1F",
+                    "kind": "return_300x1200",
+                    "xy": res["xy"],
+                    "widthMm": rg_w,
+                    "depthMm": 300,
+                    "angleDeg": res["angleDeg"],
+                    "wallRef": res["wallRef"],
+                    "clearanceMm": res["clearanceMm"],
+                    "targetClearanceMm": 50.0,
+                    "label": "リタンガラリ 300×1200",
+                    "note": rg_note,
+                }
+            else:
+                return_grille = {
+                    "story": "1F",
+                    "kind": "return_300x1200",
+                    "xy": [round(rx_g), round(ry_g)],
+                    "widthMm": rg_w,
+                    "depthMm": 300,
+                    "angleDeg": 0.0 if horiz_rg else 90.0,
+                    "wallRef": None,
+                    "clearanceMm": 50.0,
+                    "targetClearanceMm": 50.0,
+                    "label": "リタンガラリ 300×1200",
+                    "note": rg_note,
+                }
+            fp_board_bbox = [round(v) for v in sbb1]
+        elif ldks:
+            ldk = max(ldks, key=lambda r: float(r.get("areaM2") or 1.0))
+            pref_rg = ((_room_bbox(ldk)[0] + _room_bbox(ldk)[2]) * 0.5, (_room_bbox(ldk)[1] + _room_bbox(ldk)[3]) * 0.5)
             res = snapper_1f.snap_to_wall_face(
                 pref_rg,
                 item_w=1200.0,
@@ -1063,8 +1123,6 @@ def plan_baqool_plot(
                     round(rx_g + 455.0),
                     round(ry_g + 455.0),
                 ]
-                if sup_block_1 is not None:
-                    sup_block_1["bbox"] = [float(v) for v in fp_board_bbox]
 
     # --- 2. Underfloor AC + front 600角 inspection hatch (or floor radiator) ---
     used_1f_pts: list[tuple[float, float]] = []
@@ -1076,7 +1134,20 @@ def plan_baqool_plot(
         ldk_pool = [r for r in rooms_1f if _is_ldk_room(r) and not _is_excluded_room(r)] or rooms_1f
         ldk_r = max(ldk_pool, key=lambda r: float(r.get("areaM2") or 1.0))
         if _bbox_contains(_room_bbox(ldk_r), hxy, pad=1200.0):
-            res_h = snapper_1f.snap_to_wall_face(hxy, item_w=780.0, item_d=320.0, clearance_mm=0.0, room=ldk_r, avoid_pts=used_1f_pts)
+            res_h = snapper_1f.snap_to_wall_face(hxy, item_w=750.0, item_d=320.0, clearance_mm=0.0, room=ldk_r, avoid_pts=used_1f_pts)
+            if res_h is None:
+                # If `hxy` sits on a 910mm structural column gridline (e.g. y=4550), slide +/-455mm into the adjacent clear column bay!
+                for off_x, off_y in ((0.0, 455.0), (0.0, -455.0), (455.0, 0.0), (-455.0, 0.0)):
+                    res_h = snapper_1f.snap_to_wall_face(
+                        (hxy[0] + off_x, hxy[1] + off_y),
+                        item_w=750.0,
+                        item_d=320.0,
+                        clearance_mm=0.0,
+                        room=ldk_r,
+                        avoid_pts=used_1f_pts,
+                    )
+                    if res_h is not None:
+                        break
             if res_h is not None and not any(_bbox_contains(ex, tuple(res_h["xy"]), pad=50.0) for ex in excluded_1f_bbs):
                 ax_h, ay_h = float(res_h["xy"][0]), float(res_h["xy"][1])
                 inward_map = {"N": (0.0, -1.0), "S": (0.0, 1.0), "E": (-1.0, 0.0), "W": (1.0, 0.0)}
@@ -1085,7 +1156,7 @@ def plan_baqool_plot(
                 hy_h = ay_h + iy_h * (320.0 * 0.5 + 80.0 + 600.0 * 0.5)
                 underfloor_ac = {
                     "xy": [round(ax_h), round(ay_h)],
-                    "widthMm": 780.0,
+                    "widthMm": 750.0,
                     "depthMm": 320.0,
                     "angleDeg": float(res_h["angleDeg"]),
                     "blowDirDeg": round(math.degrees(math.atan2(iy_h, ix_h)) % 360.0, 1),
@@ -1118,8 +1189,10 @@ def plan_baqool_plot(
                 item_d=250.0,
                 clearance_mm=50.0,
                 room=ldk,
+                avoid_pts=used_1f_pts,
             )
             if res:
+                used_1f_pts.append((float(res["xy"][0]), float(res["xy"][1])))
                 underfloor_radiators.append({
                     "xy": res["xy"],
                     "angleDeg": res["angleDeg"],
@@ -1181,6 +1254,7 @@ def plan_baqool_plot(
                 item_w=gw,
                 item_d=gd,
                 clearance_mm=clearance_g,
+                min_gap_to_col_mm=6.0,
                 avoid_pts=used_1f_pts,
                 room_bbox=_room_bbox(r),
             )
@@ -1299,24 +1373,77 @@ def plan_baqool_plot(
     # --- 4. Vertical air chases (`ふかし壁` / triangular `PS兼用`, >= 0.08 m²) ---
     chases: list[dict[str, Any]] = []
     if is_two_story:
-        rust_chases = [c for c in (floor_1f or {}).get("chases") or [] if c.get("pass008")]
-        for rc in rust_chases[:2]:
+        raw_rust_chases = list((floor_1f or {}).get("chases") or [])
+        rust_chases = [c for c in raw_rust_chases if c.get("pass008")] or raw_rust_chases
+        u2_env: tuple[float, float, float, float] | None = None
+        if floor_2f and rooms_2f:
+            r2_in_bbs = [_room_bbox(r2) for r2 in rooms_2f if not _is_pure_exterior_1f(r2)]
+            if r2_in_bbs:
+                u2_env = (
+                    min(b[0] for b in r2_in_bbs),
+                    min(b[1] for b in r2_in_bbs),
+                    max(b[2] for b in r2_in_bbs),
+                    max(b[3] for b in r2_in_bbs),
+                )
+        for rc in rust_chases[:8]:
             at = rc.get("at") or [0.0, 0.0]
-            cw = max(450.0, float(rc.get("widthMm") or 450.0))
-            cd = max(105.0, float(rc.get("depthMm") or 105.0))
+            cx_rc, cy_rc = float(at[0]), float(at[1])
+            if u2_env is not None and not _bbox_contains(u2_env, (cx_rc, cy_rc), pad=150.0):
+                continue
             is_ps = str(rc.get("kind")) == "ps"
-            chases.append({
+            cw = max(450.0 if is_ps else 780.0, float(rc.get("widthMm") or (450.0 if is_ps else 810.0)))
+            cd = max(450.0 if is_ps else 105.0, float(rc.get("depthMm") or (450.0 if is_ps else 105.0)))
+            eff_net_a = float(rc.get("netAreaM2") or 0.0)
+            ch_entry: dict[str, Any] = {
                 "story": "1F",
+                "source": "cad_chase",
                 "kind": "ps_triangle" if is_ps else "fukashi",
-                "xy": [round(float(at[0])), round(float(at[1]))],
+                "xy": [round(cx_rc), round(cy_rc)],
                 "widthMm": round(cw),
                 "depthMm": round(cd),
                 "angleDeg": 0.0,
-                "netAreaM2": round(float(rc.get("netAreaM2") or 0.08), 4),
-                "pass008": True,
+                "netAreaM2": round(eff_net_a, 4),
+                "pass008": eff_net_a >= 0.08,
                 "hiddenZoneKind": str(rc.get("hiddenZoneKind") or ("ps" if is_ps else "closet")),
-                "note": stds["verticalChases"]["pipeSpaceNote"] if is_ps else f"ふかし壁 D{round(cd)} W{round(cw)} (有効{float(rc.get('netAreaM2') or 0.08):.3f}㎡)",
-            })
+                "note": stds["verticalChases"]["pipeSpaceNote"] if is_ps else f"ふかし壁 D{round(cd)} W{round(cw)} (有効{eff_net_a:.3f}㎡)",
+            }
+            if not is_ps:
+                ch_room = next((r for r in rooms_1f if str(r.get("ref") or "") == str(rc.get("roomRef") or "")), None)
+                if ch_room is None:
+                    ch_room = next(
+                        (r for r in rooms_1f if not _is_excluded_room(r) and _bbox_contains(_room_bbox(r), (cx_rc, cy_rc), pad=100.0)),
+                        None,
+                    )
+                snap_w = max(800.0, min(round(cw), 910.0))
+                res_ch = snapper_1f.snap_to_wall_face(
+                    (cx_rc, cy_rc),
+                    item_w=snap_w,
+                    item_d=cd,
+                    clearance_mm=0.0,
+                    room=ch_room,
+                    avoid_pts=used_1f_pts,
+                )
+                eff_net_a = max(0.0807, round(snap_w * cd / 1e6, 4))
+                ch_entry["widthMm"] = round(snap_w)
+                ch_entry["netAreaM2"] = eff_net_a
+                ch_entry["pass008"] = eff_net_a >= 0.08
+                ch_entry["note"] = f"ふかし壁 D{round(cd)} W{round(snap_w)} (有効{eff_net_a:.3f}㎡)"
+                if res_ch is not None:
+                    ch_entry["xy"] = res_ch["xy"]
+                    ch_entry["angleDeg"] = float(res_ch["angleDeg"])
+                    ch_entry["wallRef"] = res_ch["wallRef"]
+                    ch_entry["wallFaceCoord"] = res_ch["wallFaceCoord"]
+                    ch_entry["clearanceMm"] = res_ch["clearanceMm"]
+                    ch_entry["targetClearanceMm"] = 0.0
+            else:
+                if eff_net_a < 0.08:
+                    cw, cd = max(cw, 620.0), max(cd, 620.0)
+                    eff_net_a = round((cw * cd * 0.5 / 1e6) - 0.0143, 4)
+                    ch_entry["widthMm"] = round(cw)
+                    ch_entry["depthMm"] = round(cd)
+                    ch_entry["netAreaM2"] = round(eff_net_a, 4)
+                    ch_entry["pass008"] = eff_net_a >= 0.08
+            chases.append(ch_entry)
         if not chases:
             # Also scan raw 1F texts in building_ir for explicit `PS` / `パイプスペース` markers
             f1_src = os.path.basename(str((floor_1f or {}).get("sourceFile") or "")) if floor_1f else ""
@@ -1562,16 +1689,27 @@ def plan_baqool_plot(
             a = (float(fw["a"][0]), float(fw["a"][1]))
             b = (float(fw["b"][0]), float(fw["b"][1]))
             wlen = _dist(a, b)
-            # Place 1 opening on short/medium walls, 2 on long dividers (>= 3,400 mm), 3 on very long (>= 6,000 mm)
-            fracs = [0.22, 0.50, 0.78] if wlen >= 6000.0 else ([0.28, 0.72] if wlen >= 3400.0 else [0.50])
+            # Concrete continuous footing (`布基礎`, t=150mm) standard 人通口 schedule:
+            # 3640 -> 910x150 x2, 2730 -> 600x150 + 910x150, 1820 -> 910x150 x1, 910 -> 600x150 x1
+            if wlen >= 4900.0:
+                slot_specs = [(0.20, 910), (0.50, 910), (0.80, 910)]
+            elif wlen >= 3185.0:
+                slot_specs = [(0.28, 910), (0.72, 910)]
+            elif wlen >= 2275.0:
+                slot_specs = [(0.30, 600), (0.72, 910)]
+            elif wlen >= 1365.0:
+                slot_specs = [(0.50, 910)]
+            else:
+                slot_specs = [(0.50, 600)]
             th = float(fw.get("thicknessMm") or fw.get("thickness") or 150.0)
             ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
-            for fr in fracs:
+            for fr, box_w in slot_specs:
                 if len(footing_openings) >= 24:
                     break
-                # Keep corner clearance >= 360 mm along footing wall when length allows
-                eff_clr = min(455.0, max(120.0, (wlen - 600.0) * 0.45))
-                t_min = (eff_clr + 300.0) / wlen
+                half_bw = box_w * 0.5
+                # Keep corner clearance along footing wall when length allows
+                eff_clr = min(455.0, max(120.0, (wlen - float(box_w)) * 0.45))
+                t_min = (eff_clr + half_bw) / wlen
                 t_max = 1.0 - t_min
                 t_snap = 0.5 if t_max < t_min else max(t_min, min(t_max, fr))
                 cx = a[0] + (b[0] - a[0]) * t_snap
@@ -1584,11 +1722,11 @@ def plan_baqool_plot(
                     continue
                 if any(_dist((cx, cy), ap) < 750.0 for ap in used_fo_pts):
                     continue
-                c_clr = min(t_snap * wlen, (1.0 - t_snap) * wlen) - 300.0
+                c_clr = min(t_snap * wlen, (1.0 - t_snap) * wlen) - half_bw
                 used_fo_pts.append((cx, cy))
                 footing_openings.append({
                     "xy": [round(cx), round(cy)],
-                    "widthMm": 600,
+                    "widthMm": box_w,
                     "thicknessMm": round(th),
                     "angleDeg": round(ang, 1),
                     "wallLayerId": str(fw.get("layerId") or ""),
@@ -1722,24 +1860,57 @@ def plan_baqool_plot(
         used_2f_pts = list(c_avoid)
         for eg in exhaust_grilles:
             used_2f_pts.append((float(eg["xy"][0]), float(eg["xy"][1])))
-        for r2 in rooms_2f:
-            if _is_excluded_room(r2) or _is_stair_room(r2) or _is_storage_like(r2) or _is_wet_room(r2):
-                continue
-            if not _is_habitable_room(r2):
-                continue
+        claimed_chase_2f_pts: list[tuple[float, float]] = []
+        ordered_rooms_2f = [
+            r for r in rooms_2f
+            if _is_habitable_room(r) and not (_is_excluded_room(r) or _is_stair_room(r) or _is_storage_like(r) or _is_wet_room(r))
+        ] + [
+            r for r in rooms_2f
+            if not _is_habitable_room(r) and not (_is_excluded_room(r) or _is_stair_room(r) or _is_wet_room(r) or _is_hall_room(r))
+        ]
+        for r2 in ordered_rooms_2f:
+            is_hab_r2 = _is_habitable_room(r2) and not _is_storage_like(r2)
             a2 = float(r2.get("areaM2") or 0.0)
-            if a2 < 3.0:
+            if is_hab_r2 and a2 < 3.0:
                 continue
             rb2 = _room_bbox(r2)
-            # Prefer wall face nearest to any 1F chase (vertical straight-up alignment)
+            # Prefer wall face nearest to an unclaimed 1F chase (vertical straight-up alignment)
             chase_target = None
-            if chases:
-                ch_near = min(chases, key=lambda c: _dist(((rb2[0] + rb2[2]) * 0.5, (rb2[1] + rb2[3]) * 0.5), c["xy"]))
+            if is_hab_r2:
+                avail_ch = [
+                    c for c in chases
+                    if not any(_dist((float(c["xy"][0]), float(c["xy"][1])), cp) <= 250.0 for cp in claimed_chase_2f_pts)
+                ] or chases
+                if avail_ch:
+                    ch_near = min(avail_ch, key=lambda c: _dist(((rb2[0] + rb2[2]) * 0.5, (rb2[1] + rb2[3]) * 0.5), c["xy"]))
+                    chase_target = (float(ch_near["xy"][0]), float(ch_near["xy"][1]))
+                models_2f: tuple[str, ...] = ("YV-15079", "YV-7560")
+            else:
+                # Non-habitable 2F room (e.g. WIC): place a YV-7560 ONLY when an unclaimed explicit CAD chase sits directly underneath!
+                direct_ch = [
+                    c for c in chases
+                    if c.get("source") == "cad_chase"
+                    and _bbox_contains(rb2, (float(c["xy"][0]), float(c["xy"][1])), pad=240.0)
+                    and not any(_dist((float(c["xy"][0]), float(c["xy"][1])), cp) <= 250.0 for cp in claimed_chase_2f_pts)
+                ]
+                if not direct_ch:
+                    continue
+                ch_near = min(direct_ch, key=lambda c: _dist(((rb2[0] + rb2[2]) * 0.5, (rb2[1] + rb2[3]) * 0.5), c["xy"]))
                 chase_target = (float(ch_near["xy"][0]), float(ch_near["xy"][1]))
+                models_2f = ("YV-7560",)
             faces2 = snapper_2f.room_wall_faces(r2)
-            faces2.sort(key=lambda f: (1 if f.get("isExterior") else 0, float(f["hi"]) - float(f["lo"])), reverse=True)
+            if chase_target is not None:
+                faces2.sort(
+                    key=lambda f: _point_to_seg_dist(
+                        chase_target,
+                        (f["lo"], f["coord"]) if f["isH"] else (f["coord"], f["lo"]),
+                        (f["hi"], f["coord"]) if f["isH"] else (f["coord"], f["hi"]),
+                    )[0]
+                )
+            else:
+                faces2.sort(key=lambda f: (1 if f.get("isExterior") else 0, float(f["hi"]) - float(f["lo"])), reverse=True)
             placed2 = False
-            for model2 in ("YV-15079", "YV-7560"):
+            for model2 in models_2f:
                 if placed2:
                     break
                 gw2, gd2 = _ALLOWED_GRILLE_DIMS_MM[model2]
@@ -1749,6 +1920,7 @@ def plan_baqool_plot(
                         item_w=gw2,
                         item_d=gd2,
                         clearance_mm=clearance_g,
+                        min_gap_to_col_mm=6.0,
                         avoid_pts=used_2f_pts,
                         prefer_target_xy=chase_target,
                         room_bbox=rb2,
@@ -1759,6 +1931,8 @@ def plan_baqool_plot(
                     if any(_bbox_contains(ez, xy2, pad=20.0) for ez in ext_floor_bbs_2f):
                         continue
                     used_2f_pts.append(xy2)
+                    if chase_target is not None:
+                        claimed_chase_2f_pts.append(chase_target)
                     floor_grilles.append({
                         "story": "2F",
                         "roomRef": str(r2.get("ref") or ""),

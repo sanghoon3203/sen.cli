@@ -1041,6 +1041,160 @@ def _consolidate_story_rooms(
                     continue
             items.append(it)
 
+    # 1c. Strict `玄関` vs `ホール` Separation Rule:
+    # NEVER leave `1F` `玄関` (unheated 土間) and `ホール` (heated wooden corridor) merged as `玄関・ホール`.
+    # If CAD flood-fill or input IR combined them into one polygon, split orthogonally on 455mm grid
+    # and connect them via `virtualOpenPeers` (4-strip doorless `開放境界` across `上がり框`).
+    if story_id == "1F":
+        gk_cue_pts: list[tuple[float, float]] = []
+        hl_cue_pts: list[tuple[float, float]] = []
+        for op_e in (story_openings or []):
+            at_e = op_e.get("at") or []
+            if len(at_e) >= 2 and op_e.get("isEntranceDoor"):
+                gk_cue_pts.append((float(at_e[0]), float(at_e[1])))
+        for st_e in (story_stairs or []):
+            sbb_e = st_e.get("bbox") or []
+            if len(sbb_e) == 4:
+                hl_cue_pts.append((0.5 * (float(sbb_e[0]) + float(sbb_e[2])), 0.5 * (float(sbb_e[1]) + float(sbb_e[3]))))
+        story_env_bb = (
+            [
+                min(float(it_b["bbox"][0]) for it_b in items),
+                min(float(it_b["bbox"][1]) for it_b in items),
+                max(float(it_b["bbox"][2]) for it_b in items),
+                max(float(it_b["bbox"][3]) for it_b in items),
+            ]
+            if items
+            else [0.0, 0.0, 9100.0, 9100.0]
+        )
+        other_1f_centers = [
+            (0.5 * (it_o["bbox"][0] + it_o["bbox"][2]), 0.5 * (it_o["bbox"][1] + it_o["bbox"][3]))
+            for it_o in items
+            if any(k in it_o["primaryName"] for k in ("LDK", "リビング", "洗面", "トイレ", "洋室", "和室"))
+        ]
+        doma_neighbor_centers = [
+            (0.5 * (it_o["bbox"][0] + it_o["bbox"][2]), 0.5 * (it_o["bbox"][1] + it_o["bbox"][3]))
+            for it_o in items
+            if any(k in it_o["primaryName"] for k in ("土間", "SCL", "SIC", "シューズ", "ポーチ"))
+        ]
+
+        separated_gk_items: list[dict[str, Any]] = []
+        for it in items:
+            raw_nms = [str(n) for n in (it.get("names") or [])]
+            pnm = str(it.get("primaryName") or "")
+            has_both_gh = (
+                "玄関・ホール" in pnm
+                or "玄関ホール" in pnm
+                or (
+                    any("玄関" in n and "玄関収納" not in n for n in raw_nms)
+                    and any("ホール" in n or "廊下" in n for n in raw_nms)
+                )
+            )
+            if has_both_gh and float(it["areaM2"]) >= 1.8:
+                bb = it["bbox"]
+                poly_src = it["polygon"] if len(it["polygon"]) >= 3 else _rect_poly_from_bb(bb)
+                in_txts = _texts_in_bb(bb, pad=350.0)
+                loc_gk_pts = list(gk_cue_pts) + list(doma_neighbor_centers) + [
+                    (tx, ty) for tt, tx, ty in in_txts
+                    if any(k in tt for k in ("玄関", "土間", "タイル", "ポーチ", "シューズ", "SCL", "SIC")) and "ホール" not in tt
+                ]
+                loc_hl_pts = list(hl_cue_pts) + [
+                    (tx, ty) for tt, tx, ty in in_txts
+                    if any(k in tt for k in ("ホール", "廊下", "階段", "UP", "リタン")) and "玄関" not in tt
+                ]
+                best_gh = None
+                best_gh_sc = -1e9
+                for axis in (0, 1):
+                    lo_b, hi_b = bb[axis], bb[2 + axis]
+                    span_ax = hi_b - lo_b
+                    if span_ax < 1200.0:
+                        continue
+                    cands_gh: set[float] = {round(0.5 * (lo_b + hi_b), 1)}
+                    g_st = math.ceil((lo_b + 650.0) / 455.0) * 455.0
+                    while g_st <= hi_b - 650.0:
+                        cands_gh.add(round(g_st, 1))
+                        g_st += 455.0
+                    for pt_v in poly_src:
+                        vv = float(pt_v[axis])
+                        if lo_b + 650.0 <= vv <= hi_b - 650.0:
+                            cands_gh.add(round(vv, 1))
+                    for cut in sorted(cands_gh):
+                        p_lo = _clip_poly_halfplane(poly_src, bb, axis, cut, keep_le=True)
+                        p_hi = _clip_poly_halfplane(poly_src, bb, axis, cut, keep_le=False)
+                        if len(p_lo) < 3 or len(p_hi) < 3:
+                            continue
+                        a_lo = _poly_area_mm2(p_lo) / 1e6
+                        a_hi = _poly_area_mm2(p_hi) / 1e6
+                        tot_p = a_lo + a_hi
+                        if a_lo < 0.85 or a_hi < 0.85 or tot_p < 1.5:
+                            continue
+                        b_lo, b_hi = _poly_bbox(p_lo), _poly_bbox(p_hi)
+                        c_lo_pt = (0.5 * (b_lo[0] + b_lo[2]), 0.5 * (b_lo[1] + b_lo[3]))
+                        c_hi_pt = (0.5 * (b_hi[0] + b_hi[2]), 0.5 * (b_hi[1] + b_hi[3]))
+                        for gk_is_lo in (True, False):
+                            a_gk = a_lo if gk_is_lo else a_hi
+                            b_gk = b_lo if gk_is_lo else b_hi
+                            b_hl = b_hi if gk_is_lo else b_lo
+                            pt_gk = c_lo_pt if gk_is_lo else c_hi_pt
+                            pt_hl = c_hi_pt if gk_is_lo else c_lo_pt
+                            frac_gk = a_gk / tot_p
+                            if not (0.20 <= frac_gk <= 0.62):
+                                continue
+                            sc = -abs(frac_gk - 0.40) * 1.4
+                            # Prefer splitting along the longer axis of the combined room
+                            if span_ax >= (bb[3 - axis] - bb[1 - axis]) - 100.0:
+                                sc += 0.6
+                            # `玄関` touches story exterior perimeter
+                            ext_d_gk = min(
+                                abs(b_gk[0] - story_env_bb[0]), abs(b_gk[2] - story_env_bb[2]),
+                                abs(b_gk[1] - story_env_bb[1]), abs(b_gk[3] - story_env_bb[3]),
+                            )
+                            ext_d_hl = min(
+                                abs(b_hl[0] - story_env_bb[0]), abs(b_hl[2] - story_env_bb[2]),
+                                abs(b_hl[1] - story_env_bb[1]), abs(b_hl[3] - story_env_bb[3]),
+                            )
+                            if ext_d_gk <= 380.0:
+                                sc += 1.6
+                            if ext_d_gk + 150.0 < ext_d_hl:
+                                sc += 0.9
+                            for gp in loc_gk_pts:
+                                if _dist(gp, pt_gk) + 50.0 < _dist(gp, pt_hl):
+                                    sc += 2.6
+                            for hp in loc_hl_pts:
+                                if _dist(hp, pt_hl) + 50.0 < _dist(hp, pt_gk):
+                                    sc += 3.0
+                            for ip in other_1f_centers:
+                                if _dist(ip, pt_hl) + 50.0 < _dist(ip, pt_gk):
+                                    sc += 0.45
+                            if sc > best_gh_sc:
+                                best_gh_sc = sc
+                                best_gh = (
+                                    p_lo if gk_is_lo else p_hi,
+                                    p_hi if gk_is_lo else p_lo,
+                                    a_lo if gk_is_lo else a_hi,
+                                    a_hi if gk_is_lo else a_lo,
+                                )
+                if best_gh is not None:
+                    p_gk, p_hl, a_gk, a_hl = best_gh
+                    tot_p = a_gk + a_hl
+                    sc_gk = float(it["areaM2"]) * (a_gk / tot_p)
+                    sc_hl = float(it["areaM2"]) * (a_hl / tot_p)
+                    ref_gk = f"{it['ref']}_gk"
+                    ref_hl = f"{it['ref']}_hl"
+                    c_gk = _make_split_child(it, ref_gk, "玄関", ["玄関"], p_gk, sc_gk, ref_hl)
+                    c_hl = _make_split_child(it, ref_hl, "ホール", ["ホール"], p_hl, sc_hl, ref_gk)
+                    c_gk["zoneKind"] = "non-habitable"
+                    c_hl["zoneKind"] = "non-habitable"
+                    for se in c_gk.get("subEntries") or []:
+                        se["zoneKind"] = "non-habitable"
+                    for se in c_hl.get("subEntries") or []:
+                        se["zoneKind"] = "non-habitable"
+                    _rewrite_peer_refs(items + separated_gk_items, it["ref"], [ref_gk, ref_hl])
+                    separated_gk_items.append(c_gk)
+                    separated_gk_items.append(c_hl)
+                    continue
+            separated_gk_items.append(it)
+        items = separated_gk_items
+
     # 2. Helper to merge sub-rooms preserving exact subPolygons (never union bbox)
     def _merge_into(parent: dict[str, Any], child: dict[str, Any], new_name: str | None = None) -> None:
         pb, cb = parent["bbox"], child["bbox"]
@@ -1054,6 +1208,12 @@ def _consolidate_story_rooms(
         parent["subBboxes"] = list(parent.get("subBboxes") or [list(pb)]) + list(child.get("subBboxes") or [list(cb)])
         parent["subEntries"] = list(parent.get("subEntries") or []) + list(child.get("subEntries") or [])
         parent["virtualOpenPeers"] = list(dict.fromkeys(list(parent.get("virtualOpenPeers") or []) + list(child.get("virtualOpenPeers") or [])))
+        if parent.get("ceilingHeightMm") or child.get("ceilingHeightMm"):
+            p_ch = float(parent.get("ceilingHeightMm") or 0.0)
+            c_ch = float(child.get("ceilingHeightMm") or 0.0)
+            parent["ceilingHeightMm"] = max(p_ch, c_ch)
+        if child.get("baqoolOutOfScope") and parent.get("areaM2", 0.0) <= child.get("areaM2", 0.0) * 1.2:
+            parent["baqoolOutOfScope"] = True
         parent["polygon"] = []
         if new_name:
             parent["primaryName"] = new_name
@@ -1102,13 +1262,14 @@ def _consolidate_story_rooms(
                 items.pop(big_st_i)
                 merged_kwing = True
 
-    # 2b. Merge doorless open-archway (`アキカベ` / `openRefs`) WIC / ウォークインクローゼット (< 5.0 m²) ONLY into its open-connected bedroom
+    # 2b. Merge doorless open-archway (`アキカベ` / `openRefs`) tiny (< 2.5 m²) WIC alcove into its open-connected bedroom;
+    # walk-in WICs >= 2.5 m² (e.g. 2〜3帖 WIC with their own floor grille / block) remain standalone blocks coupled via 4-strip 開放境界!
     changed_wic = True
     while changed_wic and len(items) > 1:
         changed_wic = False
         for i_w, it_w in enumerate(items):
             nm_w = _strip_mid_dots(it_w["primaryName"]).upper()
-            if not (("WIC" in nm_w or "WCL" in nm_w or "ウォークイン" in nm_w) and it_w["areaM2"] < 5.0 and it_w["openRefs"]):
+            if not (("WIC" in nm_w or "WCL" in nm_w or "ウォークイン" in nm_w) and it_w["areaM2"] < 2.5 and it_w["openRefs"]):
                 continue
             open_beds = [
                 j for j, cand in enumerate(items)
@@ -1239,12 +1400,14 @@ def _consolidate_story_rooms(
             pref = 0
             if any(k in cn for k in ("パントリー", "食品庫")) and any(k in c_name for k in ("LDK", "ダイニング", "キッチン", "DK", "K")):
                 pref = 4
+            elif any(k in cn for k in ("土間収納", "SCL", "SIC")) and "玄関" in c_name:
+                pref = 5
             elif any(k in cn for k in ("土間収納", "SCL", "SIC", "玄関収納")) and ("玄関" in c_name or "ホール" in c_name):
-                pref = 4
+                pref = 3
             elif ("クローゼット" in cn or cn.upper() == "CL") and cand["zoneKind"] == "habitable":
                 pref = 3
             elif "階段下" in cn and ("ホール" in c_name or "階段" in c_name):
-                pref = 3
+                pref = 5
             elif "埋込収納" in cn and any(k in c_name for k in ("トイレ", "WC", "洗面", "UT", "ユーティリティ")):
                 pref = 4
             elif cand["zoneKind"] == "habitable":
@@ -1303,21 +1466,24 @@ def _consolidate_story_rooms(
                 skip_small_refs.add(child["ref"])
                 changed = True
 
-    # 3. Merge open 1F `玄関` + small `ホール` (< 5.0 m²) into `玄関・ホール`
+    # 3. Keep 1F `玄関` and `ホール` strictly SEPARATE blocks, coupled across `上がり框` via `virtualOpenPeers` (4-strip 開放境界)
     if story_id == "1F" and len(items) > 1:
         ent_i = next((i for i, it in enumerate(items) if it["primaryName"] == "玄関"), None)
         hall_i = next(
-            (i for i, it in enumerate(items) if it["primaryName"] in ("ホール", "ホールA") and it["areaM2"] < 6.5),
+            (i for i, it in enumerate(items) if it["primaryName"] in ("ホール", "ホールA", "廊下")),
             None,
         )
         if ent_i is not None and hall_i is not None and ent_i != hall_i:
             ent_r, hall_r = items[ent_i], items[hall_i]
-            elen = _shared_edge_len_bbox(ent_r["bbox"], hall_r["bbox"])
+            elen = max(
+                _shared_edge_len_bbox(sb_e, sb_h)
+                for sb_e in (ent_r.get("subBboxes") or [ent_r["bbox"]])
+                for sb_h in (hall_r.get("subBboxes") or [hall_r["bbox"]])
+            )
             is_open = hall_r["ref"] in ent_r["openRefs"] or ent_r["ref"] in hall_r["openRefs"]
-            if is_open or elen >= 750.0:
-                _merge_into(ent_r, hall_r, new_name="玄関・ホール")
-                ent_r["zoneKind"] = "non-habitable"
-                items.pop(hall_i)
+            if is_open or elen >= 400.0:
+                ent_r["virtualOpenPeers"] = list(dict.fromkeys(list(ent_r.get("virtualOpenPeers") or []) + [hall_r["ref"]]))
+                hall_r["virtualOpenPeers"] = list(dict.fromkeys(list(hall_r.get("virtualOpenPeers") or []) + [ent_r["ref"]]))
 
     # 3b. Merge adjacent `浴室` (UB) + `脱衣室 / UT / ユーティリティー / 洗面` into ONE wet-core block (no separate 浴室 block number!)
     if len(items) > 1:
@@ -1472,14 +1638,20 @@ def extract_building_model(
 
     # Precompute story footprints (including voids/stairs) to determine 1F lower roof (下屋) & 2F overhang
     story_all_bboxes: dict[str, list[list[float]]] = {}
+    story_all_polys: dict[str, list[tuple[list[list[float]], list[float]]]] = {}
     for st in raw_stories:
         sid = str(st.get("id", "1F"))
-        bbs = [
-            [float(x) for x in (r.get("bbox") or [0.0, 0.0, 3640.0, 3640.0])]
-            for r in (st.get("rooms") or [])
-            if str(r.get("zoneKind", "habitable")) != "exterior"
-        ]
+        bbs: list[list[float]] = []
+        pls: list[tuple[list[list[float]], list[float]]] = []
+        for r in (st.get("rooms") or []):
+            if str(r.get("zoneKind", "habitable")) == "exterior":
+                continue
+            rbb = [float(x) for x in (r.get("bbox") or [0.0, 0.0, 3640.0, 3640.0])]
+            bbs.append(rbb)
+            rpl = [[float(p[0]), float(p[1])] for p in (r.get("polygon") or []) if len(p) >= 2]
+            pls.append((rpl if len(rpl) >= 3 else _rect_poly_from_bb(rbb), rbb))
         story_all_bboxes[sid] = bbs
+        story_all_polys[sid] = pls
 
     rooms: list[RoomZone] = []
     story_rooms_map: dict[str, list[RoomZone]] = {}
@@ -1495,11 +1667,17 @@ def extract_building_model(
         ext_walls = [w for w in (st.get("walls") or []) if w.get("exterior")]
 
         upper_bbs: list[list[float]] = []
+        upper_polys: list[tuple[list[list[float]], list[float]]] = []
         for ust in raw_stories[st_pos + 1 :]:
-            upper_bbs.extend(story_all_bboxes.get(str(ust.get("id", "")), []))
+            uid_s = str(ust.get("id", ""))
+            upper_bbs.extend(story_all_bboxes.get(uid_s, []))
+            upper_polys.extend(story_all_polys.get(uid_s, []))
         lower_bbs: list[list[float]] = []
+        lower_polys: list[tuple[list[list[float]], list[float]]] = []
         if st_pos > 0:
-            lower_bbs = story_all_bboxes.get(str(raw_stories[st_pos - 1].get("id", "")), [])
+            lid_s = str(raw_stories[st_pos - 1].get("id", ""))
+            lower_bbs = story_all_bboxes.get(lid_s, [])
+            lower_polys = story_all_polys.get(lid_s, [])
 
         scx = (s_bbox[0] + s_bbox[2]) / 2.0
         scy = (s_bbox[1] + s_bbox[3]) / 2.0
@@ -1539,15 +1717,74 @@ def extract_building_model(
                     "subBboxes": cr.get("subBboxes") or [cr["bbox"]],
                     "subEntries": cr.get("subEntries") or [],
                     "virtualOpenPeers": cr.get("virtualOpenPeers") or [],
+                    **({"ceilingHeightMm": cr["ceilingHeightMm"]} if cr.get("ceilingHeightMm") else {}),
+                    **({"baqoolOutOfScope": True} if cr.get("baqoolOutOfScope") else {}),
                 }
                 for cr in consolidated_rooms
             ]
+
+        # Build same-story indoor room polygons for accurate exterior-edge & setback checks
+        cons_polys_by_ref: dict[str, list[tuple[list[list[float]], list[float]]]] = {}
+        for cr_p in consolidated_rooms:
+            if str(cr_p.get("zoneKind", "habitable")) in ("void", "exterior"):
+                continue
+            rbb_p = [float(x) for x in (cr_p.get("bbox") or [0.0, 0.0, 3640.0, 3640.0])]
+            sp_list = [p for p in (cr_p.get("subPolygons") or []) if p and len(p) >= 3]
+            if not sp_list:
+                rp_p = cr_p.get("polygon") or []
+                sp_list = [rp_p] if len(rp_p) >= 3 else [_rect_poly_from_bb(rbb_p)]
+            cons_polys_by_ref[str(cr_p.get("ref", ""))] = [
+                ([[float(pt[0]), float(pt[1])] for pt in pl], _poly_bbox(pl))
+                for pl in sp_list
+            ]
+
+        def _pt_in_other_room(px: float, py: float, self_ref: str) -> bool:
+            for ore, olist in cons_polys_by_ref.items():
+                if ore == self_ref:
+                    continue
+                for opl, obb in olist:
+                    if obb[0] - 40.0 <= px <= obb[2] + 40.0 and obb[1] - 40.0 <= py <= obb[3] + 40.0:
+                        if _point_in_poly((px, py), opl):
+                            return True
+            return False
+
+        def _poly_cov_fraction(
+            src_polys: list[tuple[list[list[float]], list[float]]],
+            target_polys: list[tuple[list[list[float]], list[float]]],
+        ) -> float:
+            if not src_polys or not target_polys:
+                return 0.0
+            hits = 0
+            tot = 0
+            for spl, sbb in src_polys:
+                dx_g = (sbb[2] - sbb[0]) / 10.0
+                dy_g = (sbb[3] - sbb[1]) / 10.0
+                if dx_g <= 1.0 or dy_g <= 1.0:
+                    continue
+                for gx_i in range(10):
+                    px = sbb[0] + (gx_i + 0.5) * dx_g
+                    for gy_i in range(10):
+                        py = sbb[1] + (gy_i + 0.5) * dy_g
+                        if not _point_in_poly((px, py), spl):
+                            continue
+                        tot += 1
+                        if any(
+                            tbb[0] - 25.0 <= px <= tbb[2] + 25.0
+                            and tbb[1] - 25.0 <= py <= tbb[3] + 25.0
+                            and _point_in_poly((px, py), tpl)
+                            for tpl, tbb in target_polys
+                        ):
+                            hits += 1
+            return (hits / tot) if tot > 0 else 0.0
+
         for r in consolidated_rooms:
             zk = str(r.get("zoneKind", "habitable"))
             if zk in ("void", "exterior"):
                 continue
             bb = [float(x) for x in (r.get("bbox") or [0.0, 0.0, 3640.0, 3640.0])]
             area = max(float(r.get("areaM2") or r.get("area") or 6.0), 1.0)
+            r_ref_cur = str(r.get("ref", ""))
+            r_ch_m = max(2.0, min(4.0, float(r.get("ceilingHeightMm") or (ch_m * 1000.0)) / 1000.0))
             sub_polys = list(r.get("subPolygons") or [])
             sub_bbs = list(r.get("subBboxes") or [bb])
             # Pick interior point of largest sub-polygon so markers never land in an L-corner notch
@@ -1563,38 +1800,108 @@ def extract_building_model(
 
             ext_sides: dict[str, tuple[float, tuple[float, float]]] = {}
             tol_edge = 350.0
-            eval_bbs = sub_bbs if len(sub_bbs) > 1 else [bb]
             ivs_by_ori: dict[str, list[tuple[float, float]]] = {"N": [], "S": [], "E": [], "W": []}
             coord_by_ori: dict[str, list[float]] = {"N": [], "S": [], "E": [], "W": []}
-            for sb in eval_bbs:
-                if abs(sb[3] - s_bbox[3]) <= tol_edge or any(
-                    abs(((w["a"][1] + w["b"][1]) / 2.0) - sb[3]) <= tol_edge
-                    and min(sb[2], max(w["a"][0], w["b"][0])) - max(sb[0], min(w["a"][0], w["b"][0])) >= 400.0
-                    for w in ext_walls
-                ):
-                    ivs_by_ori["N"].append((sb[0], sb[2]))
-                    coord_by_ori["N"].append(max(sb[1] + 200.0, sb[3] - 180.0))
-                if abs(sb[1] - s_bbox[1]) <= tol_edge or any(
-                    abs(((w["a"][1] + w["b"][1]) / 2.0) - sb[1]) <= tol_edge
-                    and min(sb[2], max(w["a"][0], w["b"][0])) - max(sb[0], min(w["a"][0], w["b"][0])) >= 400.0
-                    for w in ext_walls
-                ):
-                    ivs_by_ori["S"].append((sb[0], sb[2]))
-                    coord_by_ori["S"].append(min(sb[3] - 200.0, sb[1] + 180.0))
-                if abs(sb[2] - s_bbox[2]) <= tol_edge or any(
-                    abs(((w["a"][0] + w["b"][0]) / 2.0) - sb[2]) <= tol_edge
-                    and min(sb[3], max(w["a"][1], w["b"][1])) - max(sb[1], min(w["a"][1], w["b"][1])) >= 400.0
-                    for w in ext_walls
-                ):
-                    ivs_by_ori["E"].append((sb[1], sb[3]))
-                    coord_by_ori["E"].append(max(sb[0] + 200.0, sb[2] - 180.0))
-                if abs(sb[0] - s_bbox[0]) <= tol_edge or any(
-                    abs(((w["a"][0] + w["b"][0]) / 2.0) - sb[0]) <= tol_edge
-                    and min(sb[3], max(w["a"][1], w["b"][1])) - max(sb[1], min(w["a"][1], w["b"][1])) >= 400.0
-                    for w in ext_walls
-                ):
-                    ivs_by_ori["W"].append((sb[1], sb[3]))
-                    coord_by_ori["W"].append(min(sb[2] - 200.0, sb[0] + 180.0))
+
+            polys_for_ext = [
+                [[float(pt[0]), float(pt[1])] for pt in pl]
+                for pl in (sub_polys or ([r.get("polygon")] if len(r.get("polygon") or []) >= 4 else []))
+                if pl and len(pl) >= 4
+            ]
+            if polys_for_ext:
+                for pl_e in polys_for_ext:
+                    n_v = len(pl_e)
+                    for iv_e in range(n_v):
+                        ax_e, ay_e = pl_e[iv_e]
+                        bx_e, by_e = pl_e[(iv_e + 1) % n_v]
+                        if abs(ay_e - by_e) <= 15.0 and abs(bx_e - ax_e) >= 250.0:
+                            x0_e, x1_e = min(ax_e, bx_e), max(ax_e, bx_e)
+                            ym_e = 0.5 * (ay_e + by_e)
+                            mx_e = 0.5 * (x0_e + x1_e)
+                            in_up = _point_in_poly((mx_e, ym_e + 40.0), pl_e)
+                            in_dn = _point_in_poly((mx_e, ym_e - 40.0), pl_e)
+                            if in_up == in_dn:
+                                continue
+                            ori_h = "S" if in_up else "N"
+                            sgn_h = 1.0 if ori_h == "N" else -1.0
+                            # Sample 3 points outside edge to exclude internal shared walls while keeping exposed wings
+                            edge_len_mm = x1_e - x0_e
+                            n_samp = max(1, min(6, int(edge_len_mm / 600.0)))
+                            seg_dx = edge_len_mm / n_samp
+                            for ks in range(n_samp):
+                                sx0 = x0_e + ks * seg_dx
+                                sx1 = sx0 + seg_dx
+                                smx = 0.5 * (sx0 + sx1)
+                                if _pt_in_other_room(smx, ym_e + sgn_h * 120.0, r_ref_cur):
+                                    continue
+                                hits_outer = abs(ym_e - (s_bbox[3] if ori_h == "N" else s_bbox[1])) <= tol_edge
+                                hits_ewall = any(
+                                    abs(((w["a"][1] + w["b"][1]) * 0.5) - ym_e) <= tol_edge
+                                    and min(sx1, max(w["a"][0], w["b"][0])) - max(sx0, min(w["a"][0], w["b"][0])) >= min(350.0, seg_dx * 0.5)
+                                    for w in ext_walls
+                                )
+                                if hits_outer or hits_ewall:
+                                    ivs_by_ori[ori_h].append((sx0, sx1))
+                                    coord_by_ori[ori_h].append(ym_e - sgn_h * 180.0)
+                        elif abs(ax_e - bx_e) <= 15.0 and abs(by_e - ay_e) >= 250.0:
+                            y0_e, y1_e = min(ay_e, by_e), max(ay_e, by_e)
+                            xm_e = 0.5 * (ax_e + bx_e)
+                            my_e = 0.5 * (y0_e + y1_e)
+                            in_rt = _point_in_poly((xm_e + 40.0, my_e), pl_e)
+                            in_lt = _point_in_poly((xm_e - 40.0, my_e), pl_e)
+                            if in_rt == in_lt:
+                                continue
+                            ori_v = "W" if in_rt else "E"
+                            sgn_v = 1.0 if ori_v == "E" else -1.0
+                            edge_len_mm = y1_e - y0_e
+                            n_samp = max(1, min(6, int(edge_len_mm / 600.0)))
+                            seg_dy = edge_len_mm / n_samp
+                            for ks in range(n_samp):
+                                sy0 = y0_e + ks * seg_dy
+                                sy1 = sy0 + seg_dy
+                                smy = 0.5 * (sy0 + sy1)
+                                if _pt_in_other_room(xm_e + sgn_v * 120.0, smy, r_ref_cur):
+                                    continue
+                                hits_outer = abs(xm_e - (s_bbox[2] if ori_v == "E" else s_bbox[0])) <= tol_edge
+                                hits_ewall = any(
+                                    abs(((w["a"][0] + w["b"][0]) * 0.5) - xm_e) <= tol_edge
+                                    and min(sy1, max(w["a"][1], w["b"][1])) - max(sy0, min(w["a"][1], w["b"][1])) >= min(350.0, seg_dy * 0.5)
+                                    for w in ext_walls
+                                )
+                                if hits_outer or hits_ewall:
+                                    ivs_by_ori[ori_v].append((sy0, sy1))
+                                    coord_by_ori[ori_v].append(xm_e - sgn_v * 180.0)
+            else:
+                eval_bbs = sub_bbs if len(sub_bbs) > 1 else [bb]
+                for sb in eval_bbs:
+                    if abs(sb[3] - s_bbox[3]) <= tol_edge or any(
+                        abs(((w["a"][1] + w["b"][1]) / 2.0) - sb[3]) <= tol_edge
+                        and min(sb[2], max(w["a"][0], w["b"][0])) - max(sb[0], min(w["a"][0], w["b"][0])) >= 400.0
+                        for w in ext_walls
+                    ):
+                        ivs_by_ori["N"].append((sb[0], sb[2]))
+                        coord_by_ori["N"].append(max(sb[1] + 200.0, sb[3] - 180.0))
+                    if abs(sb[1] - s_bbox[1]) <= tol_edge or any(
+                        abs(((w["a"][1] + w["b"][1]) / 2.0) - sb[1]) <= tol_edge
+                        and min(sb[2], max(w["a"][0], w["b"][0])) - max(sb[0], min(w["a"][0], w["b"][0])) >= 400.0
+                        for w in ext_walls
+                    ):
+                        ivs_by_ori["S"].append((sb[0], sb[2]))
+                        coord_by_ori["S"].append(min(sb[3] - 200.0, sb[1] + 180.0))
+                    if abs(sb[2] - s_bbox[2]) <= tol_edge or any(
+                        abs(((w["a"][0] + w["b"][0]) / 2.0) - sb[2]) <= tol_edge
+                        and min(sb[3], max(w["a"][1], w["b"][1])) - max(sb[1], min(w["a"][1], w["b"][1])) >= 400.0
+                        for w in ext_walls
+                    ):
+                        ivs_by_ori["E"].append((sb[1], sb[3]))
+                        coord_by_ori["E"].append(max(sb[0] + 200.0, sb[2] - 180.0))
+                    if abs(sb[0] - s_bbox[0]) <= tol_edge or any(
+                        abs(((w["a"][0] + w["b"][0]) / 2.0) - sb[0]) <= tol_edge
+                        and min(sb[3], max(w["a"][1], w["b"][1])) - max(sb[1], min(w["a"][1], w["b"][1])) >= 400.0
+                        for w in ext_walls
+                    ):
+                        ivs_by_ori["W"].append((sb[1], sb[3]))
+                        coord_by_ori["W"].append(min(sb[2] - 200.0, sb[0] + 180.0))
             for ori in ("N", "S", "E", "W"):
                 tot_mm, mid_c = _merge_intervals_len_and_mid(ivs_by_ori[ori])
                 if tot_mm > 10.0:
@@ -1611,7 +1918,7 @@ def extract_building_model(
             win_pt = (cx, bb[1] + 200.0)
             best_win_rank = -1.0
             for ori, (l_m, pt) in ext_sides.items():
-                gross = l_m * ch_m
+                gross = l_m * r_ch_m
                 win_ratio = 0.22 if ori == "S" else (0.14 if ori in ("E", "W") else 0.08)
                 win_a = gross * win_ratio
                 ext_wall_m2_by_ori[ori] = max(0.0, gross - win_a)
@@ -1633,20 +1940,29 @@ def extract_building_model(
             else:
                 exit_pt = (bb[0] + 250.0 if cx >= scx else bb[2] - 250.0, cy)
 
+            src_polys_cur = cons_polys_by_ref.get(r_ref_cur) or [(_rect_poly_from_bb(bb), bb)]
             if sid == top_story_id:
                 roof_m2 = area
+            elif upper_polys:
+                f_cov_up = _poly_cov_fraction(src_polys_cur, upper_polys)
+                roof_m2 = round(max(0.0, area * (1.0 - f_cov_up)), 3)
             else:
                 cov_above = min(area, sum(_bbox_overlap_area_m2(bb, ubb) for ubb in upper_bbs))
                 roof_m2 = max(0.0, area - cov_above)
 
             if st_pos > 0:
-                cov_below = min(area, sum(_bbox_overlap_area_m2(bb, lbb) for lbb in lower_bbs))
-                overhang_m2 = max(0.0, area - cov_below)
+                if lower_polys:
+                    f_cov_dn = _poly_cov_fraction(src_polys_cur, lower_polys)
+                    overhang_m2 = round(max(0.0, area * (1.0 - f_cov_dn)), 3)
+                else:
+                    cov_below = min(area, sum(_bbox_overlap_area_m2(bb, lbb) for lbb in lower_bbs))
+                    overhang_m2 = max(0.0, area - cov_below)
             else:
                 overhang_m2 = 0.0
 
             fnd_m2 = area if sid == bottom_story_id else 0.0
-            gain_w = 120.0 if zk == "habitable" else 25.0
+            inc_gains = bool((params or {}).get("includeInternalGains", False))
+            gain_w = (120.0 if zk == "habitable" else 25.0) if inc_gains else 0.0
 
             rz = RoomZone(
                 idx=node_counter,
@@ -1655,8 +1971,8 @@ def extract_building_model(
                 story=sid,
                 zone_kind=zk,
                 area_m2=area,
-                volume_m3=round(area * ch_m, 2),
-                ch_m=ch_m,
+                volume_m3=round(area * r_ch_m, 2),
+                ch_m=r_ch_m,
                 z_floor_m=z_floor,
                 z_mid_m=z_floor + ch_m * 0.5,
                 bbox_mm=bb,
@@ -1943,6 +2259,27 @@ def _solve_airflow(
     return qr, flows_out
 
 
+_OPEN_COMMON_ROOM_KW = (
+    "LDK", "L・D・K", "リビング", "ダイニング", "キッチン", "居間", "食堂", "台所",
+    "ホール", "廊下", "階段", "玄関", "吹抜", "フリー", "ロフト", "ファミリー", "納戸",
+    "WIC", "ＷＩＣ", "ウォークイン", "クローゼット", "CL", "収納", "パントリー", "食品庫",
+    "洗面", "脱衣", "ユーティリティ", "UT", "浴室", "UB", "トイレ", "WC", "家事",
+)
+_PRIVATE_BEDROOM_KW = ("主寝室", "寝室", "洋室", "和室", "書斎", "子供", "子ども", "個室", "ゲスト", "BR", "BED")
+
+
+def _is_closable_private_room(r: RoomZone) -> bool:
+    """True strictly for private habitable bedrooms/studies with closable doors (never LDK/Hall/Stair/Open zones)."""
+    if r.zone_kind != "habitable":
+        return False
+    if getattr(r, "virtual_open_peers", None):
+        return False
+    nm_up = r.name.upper()
+    if any(k in r.name or k in nm_up for k in _OPEN_COMMON_ROOM_KW):
+        return False
+    return any(k in r.name or k in nm_up for k in _PRIVATE_BEDROOM_KW)
+
+
 def _solve_energy(
     model: BuildingModel,
     mode: str,
@@ -1960,7 +2297,9 @@ def _solve_energy(
         hvac_cfg = merged_cfg
     n = model.total_nodes
     T_out = model.winter_outdoor_c if mode == "heating" else model.summer_outdoor_c
-    T_g = float(hvac_cfg.get("groundTempC", 13.0 if mode == "heating" else 22.0))
+    # Japanese 省エネ基準 foundation Ueq (Ψ·P/A) is already referenced to outdoor air `T_out`
+    # (consistent with winter BAQOOL solver — no artificial underground cooling/heating sink unless explicitly requested).
+    T_g = float(hvac_cfg["groundTempC"]) if hvac_cfg.get("groundTempC") is not None else T_out
     shading = float(hvac_cfg.get("solarShadingFactor", 0.45 if mode == "cooling" else 0.12))
 
     K = [[0.0] * n for _ in range(n)]
@@ -2043,7 +2382,7 @@ def _solve_energy(
         src_node = ac_room.idx
         ctrl_node = src_node
         target_set = setpoint_c
-        cool_total_w = float(hvac_cfg.get("coolingCapacityW", 4500.0))
+        cool_total_w = float(hvac_cfg.get("coolingCapacityW", 2800.0))
         shf = float(hvac_cfg.get("coolingSHF", 0.78))
         sign_limit = -(cool_total_w * shf)
         aux_1f_w = float(hvac_cfg.get("auxCooling1FW", 0.0) or 0.0)
@@ -2060,6 +2399,20 @@ def _solve_energy(
                 aux_cap_w = aux_1f_w * shf
         guard_blocked = model.has_underfloor and str(hvac_cfg.get("coolingZone", "")).lower() == "underfloor"
         closed_room_ac = bool(hvac_cfg.get("closedRoomCooling", False))
+        # Directional blow vector of main cooling AC (`N`/`S`/`E`/`W`/`NE`/`NW`/`SE`/`SW`)
+        _dir_vecs = {
+            "E": (1.0, 0.0), "W": (-1.0, 0.0), "N": (0.0, 1.0), "S": (0.0, -1.0),
+            "NE": (0.7071, 0.7071), "NW": (-0.7071, 0.7071),
+            "SE": (0.7071, -0.7071), "SW": (-0.7071, -0.7071),
+        }
+        blow_vec = _dir_vecs.get(str(hvac_cfg.get("coolingMainBlowDir") or "").upper())
+        ac_xy_raw = hvac_cfg.get("coolingMainXy")
+        ac_origin = (
+            (float(ac_xy_raw[0]), float(ac_xy_raw[1]))
+            if (isinstance(ac_xy_raw, (list, tuple)) and len(ac_xy_raw) >= 2)
+            else ac_room.centroid_mm
+        )
+        priv_doors_closed = bool(hvac_cfg.get("simulatePrivateDoorsClosed", False))
         # Summer circulation across open bedroom doorways & downward cold-air sinking across 階段 / 吹抜
         # (Disabled when AC is trapped inside a closed individual room!)
         if not closed_room_ac:
@@ -2069,16 +2422,29 @@ def _solve_energy(
                     continue
                 same_fl = r.story == ac_room.story
                 d_m = _dist(r.centroid_mm, ac_room.centroid_mm) / 1000.0
-                if same_fl:
-                    # Open bedroom doors on 2F (per BAQOOL plot note: 生活上ドア開放が基本)
-                    mix_ua = 135.0 * math.exp(-d_m / 8.5)
+                dir_mult = 1.0
+                if blow_vec is not None:
+                    vx_r = r.centroid_mm[0] - ac_origin[0]
+                    vy_r = r.centroid_mm[1] - ac_origin[1]
+                    v_norm = math.hypot(vx_r, vy_r)
+                    if v_norm > 150.0:
+                        cos_th = (vx_r * blow_vec[0] + vy_r * blow_vec[1]) / v_norm
+                        if cos_th >= 0.35:
+                            dir_mult = 1.42
+                        elif cos_th >= -0.25:
+                            dir_mult = 0.92
+                        else:
+                            dir_mult = 0.55
+                if priv_doors_closed and _is_closable_private_room(r):
+                    # Closed private bedroom door: only BAQOOL 室間開口(W750xH50) + UC20 stack buoyancy (~12.7 m3/h ≈ 4.3-5.2 W/K)
+                    mix_ua = (5.2 * (0.80 + 0.20 * dir_mult)) if same_fl else 2.6
+                elif same_fl:
+                    # Open bedroom doors on 2F (per BAQOOL plot note: 生活上ドア開放が基本, ~367 m3/h ≈ 125 W/K)
+                    mix_ua = 135.0 * dir_mult * math.exp(-d_m / 8.5)
                 else:
                     # Gravity sinking of chilled 2F hall air down open stairwell / 吹抜 into 1F
-                    mix_ua = 68.0 * void_sink_mult * math.exp(-d_m / 9.5)
+                    mix_ua = 68.0 * void_sink_mult * (0.85 + 0.15 * dir_mult) * math.exp(-d_m / 9.5)
                 add_cond(src_node, r.idx, mix_ua)
-            # Target average 2F comfort by biasing hall setpoint 1.6C cooler so AC doesn't short-cycle at 0.9kW while bedrooms sit at 30C
-            if any(k in ac_room.name for k in ("階段", "ホール", "廊下")):
-                target_set = max(23.5, setpoint_c - 1.6)
         for r1_idx, r2_idx, va in model.void_pairs:
             add_cond(r1_idx, r2_idx, 28.0 * va)
 
@@ -2095,6 +2461,31 @@ def _solve_energy(
         A_sp.append(set_row)
         b_sp = list(b_base) + [c_temp - T_out]
         return _solve_linear(A_sp, b_sp)
+
+    # Adaptive 2F hall cooling setpoint: never overcool below `setpoint_c` on mild days;
+    # lower hall setpoint proportionally (down to `setpoint_c - 1.6C`) ONLY when habitable rooms exceed `setpoint_c`.
+    if mode == "cooling":
+        if hvac_cfg.get("fixedHallTargetC") is not None:
+            target_set = float(hvac_cfg["fixedHallTargetC"])
+        elif not closed_room_ac and any(k in ac_room.name for k in ("階段", "ホール", "廊下")):
+            hab_pool = [
+                r for r in model.rooms
+                if r.zone_kind == "habitable" and r.idx != src_node and (aux_node is None or r.story == ac_room.story)
+            ]
+            if not hab_pool:
+                hab_pool = [r for r in model.rooms if r.zone_kind == "habitable" and r.idx != src_node]
+            if hab_pool:
+                a_sum_h = max(1.0, sum(r.area_m2 for r in hab_pool))
+                sol_nom = solve_controlled(ctrl_node, setpoint_c)
+                t_hab_nom = T_out + sum(sol_nom[r.idx - 1] * r.area_m2 for r in hab_pool) / a_sum_h
+                if t_hab_nom <= setpoint_c:
+                    target_set = setpoint_c
+                else:
+                    low_set = max(23.8, setpoint_c - 1.6)
+                    sol_low = solve_controlled(ctrl_node, low_set)
+                    t_hab_low = T_out + sum(sol_low[r.idx - 1] * r.area_m2 for r in hab_pool) / a_sum_h
+                    alpha_b = min(1.0, max(0.0, (t_hab_nom - setpoint_c) / max(1e-4, t_hab_nom - t_hab_low)))
+                    target_set = round(setpoint_c - alpha_b * (setpoint_c - low_set), 3)
 
     # For cooling with 1F auxiliary AC: apply proportional/clamped thermostat control toward `setpoint_c`
     q_aux_final = 0.0
@@ -2188,6 +2579,7 @@ def solve_room_subzones(
     mode: str,
     model: BuildingModel,
     solar_shading: float | None = None,
+    ground_temp_c: float | None = None,
 ) -> dict[str, Any]:
     """Solve strictly energy-conserving horizontal 3-zone equal spatial split + arithmetic mean."""
     x0, y0, x1, y1 = float(room.bbox_mm[0]), float(room.bbox_mm[1]), float(room.bbox_mm[2]), float(room.bbox_mm[3])
@@ -2280,7 +2672,7 @@ def solve_room_subzones(
     sw_sum = sum(sol_w)
     sol_frac = [v / sw_sum for v in sol_w] if sw_sum > 1e-9 else [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
 
-    T_g = 13.0 if mode == "heating" else 22.0
+    T_g = float(ground_temp_c) if ground_temp_c is not None else outdoor_temp_c
     q_gain = room.internal_gain_w
     shading = float(solar_shading) if solar_shading is not None else (0.45 if mode == "cooling" else 0.12)
     q_sol = room.solar_win_w_factor * shading
@@ -2418,7 +2810,33 @@ def solve_scenario(
             break
 
     shading = float(hvac_cfg.get("solarShadingFactor", 0.45 if mode == "cooling" else 0.12))
+    gnd_override = float(hvac_cfg["groundTempC"]) if hvac_cfg.get("groundTempC") is not None else None
+
+    # Secondary pass in cooling mode: evaluate private bedrooms (`主寝室`, `洋室`, `書斎`, `和室`) when their doors are CLOSED
+    # (relying solely on BAQOOL `W750xH50` transom + `UC20` undercut buoyancy ~12.7 m3/h while LDK/Hall/Stairs stay open).
+    temps_closed: list[float] | None = None
+    priv_room_idxs: set[int] = set()
+    if mode == "cooling" and not bool(hvac_cfg.get("closedRoomCooling", False)):
+        ac_active_nodes = list(loads.keys())
+        main_ac_idx = ac_active_nodes[0] if ac_active_nodes else None
+        priv_room_idxs = {r.idx for r in model.rooms if _is_closable_private_room(r) and r.idx != main_ac_idx}
+        if priv_room_idxs:
+            vol_by_idx = {r.idx: r.volume_m3 for r in model.rooms}
+            qr_closed = [list(row) for row in qr]
+            for a_i in range(1, n + 1):
+                for b_i in range(1, n + 1):
+                    if a_i != b_i and (a_i in priv_room_idxs or b_i in priv_room_idxs):
+                        p_idx_r = a_i if a_i in priv_room_idxs else b_i
+                        cap_q = max(4.0, 0.5 * vol_by_idx.get(p_idx_r, 20.0))
+                        qr_closed[a_i][b_i] = min(qr_closed[a_i][b_i], cap_q)
+            closed_cfg = dict(hvac_cfg)
+            closed_cfg["simulatePrivateDoorsClosed"] = True
+            if main_ac_idx is not None:
+                closed_cfg["fixedHallTargetC"] = round(temps[main_ac_idx], 3)
+            temps_closed, _, _ = _solve_energy(model, "cooling", qr_closed, mech_exhaust, closed_cfg)
+
     rooms_out: list[dict[str, Any]] = []
+    closed_overheat_rooms: list[dict[str, Any]] = []
     for r in model.rooms:
         gxy = grilles_xy.get(r.ref, r.centroid_mm)
         sup_m3h = 0.0
@@ -2436,7 +2854,26 @@ def solve_scenario(
                 sup_m3h = max(r.volume_m3 * 3.0, 90.0)
                 sup_t = temps[r.idx] + loads[r.idx] / (sup_m3h * HEAT_CAPACITY_M3H_WK)
 
-        sub = solve_room_subzones(r, temps[r.idx], T_out, gxy, sup_m3h, sup_t, mode, model, solar_shading=shading)
+        sub = solve_room_subzones(r, temps[r.idx], T_out, gxy, sup_m3h, sup_t, mode, model, solar_shading=shading, ground_temp_c=gnd_override)
+        is_priv = r.idx in priv_room_idxs
+        cd_mac: float | None = None
+        cd_core: float | None = None
+        cd_dt: float | None = None
+        cd_hot = False
+        if is_priv and temps_closed is not None:
+            cd_mac = round(temps_closed[r.idx], 2)
+            sub_cd = solve_room_subzones(r, temps_closed[r.idx], T_out, gxy, min(sup_m3h, 12.7), sup_t, mode, model, solar_shading=shading, ground_temp_c=gnd_override)
+            cd_core = sub_cd["coreLowerTempC"]
+            cd_dt = round(cd_mac - round(temps[r.idx], 2), 2)
+            cd_hot = bool(cd_mac > 27.5)
+            if cd_hot:
+                closed_overheat_rooms.append({
+                    "ref": r.ref,
+                    "story": r.story,
+                    "name": r.name,
+                    "openTempC": round(temps[r.idx], 2),
+                    "closedTempC": cd_mac,
+                })
         rooms_out.append({
             "ref": r.ref,
             "name": r.name,
@@ -2446,6 +2883,14 @@ def solve_scenario(
             "macroTempC": round(temps[r.idx], 2),
             "loadW": round(loads.get(r.idx, 0.0), 1),
             "bbox": r.bbox_mm,
+            "polygon": r.polygon_mm,
+            "subPolygons": r.sub_polygons_mm,
+            "centroid": [round(r.centroid_mm[0], 1), round(r.centroid_mm[1], 1)],
+            "isClosablePrivateRoom": is_priv,
+            "closedDoorMacroTempC": cd_mac,
+            "closedDoorCoreTempC": cd_core,
+            "closedDoorDeltaC": cd_dt,
+            "closedDoorOverheat": cd_hot,
             **sub,
         })
 
@@ -2465,6 +2910,7 @@ def solve_scenario(
     hab_core = [r["coreLowerTempC"] for r in rooms_out if r["zoneKind"] == "habitable"]
     min_hab = min(hab_core) if hab_core else 0.0
     max_hab = max(hab_core) if hab_core else 0.0
+    cd_vals = [float(r["closedDoorMacroTempC"]) for r in rooms_out if r.get("closedDoorMacroTempC") is not None]
 
     return {
         "mode": mode,
@@ -2474,6 +2920,8 @@ def solve_scenario(
         "habitableMinCoreC": round(min_hab, 2),
         "habitableMaxCoreC": round(max_hab, 2),
         "habitableSpreadC": round(max_hab - min_hab, 2),
+        "closedDoorMaxMacroC": round(max(cd_vals), 2) if cd_vals else None,
+        "closedDoorOverheatRooms": closed_overheat_rooms,
         "rooms": rooms_out,
         "flows": named_flows,
     }

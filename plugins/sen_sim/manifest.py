@@ -103,7 +103,7 @@ def evaluate_input_manifest(
         else (
             "drawing"
             if detected.get("recommended_heat_source_temp") is not None
-            else ("block_default_32C" if block_bundle is not None else "default_26C")
+            else ("block_default_30C" if block_bundle is not None else "default_30C")
         )
     )
     heat_source_c = float(
@@ -114,7 +114,7 @@ def evaluate_input_manifest(
             if cond_p.get("heat_source_temp") is not None
             else (
                 detected.get("recommended_heat_source_temp")
-                or (32.0 if block_bundle is not None else 26.0)
+                or 30.0
             )
         )
     )

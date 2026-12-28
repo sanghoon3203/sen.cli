@@ -22,7 +22,7 @@ FILTER_FACTOR = 0.47
 
 DEFAULT_CONDITIONS: dict[str, Any] = {
     "outdoor_temp": -10.0,
-    "heat_source_temp": 32.0,
+    "heat_source_temp": 30.0,
     "internal_gains": {},
     "grille_filter": False,
 }

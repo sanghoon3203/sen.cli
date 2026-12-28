@@ -94,6 +94,11 @@ _MATERIAL_ALIASES: dict[str, str] = {
     "XPS3種B": "XPS3種",
     "XPS2種B": "XPS2種",
     "XPS1種B": "XPS1種",
+    "押出法ポリスチレンフォーム断熱材(3種": "XPS3種",
+    "押出法ポリスチレンフォーム3種": "XPS3種",
+    "3種BA": "XPS3種",
+    "2種BA": "XPS2種",
+    "押出法ポリスチレンフォーム": "XPS3種",
     "セルボード": "EPS1号(セルボード)",
 }
 _SORTED_ALIASES = sorted(_MATERIAL_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True)
@@ -110,16 +115,17 @@ DESIGN_WINTER_TEMPS: dict[str, float] = {
     "大阪": 3.2, "広島": 2.4, "福岡": 3.5, "那覇": 13.0,
 }
 
+# JMA (気象庁 1991-2020年平年値) August mean daily maximum temperatures (札幌 26.5℃ baseline)
 DESIGN_SUMMER_TEMPS: dict[str, float] = {
-    "名寄": 28.5, "稚内": 25.0, "旭川": 29.8, "留萌": 28.0, "札幌": 29.5,
-    "北広島": 29.0, "江別": 29.3, "恵庭": 28.8, "千歳": 28.2, "石狩": 28.8, "当別": 29.2,
-    "深川": 29.5, "滝川": 29.5, "岩見沢": 29.3, "小樽": 28.8, "釧路": 24.5,
-    "帯広": 30.2, "苫小牧": 26.8, "函館": 28.2, "室蘭": 26.5, "北見": 29.8,
-    "網走": 27.6, "紋別": 27.0,
-    "青森": 30.2, "弘前": 30.8, "秋田": 31.2, "盛岡": 31.0, "仙台": 31.5,
-    "山形": 32.8, "福島": 33.4, "郡山": 32.6, "宇都宮": 33.8,
-    "新潟": 32.8, "長野": 32.5, "松本": 32.0, "塩尻": 31.5, "東京": 34.8, "横浜": 34.0, "名古屋": 35.6,
-    "大阪": 35.5, "広島": 34.5, "福岡": 34.4, "那覇": 32.8,
+    "名寄": 25.8, "稚内": 22.3, "旭川": 26.6, "留萌": 24.9, "札幌": 26.5,
+    "北広島": 25.9, "江別": 26.3, "恵庭": 25.9, "千歳": 25.3, "石狩": 25.8, "当別": 26.1,
+    "深川": 26.4, "滝川": 26.5, "岩見沢": 26.4, "小樽": 25.6, "釧路": 21.5,
+    "帯広": 25.4, "苫小牧": 23.4, "函館": 25.9, "室蘭": 23.7, "北見": 25.4,
+    "網走": 24.1, "紋別": 23.8,
+    "青森": 27.8, "弘前": 28.9, "秋田": 28.5, "盛岡": 28.4, "仙台": 28.2,
+    "山形": 30.6, "福島": 30.8, "郡山": 29.8, "宇都宮": 31.0,
+    "新潟": 30.5, "長野": 31.0, "松本": 30.7, "塩尻": 29.8, "東京": 31.3, "横浜": 31.0, "名古屋": 33.2,
+    "大阪": 33.7, "広島": 32.8, "福岡": 32.5, "那覇": 31.8,
 }
 
 CITY_REGIONS: dict[str, int] = {
@@ -536,7 +542,7 @@ def decode_sash_code(text: str) -> dict[str, Any] | None:
         return None
 
     # Handle architectural window schedule tags like `W-8 16009` or `W-4 096093` before space removal!
-    m_wtag = re.match(r"^(?:(SXF|SXV|SXS|SHP|QHTP?|QXF|QXV|QXS)[^\s]*\s+)?W-?(\d{1,2})[\s/:]+(\d{5,6})$", norm_sp)
+    m_wtag = re.match(r"^(?:(SXF|SXD|SXV|SXS|SXOP|SHTP?|SHKP?|SHF|QHTP?|QXF|QXV|QXS|QXD)[^\s]*\s+)?W-?(\d{1,2})[\s/:]+(\d{5,6})$", norm_sp)
     if m_wtag:
         ser_pfx = m_wtag.group(1) or "SXS"
         dig = m_wtag.group(3)
@@ -616,6 +622,43 @@ def lookup_sash_spec(
     db = _load_ykk_sash_db()
     entries = db.get("entries") or {}
     ser_key = re.sub(r"[^A-Z0-9]", "", str(series).upper()) or "APW430"
+    _SX_TO_QX_MAP = (
+        ("SHTP", "QHTP"),
+        ("SHKP", "QHKP"),
+        ("SXOP", "QXOP"),
+        ("SHT", "QHKP"),
+        ("SHF", "QHF"),
+        ("SHP", "QHTP"),
+        ("SXF", "QXF"),
+        ("SXV", "QXV"),
+        ("SXS", "QXS"),
+        ("SXD", "QXOP"),
+    )
+    if norm.startswith(("SX", "SH")):
+        m_sx = re.match(r"^(SHTP|SHKP|SXOP|SHT|SHF|SHP|SXF|SXV|SXS|SXD)-?(\d{4,6})$", norm)
+        if m_sx:
+            sx_pfx, sx_dig = m_sx.group(1), m_sx.group(2)
+            q_pfx = dict(_SX_TO_QX_MAP).get(sx_pfx)
+            if q_pfx:
+                q_code = f"{q_pfx}-{sx_dig}"
+                apw330_entries = entries.get("APW330") or {}
+                hit_sx = apw330_entries.get(q_code)
+                if hit_sx is None and len(sx_dig) == 6 and sx_dig.endswith("0"):
+                    hit_sx = apw330_entries.get(f"{q_pfx}-{sx_dig[:5]}")
+                if hit_sx:
+                    use_gain = str(solar_type).lower() == "gain"
+                    return {
+                        "code": norm,
+                        "series": "APW330",
+                        "windowType": hit_sx.get("windowType", "サッシ"),
+                        "wMm": hit_sx.get("wMm"),
+                        "hMm": hit_sx.get("hMm"),
+                        "areaM2": hit_sx.get("areaM2"),
+                        "u": float(hit_sx["u"]),
+                        "etaC": float(hit_sx["etaCGain"] if use_gain else hit_sx["etaCShading"]),
+                        "etaH": float(hit_sx["etaHGain"] if use_gain else hit_sx["etaHShading"]),
+                        "source": hit_sx.get("source", "jis_a2102_calibrated"),
+                    }
     search_order = [ser_key] + [s for s in ("APW430", "APW431", "APW330", "APW331") if s != ser_key]
     for sk in search_order:
         hit = (entries.get(sk) or {}).get(norm)
@@ -772,11 +815,29 @@ def parse_jww_insulation_specs(texts: list[dict[str, Any]]) -> dict[str, Any]:
     city: str | None = None
     design_outdoor_temp: float | None = None
     city_inferred = False
-    for it in items:
-        for cname, ctemp in DESIGN_WINTER_TEMPS.items():
-            if cname in it["norm"]:
-                city = cname
-                design_outdoor_temp = ctemp
+    _hq_skip_tokens = ("本社", "支店", "営業所", "建築士事務所", "知事登録", "二級建築士", "一級建築士")
+    _site_prio_tokens = ("申請地", "建築場所", "建設地", "地名地番", "工事場所")
+    site_items = [
+        it for it in items
+        if not any(hq in it["norm"] for hq in _hq_skip_tokens)
+    ]
+    prio_items = [
+        it for it in site_items
+        if any(sp in it["norm"] for sp in _site_prio_tokens)
+    ]
+    # Include immediate next line near site-header tags (e.g. `申請地` above `北海道札幌市...`)
+    for pi in list(prio_items):
+        for o in site_items:
+            if o not in prio_items and o["layer"] == pi["layer"] and abs(o["x"] - pi["x"]) <= 4500.0 and abs(o["y"] - pi["y"]) <= 1500.0:
+                prio_items.append(o)
+    for scan_list in (prio_items, site_items):
+        for it in scan_list:
+            for cname, ctemp in DESIGN_WINTER_TEMPS.items():
+                if cname in it["norm"]:
+                    city = cname
+                    design_outdoor_temp = ctemp
+                    break
+            if city:
                 break
         if city:
             break
@@ -804,12 +865,12 @@ def parse_jww_insulation_specs(texts: list[dict[str, Any]]) -> dict[str, Any]:
         c = it["compact"]
         if _NOISE_INS_RE.search(c):
             continue
-        if "床下放熱器" in c or "UFN-" in c.upper():
+        if "床下放熱器" in c or "UFN-" in c.upper() or "ファンコンベクター" in c or "ファンコン" in c or "FR-5501" in c.upper() or "FR-3601" in c.upper():
             heating_source = "floor_radiator"
             break
         if "床下暖房用AC" in c or "床下エアコン" in c or "床下AC" in c:
             heating_source = heating_source or "floor_ac"
-    rec_heat_temp = 32.0 if heating_source == "floor_radiator" else (26.0 if heating_source == "floor_ac" else None)
+    rec_heat_temp = 30.0 if heating_source in ("floor_radiator", "floor_ac") else None
 
     has_neoma_hint = any("ネオマフォーム" in it["compact"] for it in items)
     poly_floor_hint: str | None = None
@@ -827,6 +888,8 @@ def parse_jww_insulation_specs(texts: list[dict[str, Any]]) -> dict[str, Any]:
     fd_floor_cands: list[tuple[float, str, str]] = []
 
     def _adjacent_texts(it: dict[str, Any], max_dx: float = 40.0, max_dy: float = 12.0) -> str:
+        if abs(it["x"]) > 500.0 or abs(it["y"]) > 500.0:
+            max_dx, max_dy = max_dx * 50.0, max_dy * 30.0
         parts = [
             o["norm"] for o in items
             if o["layer"] == it["layer"] and abs(o["x"] - it["x"]) <= max_dx and abs(o["y"] - it["y"]) <= max_dy
@@ -865,7 +928,7 @@ def parse_jww_insulation_specs(texts: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         if ("フェノールフォーム" in c or "ネオマ" in c or "付加断熱" in c) and not ("基礎" in c or "屋根" in c):
             t_mm = _parse_thickness_mm(n)
-            mat = _detect_mat_token(c) or ("PF1種2号CⅡ" if (has_neoma_hint or "フェノール" in c) else None)
+            mat = ("PF1種2号CⅡ" if (has_neoma_hint and ("27K" in c.upper() or "フェノール" in c or "付加断熱" in c)) else None) or _detect_mat_token(c) or ("PF1種2号CⅡ" if (has_neoma_hint or "フェノール" in c) else None)
             if mat and t_mm:
                 if wall_out_mm is None or t_mm >= wall_out_mm:
                     wall_out_mat, wall_out_mm = mat, t_mm
@@ -1142,13 +1205,27 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     sec_sum = asm.get("sectionSummary") if isinstance(asm, dict) else None
     fnd_asm = asm.get("foundation") if isinstance(asm, dict) else None
 
-    sash_series = str(params.get("sashSeries", "APW430"))
+    sash_series = params.get("sashSeries")
+    if not sash_series:
+        if any(
+            ("APW330" in unicodedata.normalize("NFKC", str(t.get("text") or "")).upper()
+             or "プラマードH" in unicodedata.normalize("NFKC", str(t.get("text") or "")).upper())
+            for t in raw_texts
+        ):
+            sash_series = "APW330"
+        else:
+            sash_series = "APW430"
+    sash_series = str(sash_series)
     solar_type = str(params.get("glassSolarType", "shading"))
     fnd_method_ov = params.get("foundationMethod")
 
     u_spec = dict(params.get("insulation") or {})
     preset_key = str(params.get("insulationPreset") or detected.get("preset_hint") or "").strip().lower()
-    if not preset_key and (params.get("preliminary") or params.get("provisional")) and region in (1, 2):
+    if not preset_key and region in (1, 2) and (
+        params.get("preliminary")
+        or params.get("provisional")
+        or (not detected.get("found") and not jww_u_vals and not direct_u)
+    ):
         preset_key = "hokkaido_grade6"
     preset_cfg = INSULATION_PRESETS.get(preset_key) or {}
     det_spec = detected.get("spec") or {}
@@ -1235,7 +1312,41 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
                 spec = lookup_sash_spec(dec["code"], win_overrides, series=sash_series, solar_type=solar_type)
                 dec["story"] = sid
                 dec["orientation"] = op.get("orientation") or "S"
-                dec["ownerRoomRef"] = op.get("ownerRoomRef")
+                owner_ref = op.get("ownerRoomRef")
+                at_op = op.get("at") or [0.0, 0.0]
+                if not owner_ref and len(at_op) >= 2:
+                    rx_op, ry_op = float(at_op[0]), float(at_op[1])
+                    st_rooms_op = [
+                        rm for rm in (st.get("rooms") or [])
+                        if str(rm.get("zoneKind") or "") != "exterior" and rm.get("bbox") and len(rm["bbox"]) == 4
+                    ]
+                    if st_rooms_op:
+                        def _rm_bb_dist_op(rm_item: dict[str, Any]) -> float:
+                            rb = rm_item["bbox"]
+                            dx_r = max(float(rb[0]) - rx_op, 0.0, rx_op - float(rb[2]))
+                            dy_r = max(float(rb[1]) - ry_op, 0.0, ry_op - float(rb[3]))
+                            return math.hypot(dx_r, dy_r)
+                        near_stair = False
+                        for st_obj in (st.get("stairs") or []):
+                            sb = st_obj.get("bbox") if isinstance(st_obj, dict) else None
+                            if sb and len(sb) == 4:
+                                dx_s = max(float(sb[0]) - rx_op, 0.0, rx_op - float(sb[2]))
+                                dy_s = max(float(sb[1]) - ry_op, 0.0, ry_op - float(sb[3]))
+                                if math.hypot(dx_s, dy_s) <= 1500.0:
+                                    near_stair = True
+                                    break
+                        stair_hall_cands = [
+                            rm for rm in st_rooms_op
+                            if _rm_bb_dist_op(rm) <= 2400.0
+                            and any(k in str(rm.get("name") or "") for k in ("階段", "ホール"))
+                        ] if near_stair else []
+                        if stair_hall_cands:
+                            owner_ref = min(stair_hall_cands, key=_rm_bb_dist_op).get("ref")
+                        else:
+                            near_rm_op = min(st_rooms_op, key=_rm_bb_dist_op)
+                            if _rm_bb_dist_op(near_rm_op) <= 2400.0:
+                                owner_ref = near_rm_op.get("ref")
+                dec["ownerRoomRef"] = owner_ref
                 dec["at"] = op.get("at")
                 dec["matchedGeometry"] = True
                 if spec:
@@ -1259,6 +1370,7 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     multi_story_bbs_by_src: dict[str, list[list[float]]] = {}
     stories_list = (asm.get("stories") or []) if isinstance(asm, dict) else []
     story_cnt_by_src: dict[str, int] = {}
+    story_raw_frames: list[tuple[dict[str, Any], list[float], list[float]]] = []
     for st in stories_list:
         s_src = str(st.get("sourceFile") or "")
         story_cnt_by_src[s_src] = story_cnt_by_src.get(s_src, 0) + 1
@@ -1266,33 +1378,142 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         s_src = str(st.get("sourceFile") or "")
         bb_s = st.get("bbox")
         off_s = ((st.get("registration") or {}).get("offset")) or [0.0, 0.0]
-        if bb_s and len(bb_s) == 4 and story_cnt_by_src.get(s_src, 0) >= 2:
-            # Convert story building bbox back to raw file coordinates
-            multi_story_bbs_by_src.setdefault(s_src, []).append([
-                float(bb_s[0]) - float(off_s[0]) - 2200.0,
-                float(bb_s[1]) - float(off_s[1]) - 2200.0,
-                float(bb_s[2]) - float(off_s[0]) + 2200.0,
-                float(bb_s[3]) - float(off_s[1]) + 2200.0,
-            ])
+        if bb_s and len(bb_s) == 4:
+            raw_bb_s = [
+                float(bb_s[0]) - float(off_s[0]) - 2400.0,
+                float(bb_s[1]) - float(off_s[1]) - 2400.0,
+                float(bb_s[2]) - float(off_s[0]) + 2400.0,
+                float(bb_s[3]) - float(off_s[1]) + 2400.0,
+            ]
+            if st.get("kind") in ("floor", "attic", None):
+                story_raw_frames.append((st, raw_bb_s, [float(off_s[0]), float(off_s[1])]))
+            if story_cnt_by_src.get(s_src, 0) >= 2:
+                multi_story_bbs_by_src.setdefault(s_src, []).append(raw_bb_s)
+
+    _STANDALONE_SERIES = {
+        "SXF", "SXD", "SXS", "SXV", "SXOP", "SHTP", "SHT", "SHKP", "SHF",
+        "QXF", "QXD", "QXS", "QXV", "QXOP", "QHTP", "QHT", "QHKP", "QHF",
+    }
+    standalone_series_pts: list[tuple[str, float, float, str]] = []
+    for t_ser in raw_texts:
+        s_txt = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(t_ser.get("text") or ""))).upper()
+        s_base = s_txt.split("(", 1)[0].split("（", 1)[0].rstrip("-")
+        if s_base in _STANDALONE_SERIES:
+            at_ser = t_ser.get("at") or [0.0, 0.0]
+            standalone_series_pts.append((str(t_ser.get("sourceFile") or ""), float(at_ser[0]), float(at_ser[1]), s_base))
+
+    step1_sashes = list(sashes)
+    extra_step2_win_by_ori: dict[str, float] = {}
 
     for t in raw_texts:
         src = str(t.get("sourceFile") or "")
+        at = t.get("at") or [0.0, 0.0]
+        tx_c, ty_c = float(at[0]), float(at[1])
         if has_on_paper_by_src.get(src) and t.get("onPaper") is False:
-            at_chk = t.get("at") or [0.0, 0.0]
-            tx_c, ty_c = float(at_chk[0]), float(at_chk[1])
             allowed_bbs = multi_story_bbs_by_src.get(src) or []
             if not any(b[0] <= tx_c <= b[2] and b[1] <= ty_c <= b[3] for b in allowed_bbs):
                 continue
         txt = str(t.get("text") or "")
         dec = decode_sash_code(txt)
         if dec:
-            at = t.get("at") or [0.0, 0.0]
-            pos_key = (src, int(round(float(at[0]) / 100.0)), int(round(float(at[1]) / 100.0)), dec["code"])
-            if pos_key in seen_sash_pos or (matched_openings_used and any(s.get("code") == dec["code"] and s.get("matchedGeometry") for s in sashes)):
+            # Override default SXS prefix on `W-n digits` tags using the nearest standalone series token (`SXF`/`SXD`/etc.)
+            txt_nfkc = unicodedata.normalize("NFKC", txt).strip().upper()
+            m_wtag = re.match(r"^W-?\d{1,2}[\s/:]+(\d{5,6})$", txt_nfkc)
+            if m_wtag:
+                dig_w = m_wtag.group(1)
+                near_ser = None
+                best_ser_d = 650.0
+                for s_src_t, sx_t, sy_t, s_tok in standalone_series_pts:
+                    if s_src_t == src:
+                        d_ser = math.hypot(sx_t - tx_c, sy_t - ty_c)
+                        if d_ser <= best_ser_d:
+                            best_ser_d = d_ser
+                            near_ser = s_tok
+                if near_ser:
+                    re_dec = decode_sash_code(f"{near_ser}-{dig_w}")
+                    if re_dec:
+                        re_dec["raw"] = txt.strip()
+                        dec = re_dec
+
+            # Map raw coordinates into matching story frame
+            st_hit = None
+            rx, ry = tx_c, ty_c
+            best_frame_d = 1e12
+            for st_c, rbb_c, off_c in story_raw_frames:
+                if str(st_c.get("sourceFile") or "") != src:
+                    continue
+                if rbb_c[0] <= tx_c <= rbb_c[2] and rbb_c[1] <= ty_c <= rbb_c[3]:
+                    cx_f = 0.5 * (rbb_c[0] + rbb_c[2])
+                    cy_f = 0.5 * (rbb_c[1] + rbb_c[3])
+                    df = math.hypot(tx_c - cx_f, ty_c - cy_f)
+                    if df < best_frame_d:
+                        best_frame_d = df
+                        st_hit = st_c
+                        rx, ry = tx_c + off_c[0], ty_c + off_c[1]
+
+            digits = re.sub(r"\D", "", str(dec.get("code") or ""))
+            # Spatial + digit deduplication against Step 1 matched geometry sashes
+            if st_hit is not None and digits:
+                sid_hit = str(st_hit.get("id") or "1F")
+                dup_step1 = any(
+                    str(s1.get("story") or "") == sid_hit
+                    and re.sub(r"\D", "", str(s1.get("code") or "")) == digits
+                    and s1.get("at")
+                    and len(s1["at"]) >= 2
+                    and math.hypot(float(s1["at"][0]) - rx, float(s1["at"][1]) - ry) <= 2400.0
+                    for s1 in step1_sashes
+                )
+                if dup_step1:
+                    continue
+
+            pos_key = (src, int(round(tx_c / 100.0)), int(round(ty_c / 100.0)), dec["code"])
+            if pos_key in seen_sash_pos or (
+                matched_openings_used
+                and st_hit is None
+                and any(s.get("code") == dec["code"] and s.get("matchedGeometry") for s in sashes)
+            ):
                 continue
             seen_sash_pos.add(pos_key)
             if src:
                 dec["sourceFile"] = src
+
+            # Spatial room & orientation attribution for unmatched exterior window tags
+            if st_hit is not None:
+                sid_hit = str(st_hit.get("id") or "1F")
+                dec["story"] = sid_hit
+                dec["at"] = [round(rx, 1), round(ry, 1)]
+                bb_hit = st_hit.get("bbox")
+                if bb_hit and len(bb_hit) == 4:
+                    bx0, by0, bx1, by1 = [float(v) for v in bb_hit]
+                    edge_cands = [
+                        (abs(ry - by0), (0.0, -1.0)),
+                        (abs(ry - by1), (0.0, 1.0)),
+                        (abs(rx - bx0), (-1.0, 0.0)),
+                        (abs(rx - bx1), (1.0, 0.0)),
+                    ]
+                    out_vx, out_vy = min(edge_cands, key=lambda item: item[0])[1]
+                    n_ang = float(st_hit.get("northAngleDeg") or 90.0)
+                    rot_r = math.radians(90.0 - n_ang)
+                    rvx = out_vx * math.cos(rot_r) - out_vy * math.sin(rot_r)
+                    rvy = out_vx * math.sin(rot_r) + out_vy * math.cos(rot_r)
+                    cw_n = (90.0 - math.degrees(math.atan2(rvy, rvx))) % 360.0
+                    ori_hit = "N" if (cw_n < 45.0 or cw_n >= 315.0) else ("E" if cw_n < 135.0 else ("S" if cw_n < 225.0 else "W"))
+                    dec["orientation"] = ori_hit
+                    extra_step2_win_by_ori[ori_hit] = extra_step2_win_by_ori.get(ori_hit, 0.0) + float(dec.get("area_m2") or 0.0)
+                st_rooms_hit = [
+                    rm for rm in (st_hit.get("rooms") or [])
+                    if str(rm.get("zoneKind") or "") != "exterior" and rm.get("bbox") and len(rm["bbox"]) == 4
+                ]
+                if st_rooms_hit:
+                    def _rm_bb_dist(rm_item: dict[str, Any]) -> float:
+                        rb = rm_item["bbox"]
+                        dx_r = max(float(rb[0]) - rx, 0.0, rx - float(rb[2]))
+                        dy_r = max(float(rb[1]) - ry, 0.0, ry - float(rb[3]))
+                        return math.hypot(dx_r, dy_r)
+                    near_rm = min(st_rooms_hit, key=_rm_bb_dist)
+                    if _rm_bb_dist(near_rm) <= 2200.0:
+                        dec["ownerRoomRef"] = near_rm.get("ref")
+
             spec = lookup_sash_spec(dec["code"], win_overrides, series=sash_series, solar_type=solar_type)
             if spec:
                 dec["u_W_m2K"] = spec["u"]
@@ -1349,7 +1570,40 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
 
     if env and (float(env.get("totalRoofCeilingAreaM2", 0.0)) > 0.0 or float(env.get("totalConditionedFloorAreaM2", 0.0)) > 0.0):
         floor_area_m2 = round(float(env.get("totalConditionedFloorAreaM2", 0.0)), 2)
-        by_ori = env.get("exteriorWallsByOrientation") or {}
+        by_ori = {k: dict(v) for k, v in (env.get("exteriorWallsByOrientation") or {}).items()}
+        reconcile_sashes = (
+            len(sashes) >= 4
+            and not missing_codes
+            and all(str(s.get("orientation") or "") in ("N", "E", "S", "W") for s in sashes)
+        )
+        if reconcile_sashes:
+            sash_area_by_ori: dict[str, float] = {}
+            for s_rec in sashes:
+                ok_s = str(s_rec["orientation"])
+                sash_area_by_ori[ok_s] = sash_area_by_ori.get(ok_s, 0.0) + float(s_rec.get("area_m2") or 0.0)
+            door_m2_env = float(env.get("entranceDoorAreaM2", 0.0))
+            door_ori_env = str(env.get("entranceDoorOrientation") or "S")
+            for ori_k in ("N", "E", "S", "W"):
+                entry_o = by_ori.get(ori_k)
+                if entry_o is None and ori_k not in sash_area_by_ori:
+                    continue
+                if entry_o is None:
+                    entry_o = by_ori.setdefault(ori_k, {"netWallAreaM2": 0.0, "openingAreaM2": 0.0})
+                gross_o = float(
+                    entry_o.get("grossAreaM2")
+                    or (float(entry_o.get("netWallAreaM2", 0.0)) + float(entry_o.get("openingAreaM2", 0.0)))
+                )
+                sash_o = float(sash_area_by_ori.get(ori_k, 0.0))
+                win_plus_door = min(gross_o, sash_o + (door_m2_env if ori_k == door_ori_env else 0.0))
+                entry_o["openingAreaM2"] = round(sash_o, 3)
+                entry_o["netWallAreaM2"] = round(max(0.0, gross_o - win_plus_door), 3)
+        else:
+            for ori_ex, add_a in extra_step2_win_by_ori.items():
+                if add_a <= 0.0:
+                    continue
+                entry_o = by_ori.setdefault(ori_ex, {"netWallAreaM2": 0.0, "openingAreaM2": 0.0})
+                entry_o["openingAreaM2"] = round(float(entry_o.get("openingAreaM2", 0.0)) + add_a, 3)
+                entry_o["netWallAreaM2"] = round(max(0.0, float(entry_o.get("netWallAreaM2", 0.0)) - add_a), 3)
         net_wall_m2 = sum(float(st.get("netWallAreaM2", 0.0)) for st in by_ori.values())
         opening_m2 = sum(float(st.get("openingAreaM2", 0.0)) for st in by_ori.values())
         upper_roof_m2 = float(env.get("upperRoofAreaM2", 0.0))
@@ -1362,25 +1616,83 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
         views = building_ir.get("views") or []
         rooms = [r for v in views for r in ((v.get("elements") or {}).get("rooms") or [])]
         floor_area_m2 = round(sum(float(r.get("area", 0.0)) for r in rooms), 2)
-        ext_len_m = sum(
-            float(w.get("length", 0.0)) / 1000.0
-            for v in views
-            for w in ((v.get("elements") or {}).get("walls") or [])
-            if w.get("exterior") is True
-        )
-        if ext_len_m <= 0 and floor_area_m2 > 0:
-            ext_len_m = 4.0 * math.sqrt(floor_area_m2)
-        ch_m = 2.4
-        gross_w = ext_len_m * ch_m
-        opening_m2 = round(sum(s["area_m2"] for s in sashes) if sashes else min(gross_w * 0.18, floor_area_m2 * 0.15), 2)
-        net_wall_m2 = round(max(gross_w - opening_m2, 0.0), 2)
-        by_ori = {"S": {"netWallAreaM2": net_wall_m2, "openingAreaM2": opening_m2}}
-        upper_roof_m2 = floor_area_m2
-        lower_roof_m2 = 0.0
-        roof_m2 = floor_area_m2
-        overhang_m2 = 0.0
-        foundation_m2 = floor_area_m2
-        vol_m3 = floor_area_m2 * 2.4
+        stories_fb = (asm.get("stories") or []) if isinstance(asm, dict) else []
+        if floor_area_m2 <= 0.0 and stories_fb:
+            st_areas: dict[str, float] = {}
+            gross_w_acc = 0.0
+            vol_acc = 0.0
+            for st_obj in stories_fb:
+                sid_fb = str(st_obj.get("id") or "1F")
+                st_rms = st_obj.get("rooms") or []
+                a_sum = sum(float(r.get("areaM2") or r.get("area") or 0.0) for r in st_rms)
+                bb_st = st_obj.get("bbox")
+                if bb_st and len(bb_st) == 4:
+                    bw_m = max(0.0, float(bb_st[2]) - float(bb_st[0])) / 1000.0
+                    bh_m = max(0.0, float(bb_st[3]) - float(bb_st[1])) / 1000.0
+                    bb_area = bw_m * bh_m
+                    if bb_area >= 16.0:
+                        a_sum = max(a_sum, bb_area * 0.72) if a_sum < bb_area * 0.45 else min(a_sum, bb_area * 1.08)
+                if a_sum <= 0.0:
+                    continue
+                st_areas[sid_fb] = round(a_sum, 2)
+                ch_st_m = float(st_obj.get("ceilingHeightMm") or 2400.0) / 1000.0
+                if bb_st and len(bb_st) == 4:
+                    raw_perim = 2.0 * (max(0.0, float(bb_st[2]) - float(bb_st[0])) + max(0.0, float(bb_st[3]) - float(bb_st[1]))) / 1000.0
+                else:
+                    raw_perim = 4.2 * math.sqrt(a_sum)
+                min_p = 4.0 * math.sqrt(a_sum)
+                perim_st = max(min_p, min(raw_perim, min_p * 1.38))
+                gross_w_acc += perim_st * (ch_st_m + 0.30)
+                vol_acc += a_sum * ch_st_m
+
+            floor_area_m2 = round(sum(st_areas.values()), 2)
+            a_1f = st_areas.get("1F") or (next(iter(st_areas.values())) if st_areas else 0.0)
+            a_2f = st_areas.get("2F", 0.0)
+            foundation_m2 = round(a_1f, 2)
+            upper_roof_m2 = round(a_2f if a_2f > 0.0 else a_1f, 2)
+            lower_roof_m2 = round(max(0.0, a_1f - a_2f), 2) if a_2f > 0.0 else 0.0
+            roof_m2 = round(upper_roof_m2 + lower_roof_m2, 2)
+            overhang_m2 = round(max(0.0, a_2f - a_1f), 2)
+            vol_m3 = round(vol_acc if vol_acc > 0.0 else floor_area_m2 * 2.4, 2)
+            opening_m2 = round(sum(s["area_m2"] for s in sashes) if sashes else min(gross_w_acc * 0.14, floor_area_m2 * 0.15), 2)
+            net_wall_m2 = round(max(gross_w_acc - opening_m2, 0.0), 2)
+            ori_win: dict[str, float] = {"N": 0.0, "E": 0.0, "S": 0.0, "W": 0.0}
+            if sashes:
+                for s in sashes:
+                    o_k = str(s.get("orientation") or "S").upper()
+                    if o_k not in ori_win:
+                        o_k = "S"
+                    ori_win[o_k] += float(s.get("area_m2") or 0.0)
+            else:
+                for o_k, w_sh in (("N", 0.15), ("E", 0.25), ("S", 0.40), ("W", 0.20)):
+                    ori_win[o_k] = opening_m2 * w_sh
+            by_ori = {
+                o_k: {
+                    "netWallAreaM2": round(net_wall_m2 * 0.25, 2),
+                    "openingAreaM2": round(ori_win[o_k], 2),
+                }
+                for o_k in ("N", "E", "S", "W")
+            }
+        else:
+            ext_len_m = sum(
+                float(w.get("length", 0.0)) / 1000.0
+                for v in views
+                for w in ((v.get("elements") or {}).get("walls") or [])
+                if w.get("exterior") is True
+            )
+            if ext_len_m <= 0 and floor_area_m2 > 0:
+                ext_len_m = 4.0 * math.sqrt(floor_area_m2)
+            ch_m = 2.4
+            gross_w = ext_len_m * ch_m
+            opening_m2 = round(sum(s["area_m2"] for s in sashes) if sashes else min(gross_w * 0.18, floor_area_m2 * 0.15), 2)
+            net_wall_m2 = round(max(gross_w - opening_m2, 0.0), 2)
+            by_ori = {"S": {"netWallAreaM2": net_wall_m2, "openingAreaM2": opening_m2}}
+            upper_roof_m2 = floor_area_m2
+            lower_roof_m2 = 0.0
+            roof_m2 = floor_area_m2
+            overhang_m2 = 0.0
+            foundation_m2 = floor_area_m2
+            vol_m3 = floor_area_m2 * 2.4
 
     # Recompute foundation A/B comparison on exact foundation_m2 & perimeter
     # Isoperimetric guard: a rectilinear foundation of area A cannot have outer perimeter < 4*sqrt(A).
@@ -1399,7 +1711,7 @@ def compute_envelope(building_ir: dict[str, Any], params: dict[str, Any] | None 
     # Separate entrance door if detected or provided
     door_area_m2 = float(env.get("entranceDoorAreaM2", 0.0) if env else 0.0)
     door_ori = str(env.get("entranceDoorOrientation", "E") if env else "E")
-    if door_area_m2 > 0:
+    if door_area_m2 > 0 and not reconcile_sashes:
         opening_m2 = max(0.0, opening_m2 - door_area_m2)
 
     envelope_area_m2 = round(net_wall_m2 + opening_m2 + door_area_m2 + roof_m2 + overhang_m2 + foundation_m2, 2)

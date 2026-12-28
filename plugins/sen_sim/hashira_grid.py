@@ -28,6 +28,26 @@ from .physics import RoomZone
 from .placement_advisor import map_text_to_story, story_inner_bbox
 
 
+def nuno_jintsuko_for_span_m(span_m: float) -> tuple[float, list[int]]:
+    """Standard concrete continuous-footing (`布基礎`, t=150mm) jintsuko (`人通口`) schedule:
+    - ~910mm  (1 grid): 600x150 x1                -> 0.60m
+    - ~1820mm (2 grids): 910x150 x1               -> 0.91m
+    - ~2730mm (3 grids): 600x150 x1 + 910x150 x1  -> 1.51m
+    - ~3640mm (4 grids): 910x150 x2               -> 1.82m
+    - >4 grids: multiples of 3640mm (2x910) + remainder (1->600, 2->910, 3->600+910).
+    """
+    n_mod = max(1, int(round(max(float(span_m), 0.45) / 0.91)))
+    q4, rem = divmod(n_mod, 4)
+    boxes: list[int] = [910, 910] * q4
+    if rem == 1:
+        boxes.append(600)
+    elif rem == 2:
+        boxes.append(910)
+    elif rem == 3:
+        boxes.extend([600, 910])
+    return round(sum(boxes) / 1000.0, 2), boxes
+
+
 def _fit_module_phase(samples: list[tuple[float, float]]) -> tuple[float, float, float] | None:
     """Fit dominant Japanese half-module lattice `(M, phase, weighted_med_err)` for M in {455.0, 500.0}."""
     if len(samples) < 3:
@@ -591,13 +611,23 @@ def build_hashira_grid_zoning(
                 x_wall_items.append((0.5 * (axw + bxw), max(2.4, abs(byw - ayw) / 600.0), bool(w_o.get("exterior"))))
             elif abs(ayw - byw) <= 14.0 and abs(bxw - axw) >= 850.0:
                 y_wall_items.append((0.5 * (ayw + byw), max(2.4, abs(bxw - axw) / 600.0), bool(w_o.get("exterior"))))
-    # Add RoomZone virtual split edges as non-exterior module-snapped hints only (never force off-module cuts)
+    # Add RoomZone virtual split edges as non-exterior module-snapped hints (stronger weight on virtualOpenPeers splits like 玄関/ホール)
+    rz_by_ref_all = {r.ref: r for r in all_rooms}
     for rz in all_rooms:
         for sb in (rz.sub_bboxes_mm or [rz.bbox_mm]):
             x_wall_items.append((float(sb[0]) - half_wall, 0.6, False))
             x_wall_items.append((float(sb[2]) + half_wall, 0.6, False))
             y_wall_items.append((float(sb[1]) - half_wall, 0.6, False))
             y_wall_items.append((float(sb[3]) + half_wall, 0.6, False))
+        for p_ref in (getattr(rz, "virtual_open_peers", None) or ()):
+            prz = rz_by_ref_all.get(p_ref)
+            if prz is None or prz.story != rz.story:
+                continue
+            ba, bb_p = rz.bbox_mm, prz.bbox_mm
+            if abs(ba[2] - bb_p[0]) <= 30.0:
+                x_wall_items.append((0.5 * (ba[2] + bb_p[0]), 2.6, False))
+            if abs(ba[3] - bb_p[1]) <= 30.0:
+                y_wall_items.append((0.5 * (ba[3] + bb_p[1]), 2.6, False))
 
     cond_room_bbs_all: list[list[float]] = [
         [float(r.bbox_mm[0]) - 220.0, float(r.bbox_mm[1]) - 220.0, float(r.bbox_mm[2]) + 220.0, float(r.bbox_mm[3]) + 220.0]
@@ -1694,8 +1724,8 @@ def build_hashira_grid_zoning(
     # (never stealing open living-room `リビング階段` located deep inside LDK!)
     stair_bbs_1f_for_hall: list[list[float]] = []
     hall_1f_rz = next(
-        (rz for rz in r1_rooms if any(k in rz.name for k in ("玄関・ホール", "ホール", "廊下", "階段"))),
-        None,
+        (rz for rz in r1_rooms if any(k in rz.name for k in ("ホール", "廊下", "階段"))),
+        next((rz for rz in r1_rooms if "玄関・ホール" in rz.name), None),
     )
     if story_1f and hall_1f_rz is not None:
         r1_env_x0 = min((r.bbox_mm[0] - half_wall for r in r1_rooms), default=env_x0)
@@ -1837,12 +1867,17 @@ def build_hashira_grid_zoning(
                 gy1 = max(p[1] for p in gk_pts) + 700.0
                 genkan_bbs.append([max(float(bb[0]), gx0), max(float(bb[1]), gy0), min(float(bb[2]), gx1), min(float(bb[3]), gy1)])
 
+    genkan_explicit_cells: set[tuple[int, int]] = set()
+    for rz_g in r1_rooms:
+        if rz_g.name == "玄関":
+            genkan_explicit_cells.update(f1_cells_by_ref.get(rz_g.ref, set()))
+
     crawl_pool: set[tuple[int, int]] = set()
     excluded_genkan_cells: set[tuple[int, int]] = set()
     for ix, iy in all_1f_cells:
         cbb = [xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]]
         ca = max(1e-6, (cbb[2] - cbb[0]) * (cbb[3] - cbb[1]) / 1e6)
-        if min(1.0, sum(_bbox_ov_m2(cbb, gb) for gb in genkan_bbs) / ca) >= 0.42:
+        if (ix, iy) in genkan_explicit_cells or min(1.0, sum(_bbox_ov_m2(cbb, gb) for gb in genkan_bbs) / ca) >= 0.42:
             excluded_genkan_cells.add((ix, iy))
         else:
             crawl_pool.add((ix, iy))
@@ -1893,6 +1928,9 @@ def build_hashira_grid_zoning(
         is_ac_pos = (
             "床下エアコン位置" in txt
             or "床下暖房用AC" in up
+            or "床下暖房用エアコン" in txt
+            or "床下暖房エアコン" in txt
+            or "床下暖房AC" in up
             or "床下エアコン" in txt
             or "床下AC" in up
         )
@@ -1923,9 +1961,9 @@ def build_hashira_grid_zoning(
             def _ac_hint_pri(it: dict[str, Any]) -> int:
                 t = str(it.get("text") or "")
                 u = t.upper()
-                if "床下エアコン位置" in t or "床下暖房用AC" in u:
+                if "床下エアコン位置" in t or "床下暖房用AC" in u or "床下暖房用エアコン" in t or "床下暖房エアコン" in t:
                     return 0
-                if "床下エアコン" in t or "床下AC" in u:
+                if "床下エアコン" in t or "床下AC" in u or "床下暖房AC" in u:
                     return 1
                 return 2
             ac_cands.sort(key=_ac_hint_pri)
@@ -1933,6 +1971,21 @@ def build_hashira_grid_zoning(
             ac_anchor = (
                 max(ldk_bb_grid[0] + 455.0, min(ldk_bb_grid[2] - 455.0, ax0)),
                 max(ldk_bb_grid[1] + 455.0, min(ldk_bb_grid[3] - 455.0, ay0)),
+            )
+    if ac_anchor is None:
+        rad_cands = [it for it in (cad_hints.get("radiatorPts") or []) if it.get("story") == "1F" and len(it.get("xy") or []) >= 2]
+        if rad_cands:
+            best_rad = min(
+                rad_cands,
+                key=lambda it: math.hypot(
+                    float(it["xy"][0]) - max(ldk_bb_grid[0] + 455.0, min(ldk_bb_grid[2] - 455.0, float(it["xy"][0]))),
+                    float(it["xy"][1]) - max(ldk_bb_grid[1] + 455.0, min(ldk_bb_grid[3] - 455.0, float(it["xy"][1]))),
+                ),
+            )
+            rx0, ry0 = float(best_rad["xy"][0]), float(best_rad["xy"][1])
+            ac_anchor = (
+                max(ldk_bb_grid[0] + 455.0, min(ldk_bb_grid[2] - 455.0, rx0)),
+                max(ldk_bb_grid[1] + 455.0, min(ldk_bb_grid[3] - 455.0, ry0)),
             )
     if ac_anchor is None:
         ac_anchor = _cells_centroid(ldk_crawl_cells, xs, ys)
@@ -2174,7 +2227,15 @@ def build_hashira_grid_zoning(
             stair_cells_1f.add((ix, iy))
 
     sup_cells: set[tuple[int, int]] = set()
+    has_explicit_return = bool(ret_1f)
+
+    def _pt_dist_to_bb_sup(pt: tuple[float, float], bb: list[float]) -> float:
+        dx_s = max(0.0, float(bb[0]) - pt[0], pt[0] - float(bb[2]))
+        dy_s = max(0.0, float(bb[1]) - pt[1], pt[1] - float(bb[3]))
+        return math.hypot(dx_s, dy_s)
+
     # Generate clean wall-to-wall / edge-flush rectangular candidates for ① 給気室 (ALWAYS >=740mm wide to fit 600角 return grille + FP板!)
+    # UNCONDITIONAL RULE: ① 給気室 MUST sit directly underneath リタンガラリ (`sup_anchor`) — never drift into an adjacent bay just to touch ② 熱源室!
     sup_rect_cands: list[tuple[float, set[tuple[int, int]]]] = []
     # Case A: Narrow corridor (`0.74m <= depth <= 1.95m` -> span full Y depth!)
     if 0.74 <= cs_d_m <= 1.95:
@@ -2190,13 +2251,17 @@ def build_hashira_grid_zoning(
                     continue
                 if not _is_crawl_connected_without(rc):
                     continue
+                rc_bb = _cells_bbox(rc, xs, ys)
+                d_sup_bb = _pt_dist_to_bb_sup(sup_anchor, rc_bb)
+                off_anchor_pen = (25000.0 + d_sup_bb * 30.0) if d_sup_bb > 80.0 else 0.0
                 rcen = _cells_centroid(rc, xs, ys)
                 touches_hs = _shared_boundary_m(rc, comp_hs_orig - rc, xs, ys) > 0.30
                 in_stair = bool(rc & stair_cells_1f)
                 on_end = (ax0 == cs_ix0 or ax1 == cs_ix1)
                 sc = (
-                    math.hypot(rcen[0] - sup_anchor[0], rcen[1] - sup_anchor[1])
-                    + abs(ra - 1.35) * 650.0
+                    off_anchor_pen
+                    + math.hypot(rcen[0] - sup_anchor[0], rcen[1] - sup_anchor[1])
+                    + abs(ra - (0.83 if has_explicit_return else 1.35)) * 650.0
                     - (2200.0 if touches_hs else 0.0)
                     - (1800.0 if in_stair else 0.0)
                     - (800.0 if on_end else 0.0)
@@ -2216,22 +2281,27 @@ def build_hashira_grid_zoning(
                     continue
                 if not _is_crawl_connected_without(rc):
                     continue
+                rc_bb = _cells_bbox(rc, xs, ys)
+                d_sup_bb = _pt_dist_to_bb_sup(sup_anchor, rc_bb)
+                off_anchor_pen = (25000.0 + d_sup_bb * 30.0) if d_sup_bb > 80.0 else 0.0
                 rcen = _cells_centroid(rc, xs, ys)
                 touches_hs = _shared_boundary_m(rc, comp_hs_orig - rc, xs, ys) > 0.30
                 in_stair = bool(rc & stair_cells_1f)
                 on_end = (ay0 == cs_iy0 or ay1 == cs_iy1)
                 sc = (
-                    math.hypot(rcen[0] - sup_anchor[0], rcen[1] - sup_anchor[1])
-                    + abs(ra - 1.35) * 650.0
+                    off_anchor_pen
+                    + math.hypot(rcen[0] - sup_anchor[0], rcen[1] - sup_anchor[1])
+                    + abs(ra - (0.83 if has_explicit_return else 1.35)) * 650.0
                     - (2200.0 if touches_hs else 0.0)
                     - (1800.0 if in_stair else 0.0)
                     - (800.0 if on_end else 0.0)
                 )
                 sup_rect_cands.append((sc, rc))
-    # Case C: Wide bay OR stair-anchored `FP板` box (when `comp_sup` was a <740mm narrow bay or >1.35m from 1F staircase!)
+    # Case C: Wide bay OR stair/return-anchored `FP板` box (always evaluated when Cases A/B do not cover `sup_anchor`!)
+    best_ab_covers_anchor = any(_pt_dist_to_bb_sup(sup_anchor, _cells_bbox(rc, xs, ys)) <= 80.0 for _, rc in sup_rect_cands)
     best_ab_touches_stair = any(bool(rc & stair_cells_1f) for _, rc in sup_rect_cands) if stair_cells_1f else True
-    if not sup_rect_cands or not best_ab_touches_stair:
-        pool_c = crawl_pool if (stair_cells_1f and not best_ab_touches_stair) else comp_sup
+    if not sup_rect_cands or not best_ab_covers_anchor or not best_ab_touches_stair:
+        pool_c = crawl_pool if (has_explicit_return or not best_ab_covers_anchor or (stair_cells_1f and not best_ab_touches_stair)) else comp_sup
         pc_ix0, pc_ix1 = min(c[0] for c in pool_c), max(c[0] for c in pool_c)
         pc_iy0, pc_iy1 = min(c[1] for c in pool_c), max(c[1] for c in pool_c)
         for ax0 in range(pc_ix0, pc_ix1 + 1):
@@ -2247,23 +2317,28 @@ def build_hashira_grid_zoning(
                         rc = _rect_cells(ax0, ax1, ay0, ay1)
                         if not rc.issubset(pool_c):
                             continue
+                        rc_bb = _cells_bbox(rc, xs, ys)
+                        d_sup_bb = _pt_dist_to_bb_sup(sup_anchor, rc_bb)
+                        covers_anchor = d_sup_bb <= 80.0
                         overlaps_stair = bool(rc & stair_cells_1f)
                         in_comp_sup = rc.issubset(comp_sup)
-                        if not in_comp_sup and not overlaps_stair:
+                        if not in_comp_sup and not overlaps_stair and not covers_anchor:
                             continue
                         edges_touched = int(ax0 == cs_ix0) + int(ax1 == cs_ix1) + int(ay0 == cs_iy0) + int(ay1 == cs_iy1)
-                        if edges_touched < 1 and not overlaps_stair:
+                        if edges_touched < 1 and not overlaps_stair and not covers_anchor:
                             continue
                         ra = _cells_area_m2(rc, xs, ys)
                         if not (0.72 <= ra <= 2.15):
                             continue
                         if not _is_crawl_connected_without(rc):
                             continue
+                        off_anchor_pen = (25000.0 + d_sup_bb * 30.0) if d_sup_bb > 80.0 else 0.0
                         rcen = _cells_centroid(rc, xs, ys)
                         touches_hs = _shared_boundary_m(rc, comp_hs_orig - rc, xs, ys) > 0.30
                         sc = (
-                            math.hypot(rcen[0] - sup_anchor[0], rcen[1] - sup_anchor[1])
-                            + abs(ra - 1.15) * 650.0
+                            off_anchor_pen
+                            + math.hypot(rcen[0] - sup_anchor[0], rcen[1] - sup_anchor[1])
+                            + abs(ra - (0.83 if has_explicit_return else 1.15)) * 650.0
                             - (edges_touched * 900.0 if in_comp_sup else 0.0)
                             - (2800.0 if overlaps_stair else 0.0)
                             - (1800.0 if touches_hs else 0.0)
@@ -2386,9 +2461,11 @@ def build_hashira_grid_zoning(
     # 6. Grow COMPACT `② 熱源室` (`7.0 ~ 13.5 m²`, ~15~22% of crawlspace) STRICTLY INSIDE its `布基礎` compartment!
     #    NEVER smash across a concrete `布基礎` wall!
     target_hs_a = max(7.0, min(13.5, tot_crawl_a * 0.20))
-    hs_cands_clean = [i for i, comp in enumerate(clean_comps) if _cells_area_m2(comp, xs, ys) >= 4.5]
-    if not hs_cands_clean:
-        hs_cands_clean = list(range(len(clean_comps)))
+    hs_cands_clean = (
+        [i for i, comp in enumerate(clean_comps) if _cells_area_m2(comp, xs, ys) >= 7.5 and (comp & ldk_cells)]
+        or [i for i, comp in enumerate(clean_comps) if _cells_area_m2(comp, xs, ys) >= 4.5]
+        or list(range(len(clean_comps)))
+    )
     hs_ci = min(
         hs_cands_clean,
         key=lambda i: (
@@ -2418,12 +2495,14 @@ def build_hashira_grid_zoning(
             for ax1 in range(ax0, ch_ix1 + 1):
                 for ay0 in range(ch_iy0, ch_iy1 + 1):
                     for ay1 in range(ay0, ch_iy1 + 1):
-                        # Require spanning full width or full height of hs_pool or touching >= 2 outer edges of hs_pool
-                        edges_h = int(ax0 == ch_ix0) + int(ax1 == ch_ix1) + int(ay0 == ch_iy0) + int(ay1 == ch_iy1)
-                        if edges_h < 2:
-                            continue
                         rc = _rect_cells(ax0, ax1, ay0, ay1)
                         if not rc.issubset(hs_pool):
+                            continue
+                        rc_bb_h = _cells_bbox(rc, xs, ys)
+                        d_ac_bb = _pt_dist_to_bb_sup(ac_anchor, rc_bb_h)
+                        # Allow mid-wall exterior placement (`edges_h >= 1`) whenever `rc` directly wraps the actual `床下AC` (`ac_anchor`)!
+                        edges_h = int(ax0 == ch_ix0) + int(ax1 == ch_ix1) + int(ay0 == ch_iy0) + int(ay1 == ch_iy1)
+                        if edges_h < (1 if d_ac_bb <= 460.0 else 2):
                             continue
                         ra = _cells_area_m2(rc, xs, ys)
                         if not (6.5 <= ra <= 14.2):
@@ -2440,7 +2519,8 @@ def build_hashira_grid_zoning(
                             continue
                         d_ac = _comp_dist_to_pt(rc, ac_anchor)
                         t_sup = 1.0 if _shared_boundary_m(rc, sup_cells, xs, ys) > 0.30 else 0.0
-                        sc = -abs(ra - target_hs_a) * 0.45 - d_ac / 1000.0 * 2.2 - asp * 0.6 + t_sup * 2.0 + edges_h * 0.4
+                        encloses_ac_bonus = 20.0 if d_ac_bb <= 460.0 else (-d_ac_bb / 250.0)
+                        sc = encloses_ac_bonus - abs(ra - target_hs_a) * 0.45 - d_ac / 1000.0 * 2.5 - asp * 0.6 + t_sup * 1.5 + edges_h * 0.3
                         hs_slice_cands.append((sc, rc))
         if hs_slice_cands:
             hs_slice_cands.sort(key=lambda item: -item[0])
@@ -2715,28 +2795,19 @@ def build_hashira_grid_zoning(
         for j in range(i + 1, len(b_nos_warm)):
             u, v = b_nos_warm[i], b_nos_warm[j]
             slen = _shared_boundary_m(crawl_cells_by_no[u], crawl_cells_by_no[v], xs, ys)
-            if slen >= 0.35:
+            if slen >= 0.65:
                 b_shared_edges[(u, v)] = slen
-                # Distinguish solid 布基礎 stem wall (between different fnd zones) vs open span inside same bay
-                crosses_nuno_wall = (
-                    has_real_fnd_comps
-                    and fnd_method in ("nuno", "mixed")
-                    and dom_zid_by_no.get(u, -1) != dom_zid_by_no.get(v, -2)
-                )
-                if crosses_nuno_wall:
-                    # Realistic 布基礎 基礎開口希望部 / 人通口 (0.65 ~ 1.80 m, J=0.7)
-                    op_w = round(min(1.80, max(0.65, slen * 0.50)), 2)
-                    op_r = 0.7
-                else:
-                    # Open span / ベタ基礎 / 地中梁 (85% of shared 柱芯 edge, up to 3.6 m, J=0.8)
-                    op_w = round(min(3.60, max(1.20, slen * 0.85)), 2)
-                    op_r = 0.8
+                # Default: concrete continuous footing (`布基礎`, t=150mm, J=0.7) perforated by standard 人通口 schedule
+                op_w, j_boxes = nuno_jintsuko_for_span_m(slen)
+                op_r = 0.7
                 fnd_openings_spec.append({
                     "from": u,
                     "to": v,
                     "width": op_w,
                     "height": 0.2,
                     "ratio": op_r,
+                    "jintsukoBoxesMm": j_boxes,
+                    "thicknessMm": 150,
                 })
                 adj_b[u].add(v)
                 adj_b[v].add(u)
@@ -2770,7 +2841,7 @@ def build_hashira_grid_zoning(
             )
             kr = (min(bno, peer_r), max(bno, peer_r))
             if kr not in seen_f:
-                fnd_openings_spec.append({"from": bno, "to": peer_r, "width": 0.90, "height": 0.2, "ratio": 0.7, "autoBridged": True})
+                fnd_openings_spec.append({"from": bno, "to": peer_r, "width": 0.91, "height": 0.2, "ratio": 0.7, "jintsukoBoxesMm": [910], "thicknessMm": 150, "autoBridged": True})
                 seen_f.add(kr)
                 adj_b[bno].add(peer_r)
                 adj_b[peer_r].add(bno)

@@ -116,8 +116,6 @@ def _extract_model_and_kw(building_ir: dict[str, Any]) -> tuple[str | None, floa
     cold_region_aux_heat = False
 
     for tv in (building_ir.get("texts") or []):
-        if tv.get("onPaper") is False:
-            continue
         txt = unicodedata.normalize("NFKC", str(tv.get("text") or "")).strip()
         if not txt or len(txt) > 90:
             continue
@@ -265,8 +263,17 @@ def _match_room_for_point(
     cands = [r for r in model_rooms if getattr(r, "story", None) == story_id]
     if not cands:
         return None, None
+    _EXCL_AC_ROOM_KWS = (
+        "トイレ", "WC", "浴室", "UB", "シューズクローク", "SCL", "SIC",
+        "パントリー", "食品庫", "収納", "物入", "押入", "クローゼット",
+    )
+    eligible = [
+        r for r in cands
+        if not any(k in str(getattr(r, "name", "")) or k in str(getattr(r, "name", "")).upper() for k in _EXCL_AC_ROOM_KWS)
+    ]
+    use_cands = eligible or cands
     # 1. Exact polygon containment first (prefer 柱芯 geometry if available)
-    for r in cands:
+    for r in use_cands:
         rg = (room_geom_by_ref or {}).get(r.ref)
         polys = (
             (rg.get("sub_polygons") or ([rg["polygon"]] if rg.get("polygon") else []))
@@ -284,7 +291,7 @@ def _match_room_for_point(
         is_pref = 0 if any(k in str(r.name) for k in ("階段", "ホール", "LDK", "リビング", "ダイニング")) else 1
         return (round(d / 200.0) * 200.0, is_pref)
 
-    best_r = min(cands, key=_rank)
+    best_r = min(use_cands, key=_rank)
     rg_b = (room_geom_by_ref or {}).get(best_r.ref)
     bb_b = rg_b["bbox"] if (rg_b and rg_b.get("bbox")) else list(best_r.bbox_mm)
     return best_r, bb_b

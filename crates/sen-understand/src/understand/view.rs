@@ -225,7 +225,7 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
     let mut score: HashMap<&'static str, f64> = HashMap::new();
     let mut evidence: Vec<String> = Vec::new();
     let mut add = |k: &'static str, w: f64, why: String, ev: &mut Vec<String>| { *score.entry(k).or_default() += w; ev.push(format!("{k}: {why}")); };
-    let (mut rooms, mut areas, mut levels, mut texts, mut lines, mut axis, mut swings, mut diag, mut small_arcs, mut total) = (0, 0, 0, 0usize, 0usize, 0usize, 0, 0usize, 0usize, 0usize);
+    let (mut rooms, mut areas, mut levels, mut sec_dim_words, mut texts, mut lines, mut axis, mut swings, mut diag, mut small_arcs, mut total) = (0, 0, 0, 0usize, 0usize, 0usize, 0usize, 0, 0usize, 0usize, 0usize);
     let (mut fw, mut sw, mut ew): (HashSet<&str>, HashSet<&str>, HashSet<&str>) = Default::default();
     let mut title: Option<(f64, String)> = None;
     let mut seen_titles: HashSet<(&str, &str)> = HashSet::new();
@@ -256,6 +256,7 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
                 if is_room_name(t) { rooms += 1; }
                 if t.contains("m2") || t.contains('㎡') || t.ends_with('帖') || t.ends_with('畳') { areas += 1; }
                 if is_level_text(t) { levels += 1; }
+                if ["階高", "天井高", "床高", "軒先高さ", "建物高さ"].iter().any(|w| t.contains(w)) { sec_dim_words += 1; }
                 for w in FOUNDATION_WORDS { if t.contains(w) { fw.insert(w); } }
                 for w in SITE_WORDS { if t.contains(w) { sw.insert(w); } }
                 for w in ELEVATION_WORDS { if t.contains(w) { ew.insert(w); } }
@@ -286,6 +287,9 @@ fn classify(flat: &Flat, prims: &[usize], scale: f64, hint: Option<&'static str>
         if pattern > 0.25 { add("section", 2.0, format!("{:.0}% hatch / insulation pattern", pattern * 100.0), &mut evidence); }
         else { add("elevation", 1.5, "few hatch patterns".into(), &mut evidence); }
         if rooms >= 1 && swings < 3 { add("section", 1.0, format!("{rooms} room names inside"), &mut evidence); }
+    }
+    if levels >= 2 && swings == 0 && (sec_dim_words >= 2 || rooms >= 2) {
+        add("section", 3.5, format!("section levels ({levels}) + vertical dim labels ({sec_dim_words}) with 0 door swings"), &mut evidence);
     }
     if !ew.is_empty() { add("elevation", 2.0 + ew.len() as f64, format!("facade names {}", ew.len()), &mut evidence); }
     if fw.len() >= 2 { add("foundation", (fw.len() as f64).min(4.0), format!("foundation terms {}", fw.len()), &mut evidence); }
@@ -468,6 +472,13 @@ pub fn views(flat: &Flat, file_name: Option<&str>, group_name: &dyn Fn(u8) -> St
             v.kind = "foundation";
             v.confidence = v.confidence.max(0.92);
             v.evidence.push(format!("foundation: layer group {:X} name \"{}\"", group, group_name(group)));
+        }
+        let gn = group_name(group);
+        let is_elev_or_sec_grp = (gn.contains("立面") || gn.contains("断面") || gn.contains("矩計")) && !gn.contains("平面");
+        if is_elev_or_sec_grp && v.kind == "plan" && !v.title.as_deref().is_some_and(|t| t.contains("平面")) {
+            v.kind = if v.scores.iter().any(|(k, _)| *k == "section") { "section" } else { "elevation" };
+            v.confidence = v.confidence.max(0.85);
+            v.evidence.push(format!("{}: layer group {:X} name \"{}\"", v.kind, group, gn));
         }
         if Some(group) == sheet_group && v.kind == "unknown" && prims.len() < 400 { v.kind = "sheet"; v.confidence = 0.5; v.evidence.push("sheet: 1/1 group, a second page frame or notes beside the paper".into()); }
         let parts = ps.into_iter().map(|p| { let c = classify(flat, &p.prims, scale, None); Part { group: p.group, prims: p.prims, kind: c.kind, confidence: c.confidence } }).collect();

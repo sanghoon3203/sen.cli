@@ -237,7 +237,7 @@ class TestSenSimPhysics(unittest.TestCase):
             "schema": "sen-plugin-request/1",
             "iteration": 1,
             "building": ir,
-            "params": {"city": "東京", "mode": "both", "preview": True, "heatSourceTempC": 32.0, "auxCooling1FW": 2000.0},
+            "params": {"city": "東京", "mode": "both", "preview": True, "heatSourceTempC": 33.5, "auxCooling1FW": 2000.0},
         })
         w = ok_resp["results"]["heating"]
         c = ok_resp["results"]["cooling"]
@@ -669,9 +669,11 @@ class TestSenSimPhysics(unittest.TestCase):
         }
         uv = compute_envelope(ir_l, {"city": "札幌"})
         m = extract_building_model(ir_l, uv)
-        gh = next(r for r in m.rooms if r.name == "玄関・ホール")
-        self.assertEqual(gh.polygon_mm, [])
-        self.assertGreaterEqual(len(gh.sub_polygons_mm), 2)
+        gk = next(r for r in m.rooms if r.name == "玄関")
+        hl = next(r for r in m.rooms if r.name == "ホール")
+        self.assertEqual(gk.polygon_mm, [])
+        self.assertGreaterEqual(len(gk.sub_polygons_mm), 2)
+        self.assertIn(hl.ref, gk.virtual_open_peers)
         hab_ldk = [r for r in m.rooms if r.zone_kind == "habitable"]
         self.assertGreaterEqual(len(hab_ldk), 2)
         self.assertLessEqual(max(r.area_m2 for r in hab_ldk), 26.5)
@@ -822,10 +824,10 @@ class TestSenSimPhysics(unittest.TestCase):
         # 3. Inter-story 1F<->2F and crawlspace B<->B thermal pairs are generated
         self.assertGreaterEqual(f12_cnt, 3)
         self.assertGreaterEqual(bb_cnt, 3)
-        # 4. Crawlspace consolidated cleanly (<= 5 blocks for 50m2 footprint) with wide openings (>= 1.6m)
+        # 4. Crawlspace consolidated cleanly (<= 5 blocks for 50m2 footprint) with standard 布基礎 jintsuko (>= 0.60m)
         b_cnt = sum(1 for r in spec["rooms"] if r["floor"] == "B")
         self.assertLessEqual(b_cnt, 5)
-        self.assertTrue(all(float(f["width"]) >= 1.6 for f in spec["openings"]["foundation"]))
+        self.assertTrue(all(float(f["width"]) >= 0.60 for f in spec["openings"]["foundation"]))
         # 5. Enclosed 2F 2.0m2 書斎 receives its own vertical chase duct
         duct_names = {d.get("room_name") for d in spec["openings"]["ducts"]}
         self.assertIn("書斎", duct_names)

@@ -44,7 +44,7 @@ ROOM_NAME_PATTERNS: list[tuple[str, str]] = [
     ("洗面室", "洗面室"), ("洗面", "洗面室"), ("UB", "浴室"), ("浴室", "浴室"),
     ("UT", "UT"), ("ユーティリティ", "UT"),
     ("トイレ", "WC"), ("WC", "WC"), ("ＷＣ", "WC"),
-    ("玄関", "玄関・ホール"), ("ホール", "ホール"), ("ﾎｰﾙ", "ホール"),
+    ("玄関・ホール", "玄関・ホール"), ("玄関ホール", "玄関・ホール"), ("玄関", "玄関"), ("ホール", "ホール"), ("ﾎｰﾙ", "ホール"),
     ("和室", "和室"), ("洋室A", "洋室A"), ("洋室B", "洋室B"), ("洋室C", "洋室C"),
     ("洋室1", "洋室1"), ("洋室2", "洋室2"), ("洋室3", "洋室3"),
     ("洋室", "洋室"), ("子供部屋", "洋室"),
@@ -2299,7 +2299,7 @@ def extract_block_plot(
     else:
         if cond_p.get("outdoor_temp") is not None:
             outdoor_c = float(cond_p["outdoor_temp"])
-    hs_c = float(params["heatSourceTempC"]) if params.get("heatSourceTempC") is not None else float(cond_p.get("heat_source_temp", 32.0))
+    hs_c = float(params["heatSourceTempC"]) if params.get("heatSourceTempC") is not None else float(cond_p.get("heat_source_temp", 30.0))
     gf = bool(params["grilleFilter"]) if params.get("grilleFilter") is not None else bool(cond_p.get("grille_filter", False))
     ig = dict(cond_p.get("internal_gains") or params.get("internalGains") or auto_gains)
     st_ov = dict(cond_p.get("set_temps") or params.get("setTemps") or {})

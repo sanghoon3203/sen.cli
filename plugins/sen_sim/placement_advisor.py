@@ -415,7 +415,7 @@ def _recommend_underfloor_ac_spots(
     for target_bno, (key, label, xy) in picked_by_bno.items():
         sp_try = copy.deepcopy(base_spec)
         # Move heat source setpoint to `target_bno` by swapping block `2` <-> `target_bno` in set_temps & supply_room_opening
-        hs_temp = float((sp_try.get("conditions") or {}).get("heat_source_temp", 26.0))
+        hs_temp = float((sp_try.get("conditions") or {}).get("heat_source_temp", 30.0))
         if target_bno == 2:
             cond_ov: dict[str, Any] | None = None
         else:
@@ -491,6 +491,89 @@ def _recommend_underfloor_ac_spots(
     }
 
 
+def _pt_in_poly_2d(px: float, py: float, poly: list[list[float]]) -> bool:
+    inside = False
+    n = len(poly)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(poly[i][0]), float(poly[i][1])
+        xj, yj = float(poly[j][0]), float(poly[j][1])
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _suggest_room_wall_ac_xy(
+    ac_rm: RoomZone,
+    story_rooms: list[RoomZone],
+    prefer_blow_dir: str | None = None,
+) -> tuple[list[float], str, str]:
+    """Pick an exterior-wall mounting point strictly inside `ac_rm.polygon_mm` (L-polygon safe)."""
+    bb = ac_rm.bbox_mm
+    polys = list(ac_rm.sub_polygons_mm) if ac_rm.sub_polygons_mm else [
+        ac_rm.polygon_mm if len(ac_rm.polygon_mm) >= 3 else [
+            [bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]],
+        ]
+    ]
+    pref_b = (prefer_blow_dir or "").strip().upper()
+
+    def _in_this_room(qx: float, qy: float) -> bool:
+        return any(_pt_in_poly_2d(qx, qy, pl) for pl in polys if len(pl) >= 3)
+
+    def _in_any_story_room(qx: float, qy: float) -> bool:
+        for sr in story_rooms:
+            sbb = sr.bbox_mm
+            if not (sbb[0] - 5.0 <= qx <= sbb[2] + 5.0 and sbb[1] - 5.0 <= qy <= sbb[3] + 5.0):
+                continue
+            spolys = list(sr.sub_polygons_mm) if sr.sub_polygons_mm else ([sr.polygon_mm] if len(sr.polygon_mm) >= 3 else [])
+            if spolys:
+                if any(_pt_in_poly_2d(qx, qy, pl) for pl in spolys if len(pl) >= 3):
+                    return True
+            else:
+                return True
+        return False
+
+    best: tuple[float, list[float], str, str] | None = None
+    for pl in polys:
+        m = len(pl)
+        if m < 3:
+            continue
+        for i in range(m):
+            ax, ay = float(pl[i][0]), float(pl[i][1])
+            bx, by = float(pl[(i + 1) % m][0]), float(pl[(i + 1) % m][1])
+            slen = math.hypot(bx - ax, by - ay)
+            if slen < 700.0:
+                continue
+            ux, uy = (bx - ax) / slen, (by - ay) / slen
+            mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+            inward: tuple[float, float] | None = None
+            for nx, ny in ((-uy, ux), (uy, -ux)):
+                if _in_this_room(mx + 180.0 * nx, my + 180.0 * ny):
+                    inward = (nx, ny)
+                    break
+            if inward is None:
+                continue
+            inx, iny = inward
+            if abs(inx) >= abs(iny):
+                b_dir = "E" if inx > 0 else "W"
+                w_side = "W" if inx > 0 else "E"
+            else:
+                b_dir = "N" if iny > 0 else "S"
+                w_side = "S" if iny > 0 else "N"
+            is_ext = not _in_any_story_room(mx - 120.0 * inx, my - 120.0 * iny)
+            sc = (1000.0 if is_ext else 0.0) + (500.0 if pref_b and pref_b == b_dir else 0.0) + min(slen, 4000.0) * 0.05
+            pt_in = [round(mx + 180.0 * inx, 1), round(my + 180.0 * iny, 1)]
+            if best is None or sc > best[0]:
+                best = (sc, pt_in, w_side, b_dir)
+
+    if best is not None:
+        return best[1], best[2], best[3]
+    return [round(float(ac_rm.centroid_mm[0]), 1), round(float(ac_rm.centroid_mm[1]), 1)], "N", "S"
+
+
 def _recommend_cooling_ac_spots(
     model: BuildingModel,
     upper_ac_audit: dict[str, Any],
@@ -536,11 +619,18 @@ def _recommend_cooling_ac_spots(
         max_2f = max((float(r["macroTempC"]) for r in hab_rs if r["story"] != "1F"), default=ldk_t)
         hot_cnt = sum(1 for r in hab_rs if float(r["macroTempC"]) > 27.3)
         score = round(max(0.0, min(100.0, 92.0 - max(0.0, max_2f - 26.2) * 11.0 - max(0.0, ldk_t - 26.5) * 8.0 - hot_cnt * 7.0 - (14.0 if closed_flag else 0.0))), 1)
-        bb = ac_rm.bbox_mm
-        xy_suggest = det_main.get("unitXy") if (det_main.get("roomRef") == ac_rm.ref and det_main.get("unitXy")) else [
-            round((bb[0] + bb[2]) * 0.5, 1),
-            round(bb[3] - 180.0, 1),
-        ]
+        story_rms = r2_rooms if ac_rm.story != "1F" else r1_rooms
+        pref_bdir = str(cool_params.get("coolingMainBlowDir") or "")
+        auto_xy, w_side, b_dir = _suggest_room_wall_ac_xy(ac_rm, story_rms, pref_bdir)
+        if cool_params.get("coolingMainAt") and cool_params.get("coolingMainRoomRef") == ac_rm.ref:
+            xy_suggest = [round(float(cool_params["coolingMainAt"][0]), 1), round(float(cool_params["coolingMainAt"][1]), 1)]
+            if pref_bdir in ("E", "W", "N", "S"):
+                b_dir = pref_bdir
+                w_side = {"E": "W", "W": "E", "N": "S", "S": "N"}[b_dir]
+        elif det_main.get("roomRef") == ac_rm.ref and det_main.get("unitXy"):
+            xy_suggest = det_main.get("unitXy")
+        else:
+            xy_suggest = auto_xy
         evaluated.append({
             "key": key,
             "label": label,
@@ -548,6 +638,8 @@ def _recommend_cooling_ac_spots(
             "roomRef": ac_rm.ref,
             "roomName": ac_rm.name,
             "xy": xy_suggest,
+            "wallSide": w_side,
+            "blowDir": b_dir,
             "closedRoom": closed_flag,
             "singleAc1FLdkC": round(ldk_t, 2),
             "singleAc2FMaxC": round(max_2f, 2),

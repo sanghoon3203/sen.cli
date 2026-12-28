@@ -348,7 +348,7 @@ pub fn extract_cad_backdrop(bytes: &[u8], file_name: Option<&str>) -> R<Value> {
 /// Extract compact visible geometry primitives in paper mm (within the active sheet window)
 /// so pure-Python analysis plugins can run planar-graph face extraction, grille detection,
 /// and concrete wall-gap measurement directly on native Rust-decoded CAD geometry.
-fn extract_plan_primitives(doc: &sen_codec::Doc, flat: &understand::prim::Flat) -> Value {
+fn extract_plan_primitives(doc: &sen_codec::Doc, flat: &understand::prim::Flat, model: &understand::Model) -> Value {
     let pbox = flat
         .paper
         .map(|(_, b)| b)
@@ -359,8 +359,19 @@ fn extract_plan_primitives(doc: &sen_codec::Doc, flat: &understand::prim::Flat) 
         (pbox[2] + 65.0).max(275.0),
         (pbox[3] + 72.0).max(220.0),
     ];
+    let mut frames: Vec<[f64; 4]> = vec![win];
+    for v in &model.views {
+        if matches!(v.kind, "plan" | "foundation") && v.scale >= 10.0 && v.prims.len() >= 100 {
+            frames.push([
+                v.bbox[0] / v.scale - 18.0,
+                v.bbox[1] / v.scale - 18.0,
+                v.bbox[2] / v.scale + 18.0,
+                v.bbox[3] / v.scale + 18.0,
+            ]);
+        }
+    }
     let in_win = |x: f64, y: f64| -> bool {
-        x >= win[0] && x <= win[2] && y >= win[1] && y <= win[3]
+        frames.iter().any(|f| x >= f[0] && x <= f[2] && y >= f[1] && y <= f[3])
     };
 
     let mut layer_map: std::collections::HashMap<(u8, u8), usize> = std::collections::HashMap::new();
@@ -645,7 +656,7 @@ pub fn build_building_ir_with_extras(
         }
     };
 
-    let plan_primitives = extract_plan_primitives(&doc, &primary_model.flat);
+    let plan_primitives = extract_plan_primitives(&doc, &primary_model.flat, &primary_model);
 
     let mut texts: Vec<Value> = Vec::new();
     collect_doc_texts(&doc, primary_model.flat.paper, file_name, &mut texts);

@@ -576,10 +576,38 @@ pub fn analyze_foundation(
         suggested_jintsuko,
     };
 
+    let ortho_wall_count = plan_res
+        .walls
+        .iter()
+        .filter(|w| {
+            let len = dist(w.a, w.b);
+            len >= 250.0 && ((w.b[0] - w.a[0]).abs() <= 20.0 || (w.b[1] - w.a[1]).abs() <= 20.0)
+        })
+        .count();
+    let total_long_walls = plan_res.walls.iter().filter(|w| dist(w.a, w.b) >= 250.0).count();
+    let mostly_ortho = total_long_walls > 0 && ortho_wall_count * 10 > total_long_walls * 6;
+
     let footing_walls: Vec<FootingWall> = plan_res
         .walls
         .iter()
-        .filter(|w| dist(w.a, w.b) >= 250.0)
+        .filter(|w| {
+            let len = dist(w.a, w.b);
+            if len < 250.0 {
+                return false;
+            }
+            let on_hatch = w
+                .faces
+                .first()
+                .and_then(|&fi| flat.prims.get(fi))
+                .is_some_and(|p| role_of(p.group, p.layer) == "hatch");
+            if on_hatch {
+                return false;
+            }
+            let dx = (w.b[0] - w.a[0]).abs();
+            let dy = (w.b[1] - w.a[1]).abs();
+            let is_diag45 = mostly_ortho && dx > 20.0 && dy > 20.0 && (dx - dy).abs() <= 0.15 * len;
+            !is_diag45
+        })
         .map(|w| {
             let layer_id = w
                 .faces

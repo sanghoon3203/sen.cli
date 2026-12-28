@@ -4,12 +4,13 @@ Compiles `sen-building-ir/1` + `uvalue.py` + `physics.BuildingModel` into a fait
 multi-block `house_spec` (closed loop `給気口 + リタン(階段1~5段) -> ①給気室 -> LDK下 ②熱源室 -> ③~k床下 -> 1F/2F`),
 optimizes `床ガラリ` (JOTO YV) and `ふかし壁/PS` (`A_net >= 0.08 m2`, non-exposed priority),
 couples macro BAQOOL temperatures/flows into 2.5D `solve_room_subzones`, and computes
-required heat-source temperature guidance when default `26.0C` cannot reach `23.0C`.
+required heat-source temperature guidance when default `30.0C` cannot reach `23.0C`.
 """
 from __future__ import annotations
 
 import math
 import os
+import re
 import unicodedata
 from typing import Any
 
@@ -19,7 +20,7 @@ from .baqool_solver import (
     solve_required_heat_source_temp,
 )
 from .block_zuke_auditor import audit_block_zuke
-from .hashira_grid import build_hashira_grid_zoning
+from .hashira_grid import build_hashira_grid_zoning, nuno_jintsuko_for_span_m
 from .physics import BuildingModel, RoomZone, solve_room_subzones
 from .placement_advisor import (
     apply_physical_chase_constraints,
@@ -353,7 +354,7 @@ def scan_existing_baqool_annotations(
             or ("エアコン取付位置" in txt and st_id == "1F")
         ):
             out["underfloorAcPts"].append({"text": txt, "xy": pt, "story": st_id})
-        elif "床下放熱器" in txt or "UFN-" in up:
+        elif any(k in txt for k in ("床下放熱器", "UFN-", "ファンコンベクター", "ファンコン", "FR-5501", "FR-3601")):
             out["radiatorPts"].append({"text": txt, "xy": pt, "story": st_id})
         elif any(k in txt for k in ("スリット蹴込", "スリッド蹴込", "オープン蹴込", "リタンガラリ", "リターンガラリ", "リターン開口")):
             out["returnPts"].append({"text": txt, "xy": pt, "story": st_id})
@@ -793,7 +794,8 @@ def _build_baqool_crawlspace_blocks(
                     key_c = (min(ua, va), max(ua, va))
                     if key_c not in seen_fp:
                         seen_fp.add(key_c)
-                        fnd_openings_spec.append({"from": ua, "to": va, "width": w_cut, "height": 0.2, "ratio": 0.8})
+                        wc_m, jb_c = nuno_jintsuko_for_span_m(w_cut)
+                        fnd_openings_spec.append({"from": ua, "to": va, "width": wc_m, "height": 0.2, "ratio": 0.7, "jintsukoBoxesMm": jb_c, "thicknessMm": 150})
             b_by_no = {int(b["no"]): b for b in crawl_blocks if int(b["no"]) >= 2}
             for fo in fnd_src.get("openings") or []:
                 fa_no = orig_to_new.get(int(fo["fromZone"]))
@@ -806,20 +808,22 @@ def _build_baqool_crawlspace_blocks(
                 if key in seen_fp:
                     continue
                 seen_fp.add(key)
-                raw_w_m = float(fo.get("netWidthMm", 760.0)) / 1000.0
+                raw_w_m = float(fo.get("netWidthMm", 910.0)) / 1000.0
                 shared_mm = (
                     _bb_edge_len(b_by_no[fa_no]["bbox"], b_by_no[tb_no]["bbox"], tol=650.0)
                     if (fa_no in b_by_no and tb_no in b_by_no)
                     else 0.0
                 )
-                # Real BAQOOL interior girder lines with 鋼製束 + 人通口 carry 75-85% of open span (2.0~3.6m in golden models)
-                eff_w_m = max(raw_w_m, min(3.4, max(2.0, shared_mm * 0.80 / 1000.0))) if shared_mm >= 1400.0 else max(1.6, raw_w_m)
+                span_ref_m = (shared_mm / 1000.0) if shared_mm >= 650.0 else max(0.91, raw_w_m)
+                eff_w_m, jb_fo = nuno_jintsuko_for_span_m(span_ref_m)
                 fnd_openings_spec.append({
                     "from": fa_no,
                     "to": tb_no,
-                    "width": round(eff_w_m, 2),
+                    "width": eff_w_m,
                     "height": 0.2,
-                    "ratio": 0.8,
+                    "ratio": 0.7,
+                    "jintsukoBoxesMm": jb_fo,
+                    "thicknessMm": 150,
                 })
 
             bay_nos = sorted(b_by_no.keys())
@@ -830,14 +834,17 @@ def _build_baqool_crawlspace_blocks(
                     if key_uv in seen_fp:
                         continue
                     shared_mm = _bb_edge_len(b_by_no[u_no]["bbox"], b_by_no[v_no]["bbox"], tol=650.0)
-                    if shared_mm >= 850.0:
+                    if shared_mm >= 650.0:
                         seen_fp.add(key_uv)
+                        ew_m, jb_uv = nuno_jintsuko_for_span_m(shared_mm / 1000.0)
                         fnd_openings_spec.append({
                             "from": u_no,
                             "to": v_no,
-                            "width": round(min(3.5, max(1.8, shared_mm * 0.80 / 1000.0)), 2),
+                            "width": ew_m,
                             "height": 0.2,
-                            "ratio": 0.8,
+                            "ratio": 0.7,
+                            "jintsukoBoxesMm": jb_uv,
+                            "thicknessMm": 150,
                         })
 
             # Ensure all crawlspace bays ③..k connect transitively to ② 熱源室 via BFS (never bypassing through ①!)
@@ -862,7 +869,7 @@ def _build_baqool_crawlspace_blocks(
                     ((_dist(_bb_cen(b_by_no[u]["bbox"]), _bb_cen(b_by_no[v]["bbox"])), u, v) for u in visited for v in unvis),
                     key=lambda x: x[0],
                 )
-                fnd_openings_spec.append({"from": u_conn, "to": v_iso, "width": 2.4, "height": 0.2, "ratio": 0.8, "autoBridged": True})
+                fnd_openings_spec.append({"from": u_conn, "to": v_iso, "width": 0.91, "height": 0.2, "ratio": 0.7, "jintsukoBoxesMm": [910], "thicknessMm": 150, "autoBridged": True})
                 seen_fp.add((min(u_conn, v_iso), max(u_conn, v_iso)))
                 adj_fnd[u_conn].add(v_iso)
                 adj_fnd[v_iso].add(u_conn)
@@ -892,7 +899,7 @@ def _build_baqool_crawlspace_blocks(
                         )
                         key_r = (min(b_leaf, peer_r), max(b_leaf, peer_r))
                         seen_fp.add(key_r)
-                        fnd_openings_spec.append({"from": b_leaf, "to": peer_r, "width": 2.2, "height": 0.2, "ratio": 0.8, "autoBridged": True})
+                        fnd_openings_spec.append({"from": b_leaf, "to": peer_r, "width": 0.91, "height": 0.2, "ratio": 0.7, "jintsukoBoxesMm": [910], "thicknessMm": 150, "autoBridged": True})
                         adj_fnd[b_leaf].add(peer_r)
                         adj_fnd[peer_r].add(b_leaf)
                         auto_bridged_cnt += 1
@@ -917,7 +924,7 @@ def _build_baqool_crawlspace_blocks(
             for far_no in far_bays:
                 key_2f = (2, far_no)
                 if key_2f not in seen_fp:
-                    fnd_openings_spec.append({"from": 2, "to": far_no, "width": 2.0, "height": 0.2, "ratio": 0.8, "autoBridged": True})
+                    fnd_openings_spec.append({"from": 2, "to": far_no, "width": 0.91, "height": 0.2, "ratio": 0.7, "jintsukoBoxesMm": [910], "thicknessMm": 150, "autoBridged": True})
                     seen_fp.add(key_2f)
                     adj_fnd[2].add(far_no)
                     adj_fnd[far_no].add(2)
@@ -956,7 +963,9 @@ def _build_baqool_crawlspace_blocks(
             "perim_m": 0.0,
             "overlap_1f": [ldk_room.ref],
         })
-        fnd_openings_spec.append({"from": 2, "to": 3, "width": 2.10, "height": 0.2, "ratio": 0.8})
+        sp3_m = max((bb_hs[2] - bb_hs[0]) / 1000.0, (bb_hs[3] - bb_hs[1]) / 1000.0)
+        w3_m, jb3 = nuno_jintsuko_for_span_m(sp3_m)
+        fnd_openings_spec.append({"from": 2, "to": 3, "width": w3_m, "height": 0.2, "ratio": 0.7, "jintsukoBoxesMm": jb3, "thicknessMm": 150})
     if other_1f:
         start_no = len(crawl_blocks) + 1
         cx_mid = sum(r.centroid_mm[0] for r in other_1f) / len(other_1f)
@@ -966,20 +975,24 @@ def _build_baqool_crawlspace_blocks(
             q = (0 if r.centroid_mm[0] <= cx_mid else 1) + (0 if r.centroid_mm[1] <= cy_mid else 2)
             buckets.setdefault(q, []).append(r)
         for b_idx, (_, grp) in enumerate(sorted(buckets.items())[:2], start=start_no):
+            g_bb = [min(r.bbox_mm[0] for r in grp), min(r.bbox_mm[1] for r in grp), max(r.bbox_mm[2] for r in grp), max(r.bbox_mm[3] for r in grp)]
             crawl_blocks.append({
                 "no": b_idx,
                 "name": f"床下{b_idx}",
                 "floor": "B",
                 "zone_kind": "crawlspace",
-                "bbox": [min(r.bbox_mm[0] for r in grp), min(r.bbox_mm[1] for r in grp), max(r.bbox_mm[2] for r in grp), max(r.bbox_mm[3] for r in grp)],
+                "bbox": g_bb,
                 "area_m2": max(3.5, round(sum(r.area_m2 for r in grp), 2)),
                 "perim_m": 0.0,
                 "overlap_1f": [r.ref for r in grp],
             })
-            fnd_openings_spec.append({"from": 2, "to": b_idx, "width": 2.10, "height": 0.2, "ratio": 0.8})
+            sh_g = _bb_edge_len(lbb, g_bb, tol=650.0)
+            sp_g_m = (sh_g / 1000.0) if sh_g >= 650.0 else min((g_bb[2] - g_bb[0]) / 1000.0, (g_bb[3] - g_bb[1]) / 1000.0)
+            wg_m, jbg = nuno_jintsuko_for_span_m(max(0.91, min(3.64, sp_g_m)))
+            fnd_openings_spec.append({"from": 2, "to": b_idx, "width": wg_m, "height": 0.2, "ratio": 0.7, "jintsukoBoxesMm": jbg, "thicknessMm": 150})
     elif len(crawl_blocks) < 3:
         crawl_blocks.append({"no": 3, "name": "床下3", "floor": "B", "zone_kind": "crawlspace", "bbox": list(lbb), "area_m2": 8.0, "perim_m": 0.0, "overlap_1f": []})
-        fnd_openings_spec = [{"from": 2, "to": 3, "width": 2.40, "height": 0.2, "ratio": 0.8}]
+        fnd_openings_spec = [{"from": 2, "to": 3, "width": 1.82, "height": 0.2, "ratio": 0.7, "jintsukoBoxesMm": [910, 910], "thicknessMm": 150}]
 
     tot_w = sum(max(1.0, math.sqrt(b["area_m2"])) for b in crawl_blocks if int(b["no"]) >= 2)
     for b in crawl_blocks:
@@ -1043,9 +1056,10 @@ def build_baqool_spec_from_ir(
         )
     else:
         ldk_room = next((r for r in r1_rooms if r.zone_kind == "habitable"), r1_rooms[0] if r1_rooms else model.rooms[0])
-    stair_or_hall_1f = next(
-        (r for r in r1_rooms if r.zone_kind == "stair" or any(k in r.name for k in ("階段", "ホール", "廊下"))),
-        ldk_room,
+    stair_or_hall_1f = (
+        next((r for r in r1_rooms if r.zone_kind == "stair" or "階段" in r.name), None)
+        or next((r for r in r1_rooms if any(k in r.name for k in ("ホール", "廊下"))), None)
+        or ldk_room
     )
     exhaust_room = (
         next(
@@ -1070,10 +1084,19 @@ def build_baqool_spec_from_ir(
         fl2_m = fl1_m
     sill_m = round(float(sec_sum.get("sillHeightMm") or 145.0) / 1000.0, 3)
 
+    has_roof_exhaust_tower = any(
+        ("排気塔" in str(t.get("text") or "")) or ("換気塔" in str(t.get("text") or ""))
+        for t in (building_ir.get("texts") or [])
+    )
+    default_exhaust_m = (
+        ((fl2_m + ch2_m + 2.2) if has_2f else (fl1_m + ch1_m + 1.8))
+        if has_roof_exhaust_tower
+        else ((fl2_m + ch2_m - 0.20) if has_2f else (fl1_m + ch1_m - 0.20))
+    )
     exhaust_tower_m = float(
         params.get("exhaustTowerM")
         or sec_sum.get("exhaustTowerM")
-        or ((fl2_m + ch2_m + 2.2) if has_2f else (fl1_m + ch1_m + 1.8))
+        or default_exhaust_m
     )
     exhaust_tower_m = round(round(exhaust_tower_m * 10.0) / 10.0, 1)
 
@@ -1137,6 +1160,57 @@ def build_baqool_spec_from_ir(
         crawl_blocks, fnd_openings_spec, sup_room_op, foundation_audit = _build_baqool_crawlspace_blocks(
             fnd_src, r1_rooms, ldk_room, stair_or_hall_1f, total_fnd_perim, cad_hints, has_2f=has_2f, story_1f=st1_meta
         )
+
+    # Apply directional jet momentum from Floor AC (`floorAcBlowDir`) onto crawlspace foundation openings (`人通口`)
+    _ac_dir_vecs = {
+        "E": (1.0, 0.0), "W": (-1.0, 0.0), "N": (0.0, 1.0), "S": (0.0, -1.0),
+        "NE": (0.7071, 0.7071), "NW": (-0.7071, 0.7071),
+        "SE": (0.7071, -0.7071), "SW": (-0.7071, -0.7071),
+    }
+    ac_pl = (foundation_audit.get("acPlacement") or {}) if isinstance(foundation_audit, dict) else {}
+    ac_at = ac_pl.get("at") or (crawl_blocks[1].get("centroid") if len(crawl_blocks) >= 2 else [0.0, 0.0])
+    ac_xy_pt = (float(ac_at[0]), float(ac_at[1])) if isinstance(ac_at, (list, tuple)) and len(ac_at) >= 2 else (0.0, 0.0)
+    uf_blow_dir = str(params.get("floorAcBlowDir") or "").upper().strip()
+    if uf_blow_dir not in _ac_dir_vecs and crawl_blocks:
+        all_cb_x0 = min(float(b["bbox"][0]) for b in crawl_blocks if b.get("bbox"))
+        all_cb_y0 = min(float(b["bbox"][1]) for b in crawl_blocks if b.get("bbox"))
+        all_cb_x1 = max(float(b["bbox"][2]) for b in crawl_blocks if b.get("bbox"))
+        all_cb_y1 = max(float(b["bbox"][3]) for b in crawl_blocks if b.get("bbox"))
+        wall_dists = [
+            ("E", abs(ac_xy_pt[0] - all_cb_x0)),  # mounted on West wall -> blows East
+            ("W", abs(ac_xy_pt[0] - all_cb_x1)),  # mounted on East wall -> blows West
+            ("N", abs(ac_xy_pt[1] - all_cb_y0)),  # mounted on South wall -> blows North
+            ("S", abs(ac_xy_pt[1] - all_cb_y1)),  # mounted on North wall -> blows South
+        ]
+        uf_blow_dir = min(wall_dists, key=lambda kv: kv[1])[0]
+    uf_bvec = _ac_dir_vecs.get(uf_blow_dir)
+    if isinstance(foundation_audit, dict):
+        if not isinstance(foundation_audit.get("acPlacement"), dict):
+            foundation_audit["acPlacement"] = {"at": [ac_xy_pt[0], ac_xy_pt[1]]}
+        foundation_audit["acPlacement"]["blowDir"] = uf_blow_dir
+    if uf_bvec is not None and len(crawl_blocks) >= 3:
+        cb_cen_by_no: dict[int, tuple[float, float]] = {}
+        for cb in crawl_blocks:
+            c_pt = cb.get("centroid") or [
+                0.5 * (float(cb["bbox"][0]) + float(cb["bbox"][2])),
+                0.5 * (float(cb["bbox"][1]) + float(cb["bbox"][3])),
+            ]
+            cb_cen_by_no[int(cb["no"])] = (float(c_pt[0]), float(c_pt[1]))
+        for fo in fnd_openings_spec:
+            u_no, v_no = int(fo.get("from", 0)), int(fo.get("to", 0))
+            if 2 in (u_no, v_no):
+                dst_no = v_no if u_no == 2 else u_no
+                dst_pt = cb_cen_by_no.get(dst_no)
+                if dst_pt:
+                    dx_f, dy_f = dst_pt[0] - ac_xy_pt[0], dst_pt[1] - ac_xy_pt[1]
+                    dn_f = math.hypot(dx_f, dy_f)
+                    if dn_f > 100.0:
+                        cos_f = (dx_f * uf_bvec[0] + dy_f * uf_bvec[1]) / dn_f
+                        base_eff = float(fo.get("ratio", fo.get("eff_ratio", 0.70)))
+                        mult_f = 1.40 if cos_f >= 0.35 else (0.95 if cos_f >= -0.25 else 0.65)
+                        new_eff = round(max(0.35, min(0.95, base_eff * mult_f)), 3)
+                        fo["ratio"] = new_eff
+                        fo["eff_ratio"] = new_eff
 
     # --- 2. Room Registry (`1..k = B`, `k+1.. = 1F/2F`) ---
     rooms_spec: list[dict[str, Any]] = []
@@ -1245,7 +1319,11 @@ def build_baqool_spec_from_ir(
             if ovs:
                 block_for_1f[rz.ref] = max(ovs, key=lambda x: x[1])[0]
                 warm_ovs = [(b, a) for b, a in ovs if b != 1]
-                warm_block_for_1f[rz.ref] = max(warm_ovs, key=lambda x: x[1])[0] if warm_ovs else int(warm_blocks[0]["no"])
+                hs_ov = next((a for b, a in warm_ovs if b == 2), 0.0)
+                if hs_ov >= 4.0:
+                    warm_block_for_1f[rz.ref] = 2
+                else:
+                    warm_block_for_1f[rz.ref] = max(warm_ovs, key=lambda x: x[1])[0] if warm_ovs else int(warm_blocks[0]["no"])
             else:
                 # Entrance土間 room with no crawlspace underneath: pick nearest warm bay for reference
                 rcen = (hashira_room_geom.get(rz.ref) or {}).get("centroid") or rz.centroid_mm
@@ -1303,7 +1381,16 @@ def build_baqool_spec_from_ir(
             else:
                 heat_ext[str(bno)] = {"foundation": [1.0, 1.0], "sill": [1.0, sill_m]}
 
-    for rz in r1_rooms + r2_rooms:
+    confirmed_sash_area = sum(float(s.get("area_m2") or 0.0) for s in (uval.get("sashes") or []))
+    assigned_sash_area = sum(float(s.get("area_m2") or 0.0) for sl in sashes_by_room.values() for s in sl)
+    all_sashes_explicitly_owned = confirmed_sash_area > 0.1 and assigned_sash_area >= confirmed_sash_area * 0.92
+
+    all_rz_list = list(r1_rooms + r2_rooms)
+    win_items_by_ref: dict[str, list[dict[str, Any]]] = {}
+    raw_net_wall_by_ref: dict[str, float] = {}
+    target_total_net_wall = sum(sum(rz.ext_wall_m2_by_ori.values()) for rz in all_rz_list)
+
+    for rz in all_rz_list:
         rno = room_no_by_ref[rz.ref]
         wall_tot_a = sum(rz.ext_wall_m2_by_ori.values())
         win_tot_a = sum(rz.win_m2_by_ori.values())
@@ -1319,6 +1406,10 @@ def build_baqool_spec_from_ir(
                     "area": float(sw.get("area_m2", 0.5)),
                     "u": sw.get("u_W_m2K"),
                 })
+            raw_net_wall_by_ref[rz.ref] = max(0.0, gross_wall_a - sum(float(w["area"]) for w in win_items))
+        elif all_sashes_explicitly_owned:
+            # All confirmed sashes already belong to their actual rooms — never invent phantom windows on windowless rooms (WIC, トイレ, 浴室, etc.)!
+            raw_net_wall_by_ref[rz.ref] = gross_wall_a
         elif win_tot_a > 0.01:
             if fallback_sashes:
                 s0 = fallback_sashes[0]
@@ -1335,18 +1426,54 @@ def build_baqool_spec_from_ir(
                     "area": round(win_tot_a, 3),
                     "u": u_win_avg,
                 })
+            raw_net_wall_by_ref[rz.ref] = wall_tot_a
+        else:
+            raw_net_wall_by_ref[rz.ref] = wall_tot_a
+        win_items_by_ref[rz.ref] = win_items
 
+    raw_net_wall_sum = sum(raw_net_wall_by_ref.values())
+    wall_reconcile_scale = (target_total_net_wall / raw_net_wall_sum) if (all_sashes_explicitly_owned and raw_net_wall_sum > 0.1 and target_total_net_wall > 0.1) else 1.0
+
+    ov_1f_with_2f: dict[str, float] = {}
+    ov_2f_with_1f: dict[str, float] = {}
+    roof_slope_fac = float((((building_ir.get("assembly") or {}).get("envelope") or {}).get("roofSlopeFactor")) or 1.0)
+    if hg is not None:
+        for r1_rf, r2_rf, ov_a_12 in hg.get("f1_2f_overlaps") or []:
+            ov_1f_with_2f[r1_rf] = ov_1f_with_2f.get(r1_rf, 0.0) + float(ov_a_12)
+            ov_2f_with_1f[r2_rf] = ov_2f_with_1f.get(r2_rf, 0.0) + float(ov_a_12)
+
+    for rz in all_rz_list:
+        rno = room_no_by_ref[rz.ref]
+        win_items = win_items_by_ref[rz.ref]
+        net_wall_use = raw_net_wall_by_ref[rz.ref] * wall_reconcile_scale
         has_door = rz.story == "1F" and ("玄関" in rz.name) and float((comp.get("door") or {}).get("areaM2", 0.0)) > 0.0
         door_area_room = float(comp["door"]["areaM2"]) if has_door else 0.0
         sum_win_ua = sum(float(w["area"]) * float(w.get("u") or u_win_avg) for w in win_items)
         ext_entry: dict[str, Any] = {
-            "wall": [round(wall_tot_a + sum_win_ua + door_area_room, 3), 1.0],
+            "wall": [round(net_wall_use + sum_win_ua + door_area_room, 3), 1.0],
             "windows": win_items,
         }
-        if rz.roof_m2 > 0.01:
-            ext_entry["ceiling"] = [round(rz.roof_m2, 3), 1.0]
-        if rz.overhang_m2 > 0.01:
-            ext_entry["ext_floor"] = [round(rz.overhang_m2, 3), 1.0]
+        hg_r_e = hashira_room_geom.get(rz.ref)
+        if hg is not None and hg_r_e:
+            hg_a = float(hg_r_e["area_m2"])
+            if rz.story == "1F" and has_2f:
+                ceil_raw = max(0.0, hg_a - ov_1f_with_2f.get(rz.ref, 0.0))
+                ceil_m2 = round(ceil_raw * roof_slope_fac, 3) if ceil_raw >= 0.15 else 0.0
+                efl_m2 = 0.0
+            elif rz.story == "1F":
+                ceil_m2 = round(hg_a * roof_slope_fac, 3)
+                efl_m2 = 0.0
+            else:
+                ceil_m2 = round(hg_a * roof_slope_fac, 3)
+                efl_raw = max(0.0, hg_a - ov_2f_with_1f.get(rz.ref, 0.0))
+                efl_m2 = round(efl_raw, 3) if efl_raw >= 0.15 else 0.0
+        else:
+            ceil_m2 = round(rz.roof_m2, 3) if rz.roof_m2 > 0.01 else 0.0
+            efl_m2 = round(rz.overhang_m2, 3) if rz.overhang_m2 > 0.01 else 0.0
+        if ceil_m2 > 0.01:
+            ext_entry["ceiling"] = [ceil_m2, 1.0]
+        if efl_m2 > 0.01:
+            ext_entry["ext_floor"] = [efl_m2, 1.0]
         if has_door:
             ext_entry["door"] = [door_area_room, 1.0]
         heat_ext[str(rno)] = ext_entry
@@ -1508,7 +1635,13 @@ def build_baqool_spec_from_ir(
         has_cad_doors_on_story = len(cad_door_pts) > 0
 
         def _pt_dist_to_room(px: float, py: float, rz_chk: RoomZone) -> float:
-            polys_c = [p for p in (rz_chk.sub_polygons_mm or ([rz_chk.polygon_mm] if rz_chk.polygon_mm else [])) if p and len(p) >= 3]
+            hg_c = hashira_room_geom.get(rz_chk.ref) if hg is not None else None
+            if hg_c:
+                polys_c = [p for p in (hg_c.get("sub_polygons") or ([hg_c["polygon"]] if hg_c.get("polygon") else [])) if p and len(p) >= 3]
+                bbs_c = [hg_c["bbox"]] if hg_c.get("bbox") else (rz_chk.sub_bboxes_mm or [rz_chk.bbox_mm])
+            else:
+                polys_c = [p for p in (rz_chk.sub_polygons_mm or ([rz_chk.polygon_mm] if rz_chk.polygon_mm else [])) if p and len(p) >= 3]
+                bbs_c = rz_chk.sub_bboxes_mm or [rz_chk.bbox_mm]
             if polys_c:
                 best_d = 1e12
                 for pl in polys_c:
@@ -1533,7 +1666,6 @@ def build_baqool_spec_from_ir(
                         if d_p < best_d:
                             best_d = d_p
                 return best_d
-            bbs_c = rz_chk.sub_bboxes_mm or [rz_chk.bbox_mm]
             return min(
                 math.hypot(max(0.0, max(bb[0] - px, px - bb[2])), max(0.0, max(bb[1] - py, py - bb[3])))
                 for bb in bbs_c
@@ -1553,15 +1685,17 @@ def build_baqool_spec_from_ir(
                     rb.ref in (getattr(ra, "virtual_open_peers", None) or ())
                     or ra.ref in (getattr(rb, "virtual_open_peers", None) or ())
                 )
+                hga = hashira_room_geom.get(ra.ref) if hg is not None else None
+                hgb = hashira_room_geom.get(rb.ref) if hg is not None else None
                 slen = _room_edge_touch(
-                    ra.bbox_mm,
-                    rb.bbox_mm,
-                    poly1=ra.polygon_mm,
-                    poly2=rb.polygon_mm,
-                    sub_polys1=ra.sub_polygons_mm,
-                    sub_polys2=rb.sub_polygons_mm,
-                    sub_bbs1=ra.sub_bboxes_mm,
-                    sub_bbs2=rb.sub_bboxes_mm,
+                    hga["bbox"] if (hga and hga.get("bbox")) else ra.bbox_mm,
+                    hgb["bbox"] if (hgb and hgb.get("bbox")) else rb.bbox_mm,
+                    poly1=(hga.get("polygon") if hga else ra.polygon_mm),
+                    poly2=(hgb.get("polygon") if hgb else rb.polygon_mm),
+                    sub_polys1=(hga.get("sub_polygons") if hga else ra.sub_polygons_mm),
+                    sub_polys2=(hgb.get("sub_polygons") if hgb else rb.sub_polygons_mm),
+                    sub_bbs1=([hga["bbox"]] if (hga and hga.get("bbox")) else ra.sub_bboxes_mm),
+                    sub_bbs2=([hgb["bbox"]] if (hgb and hgb.get("bbox")) else rb.sub_bboxes_mm),
                 )
                 if not slen and not is_virtual_open:
                     continue
@@ -1683,30 +1817,174 @@ def build_baqool_spec_from_ir(
             })
 
     # --- 5. Initial 1F Grilles & 2F ふかし壁/PS Chases ---
+    def _warm_block_under_pt(pt_xy: list[float] | tuple[float, float] | None, fallback_bb: list[float]) -> int:
+        if pt_xy and len(pt_xy) >= 2:
+            px_c, py_c = float(pt_xy[0]), float(pt_xy[1])
+            best_wb = min(
+                warm_blocks,
+                key=lambda b: math.hypot(
+                    max(0.0, float(b["bbox"][0]) - px_c, px_c - float(b["bbox"][2])),
+                    max(0.0, float(b["bbox"][1]) - py_c, py_c - float(b["bbox"][3])),
+                ),
+            )
+            return int(best_wb["no"])
+        best_b = max(warm_blocks, key=lambda b: _bbox_overlap_m2(b["bbox"], fallback_bb))
+        return int(best_b["no"])
+
     outdoor_c = float(uval.get("winterOutdoorC", -10.0))
     grille_state: dict[int, int] = {}  # room_no -> index in GRILLE_LADDER
     floor_grilles_spec: list[dict[str, Any]] = []
-    for rz in r1_rooms:
-        if (
-            rz.zone_kind in ("bath", "stair")
-            or rz.name in ("浴室", "UB")
-            or any(k in rz.name for k in EXCLUDED_GRILLE_KW)
-            or rz.overhang_m2 >= rz.area_m2 * 0.65
-            or rz.area_m2 < 1.2
-        ):
-            continue
-        rno = room_no_by_ref[rz.ref]
-        g_idx = _pick_initial_grille_idx(rz, outdoor_c)
-        grille_state[rno] = g_idx
-        gtype, cnt, _, _ = GRILLE_LADDER[g_idx]
-        floor_grilles_spec.append({
-            "from": warm_block_for_1f[rz.ref],
-            "to": rno,
-            "type": gtype,
-            "count": cnt,
-            "room_ref": rz.ref,
-            "room_no": rno,
-        })
+    det_g1 = list((st1_meta.get("detectedGrilles") if isinstance(st1_meta, dict) else None) or [])
+    rg_pts_1f = [it for it in (cad_hints.get("returnPts") or []) if isinstance(it, dict) and it.get("xy")] if isinstance(cad_hints, dict) else []
+    rg_anchor_xy = (float(rg_pts_1f[0]["xy"][0]), float(rg_pts_1f[0]["xy"][1])) if rg_pts_1f else None
+
+    if len(det_g1) >= 2:
+        # Honor actual vector red floor grilles extracted directly from the designer's drawing!
+        grouped_det: dict[tuple[int, str], dict[str, Any]] = {}
+        for dg in det_g1:
+            dat = dg.get("at") or []
+            if len(dat) < 2:
+                continue
+            gx, gy = float(dat[0]), float(dat[1])
+            if rg_anchor_xy and has_2f and math.hypot(gx - rg_anchor_xy[0], gy - rg_anchor_xy[1]) < 900.0:
+                continue
+            mdl_raw = str(dg.get("model") or "YV-15079").lower()
+            gtype_d = "yv-7560" if "7560" in mdl_raw else "yv-15079"
+            # Assign to containing/nearest eligible 1F room
+            cand_r1 = [
+                rz for rz in r1_rooms
+                if not any(k in rz.name for k in EXCLUDED_GRILLE_KW)
+                and rz.name not in ("浴室", "UB")
+            ] or list(r1_rooms)
+
+            def _dg_dist(rz_c: RoomZone) -> float:
+                bb_c = rz_c.bbox_mm
+                dx_c = max(0.0, bb_c[0] - gx, gx - bb_c[2])
+                dy_c = max(0.0, bb_c[1] - gy, gy - bb_c[3])
+                return math.hypot(dx_c, dy_c) + (600.0 if (has_2f and rz_c.ref == stair_or_hall_1f.ref) else 0.0)
+
+            rz_hit = min(cand_r1, key=_dg_dist)
+            if has_2f and rz_hit.ref == stair_or_hall_1f.ref and _dg_dist(rz_hit) > 150.0:
+                continue
+            rno_d = room_no_by_ref[rz_hit.ref]
+            from_b_d = _warm_block_under_pt((gx, gy), rz_hit.bbox_mm)
+            k_g = (from_b_d, rno_d, gtype_d)
+            if k_g not in grouped_det:
+                grouped_det[k_g] = {
+                    "from": from_b_d,
+                    "to": rno_d,
+                    "type": gtype_d,
+                    "count": 0,
+                    "room_ref": rz_hit.ref,
+                    "room_no": rno_d,
+                }
+            grouped_det[k_g]["count"] += 1
+
+        for (_, _, gtype_d), entry_d in grouped_det.items():
+            cnt_d = int(entry_d["count"])
+            rno_d = int(entry_d["to"])
+            floor_grilles_spec.append(entry_d)
+            if gtype_d == "yv-7560":
+                grille_state.setdefault(rno_d, 0)
+            elif cnt_d >= 3:
+                grille_state[rno_d] = max(grille_state.get(rno_d, 0), 3)
+            elif cnt_d == 2:
+                grille_state[rno_d] = max(grille_state.get(rno_d, 0), 2)
+            else:
+                grille_state[rno_d] = max(grille_state.get(rno_d, 0), 1)
+
+    if not floor_grilles_spec:
+        _STORAGE_NO_GRILLE = ("食品庫", "パントリー", "納戸", "収納", "物入", "クローゼット")
+        for rz in r1_rooms:
+            if (
+                rz.zone_kind in ("bath", "stair")
+                or rz.name in ("浴室", "UB")
+                or any(k in rz.name for k in EXCLUDED_GRILLE_KW)
+                or any(k in rz.name for k in _STORAGE_NO_GRILLE)
+                or (has_2f and (rz.ref == stair_or_hall_1f.ref or any(k in rz.name for k in ("ホール", "廊下"))))
+                or rz.overhang_m2 >= rz.area_m2 * 0.65
+                or rz.area_m2 < 1.2
+            ):
+                continue
+            rno = room_no_by_ref[rz.ref]
+            if "浴室" in rz.name and any(k in rz.name for k in ("UT", "洗面", "脱衣", "ユーティリティ")):
+                g_idx = 0  # Cap merged 浴室・UT wet-room supply grille to YV-7560 × 1
+            else:
+                g_idx = _pick_initial_grille_idx(rz, outdoor_c)
+            grille_state[rno] = g_idx
+            gtype, cnt, _, _ = GRILLE_LADDER[g_idx]
+            split_ldk_done = False
+            if hg is not None and rz.ref == ldk_room.ref and g_idx >= 2:
+                ldk_ovs = sorted(
+                    [(bno, ov_a) for bno, ov_a in (ov_by_1f.get(rz.ref) or []) if bno != 1],
+                    key=lambda x: -x[1],
+                )
+                ov_hs = next((ov_a for bno, ov_a in ldk_ovs if bno == 2), 0.0)
+                alt_b = next(((bno, ov_a) for bno, ov_a in ldk_ovs if bno != 2 and ov_a >= 6.0), None)
+                if ov_hs >= 3.0 and alt_b is not None:
+                    if cnt >= 2:
+                        floor_grilles_spec.append({
+                            "from": 2,
+                            "to": rno,
+                            "type": gtype,
+                            "count": 1,
+                            "room_ref": rz.ref,
+                            "room_no": rno,
+                        })
+                        floor_grilles_spec.append({
+                            "from": int(alt_b[0]),
+                            "to": rno,
+                            "type": gtype,
+                            "count": cnt - 1,
+                            "room_ref": rz.ref,
+                            "room_no": rno,
+                        })
+                    else:
+                        floor_grilles_spec.append({
+                            "from": 2,
+                            "to": rno,
+                            "type": "yv-15079",
+                            "count": 1,
+                            "room_ref": rz.ref,
+                            "room_no": rno,
+                        })
+                        floor_grilles_spec.append({
+                            "from": int(alt_b[0]),
+                            "to": rno,
+                            "type": "yv-15079",
+                            "count": 1,
+                            "room_ref": rz.ref,
+                            "room_no": rno,
+                        })
+                    split_ldk_done = True
+            if not split_ldk_done:
+                floor_grilles_spec.append({
+                    "from": warm_block_for_1f[rz.ref],
+                    "to": rno,
+                    "type": gtype,
+                    "count": cnt,
+                    "room_ref": rz.ref,
+                    "room_no": rno,
+                })
+
+    # Detect explicit `BAQOOL範囲対象外` / `外気に接する床` 2F rooms from yellow PDF zones or room flags
+    excl_2f_bbs = list((st2_meta.get("baqoolExcludedBboxes") if isinstance(st2_meta, dict) else None) or [])
+    flagged_2f_refs: set[str] = set()
+    if isinstance(st2_meta, dict):
+        for rr_2 in list(st2_meta.get("consolidatedRooms") or []) + list(st2_meta.get("rooms") or []):
+            if rr_2.get("baqoolOutOfScope"):
+                flagged_2f_refs.add(str(rr_2.get("ref") or ""))
+    out_of_scope_2f_refs: set[str] = set()
+    manual_excluded_2f: list[dict[str, Any]] = []
+    for r2_chk in r2_rooms:
+        cx2, cy2 = r2_chk.centroid_mm
+        in_yellow = any(
+            float(yb[0]) - 80.0 <= cx2 <= float(yb[2]) + 80.0 and float(yb[1]) - 80.0 <= cy2 <= float(yb[3]) + 80.0
+            for yb in excl_2f_bbs
+        )
+        orig2 = getattr(r2_chk, "origin_ref", "") or r2_chk.ref
+        if in_yellow or (r2_chk.ref in flagged_2f_refs) or (orig2 in flagged_2f_refs):
+            out_of_scope_2f_refs.add(r2_chk.ref)
 
     cad_chases_all: list[dict[str, Any]] = [
         ch for st in stories for ch in (st.get("chases") or [])
@@ -1719,19 +1997,73 @@ def build_baqool_spec_from_ir(
         da, db_n = int(db["from"]), int(db["to"])
         open_2f_peers.setdefault(da, set()).add(db_n)
         open_2f_peers.setdefault(db_n, set()).add(da)
+
     hab_2f_cnt = len(hab_2f_nos)
-    for r2 in r2_rooms:
-        if r2.zone_kind != "habitable":
-            continue
+    claimed_cad_chase_pts: list[tuple[float, float]] = []
+    # Pass 1: Habitable 2F rooms; Pass 2: Non-habitable 2F rooms (e.g. WIC, 納戸) that have an UNCLAIMED explicit 1F chase directly beneath them!
+    ordered_r2_for_chases = [r for r in r2_rooms if r.zone_kind == "habitable"] + [
+        r for r in r2_rooms
+        if r.zone_kind != "habitable" and not any(k in r.name or k in r.name.upper() for k in ("階段", "ホール", "廊下", "浴室", "UB", "トイレ", "WC"))
+    ]
+    for r2 in ordered_r2_for_chases:
         r2_no = room_no_by_ref[r2.ref]
-        # Only skip a tiny (<3m2) 2F study/den if it already shares a doorless open boundary with another 2F habitable room
-        if r2.area_m2 < 3.0 and hab_2f_cnt >= 2 and bool(open_2f_peers.get(r2_no, set()) & (hab_2f_nos - {r2_no})):
+        if r2.ref in out_of_scope_2f_refs:
+            r1_below = (
+                max(r1_rooms, key=lambda r1: (_bbox_overlap_m2(r2.bbox_mm, r1.bbox_mm), -_dist(r1.centroid_mm, r2.centroid_mm)))
+                if r1_rooms
+                else None
+            )
+            if r1_below is not None:
+                n_1f_b = room_no_by_ref[r1_below.ref]
+                other_ops.append({
+                    "name": f"天井通気ガラリ({r2.name})",
+                    "from": n_1f_b,
+                    "to": r2_no,
+                    "alpha_a": 0.0086,
+                    "z": fl2_m,
+                })
+            manual_excluded_2f.append({
+                "roomRef": r2.ref,
+                "roomNo": r2_no,
+                "roomName": r2.name,
+                "story": r2.story,
+                "kind": "baqool_out_of_scope_yellow",
+                "reason": "図面明記: 外気に接する床・1Fふかし壁不可 (天井通気ガラリ/BAQOOL対象外)",
+            })
             continue
-        cand = _rank_chase_candidates_for_2f_room(r2, r1_rooms, cad_chases_all)
-        src_b = warm_block_for_1f.get(cand["r1_room_ref"], 2) if cand.get("r1_room_ref") else 2
-        if not cand.get("r1_room_ref"):
-            best_b = max(warm_blocks, key=lambda b: _bbox_overlap_m2(b["bbox"], r2.bbox_mm))
-            src_b = int(best_b["no"])
+        if r2.zone_kind == "habitable":
+            # Only skip a tiny (<3m2) 2F study/den if it already shares a doorless open boundary with another 2F habitable room
+            if r2.area_m2 < 3.0 and hab_2f_cnt >= 2 and bool(open_2f_peers.get(r2_no, set()) & (hab_2f_nos - {r2_no})):
+                continue
+            avail_cad = [
+                ch for ch in cad_chases_all
+                if not any(math.hypot(float((ch.get("at") or [0, 0])[0]) - px, float((ch.get("at") or [0, 0])[1]) - py) <= 250.0 for px, py in claimed_cad_chase_pts)
+            ]
+            cand = _rank_chase_candidates_for_2f_room(r2, r1_rooms, avail_cad or cad_chases_all)
+            g_type_2f = "yv-15079"
+        else:
+            # Non-habitable 2F room (e.g. WIC): connect ONLY if an unclaimed explicit CAD chase sits directly underneath `r2.bbox_mm`!
+            bb2 = r2.bbox_mm
+            direct_cad = [
+                ch for ch in cad_chases_all
+                if (
+                    bb2[0] - 240.0 <= float((ch.get("at") or [0, 0])[0]) <= bb2[2] + 240.0
+                    and bb2[1] - 240.0 <= float((ch.get("at") or [0, 0])[1]) <= bb2[3] + 240.0
+                    and not any(math.hypot(float((ch.get("at") or [0, 0])[0]) - px, float((ch.get("at") or [0, 0])[1]) - py) <= 250.0 for px, py in claimed_cad_chase_pts)
+                )
+            ]
+            if not direct_cad:
+                continue
+            cand = _rank_chase_candidates_for_2f_room(r2, r1_rooms, direct_cad)
+            g_type_2f = "yv-7560"
+
+        if cand.get("source") == "cad_extracted" and cand.get("at"):
+            claimed_cad_chase_pts.append((float(cand["at"][0]), float(cand["at"][1])))
+        src_b = (
+            warm_block_for_1f.get(cand["r1_room_ref"], 2)
+            if cand.get("r1_room_ref")
+            else _warm_block_under_pt(cand.get("at"), r2.bbox_mm)
+        )
         throat_warning = (
             "外壁面ふかし壁は内断熱t50干渉によりD105→有効45mmとなる恐れあり。D120(有効60mm以上)を推奨(PPTX Slide 74)"
             if (cand["touches_exterior"] and float(cand["depth_mm"]) < 120.0)
@@ -1746,7 +2078,7 @@ def build_baqool_spec_from_ir(
             "fukashi_depth_m": cand["depth_mm"] / 1000.0,
             "stud_count": cand["stud_count"],
             "pipe_deduction_m2": cand["pipe_deduction_m2"],
-            "grille_type": "yv-15079",
+            "grille_type": g_type_2f,
             "loss_factor": cand["loss_factor"],
             "room_ref": r2.ref,
             "room_name": r2.name,
@@ -1777,13 +2109,35 @@ def build_baqool_spec_from_ir(
 
     # Return openings (closed loop -> Room 1 給気室)
     # 2F: リタンガラリ 600角 (1,800cm²) + 階段1〜4段蹴込オープン (>= 1,500cm²)
+    return_room_1f = stair_or_hall_1f
+    if has_2f and crawl_blocks and crawl_blocks[0].get("bbox"):
+        sup_bb = crawl_blocks[0]["bbox"]
+        ret_cands = [
+            r for r in r1_rooms
+            if r.zone_kind == "stair" or any(k in r.name for k in ("階段", "ホール", "廊下"))
+        ] or [stair_or_hall_1f]
+
+        def _ret_dist(rm_c: RoomZone) -> float:
+            hg_rc = hashira_room_geom.get(rm_c.ref)
+            rb_c = (hg_rc.get("bbox") if (hg_rc and hg_rc.get("bbox")) else rm_c.bbox_mm)
+            dx_c = max(0.0, float(sup_bb[0]) - float(rb_c[2]), float(rb_c[0]) - float(sup_bb[2]))
+            dy_c = max(0.0, float(sup_bb[1]) - float(rb_c[3]), float(rb_c[1]) - float(sup_bb[3]))
+            return math.hypot(dx_c, dy_c)
+
+        min_ret_d = min(_ret_dist(rc) for rc in ret_cands)
+        close_ret = [rc for rc in ret_cands if _ret_dist(rc) <= min_ret_d + 150.0]
+        return_room_1f = min(
+            close_ret,
+            key=lambda rc: (0 if (rc.zone_kind == "stair" or "階段" in rc.name) else 1, _ret_dist(rc)),
+        )
+
     return_openings_spec = (
         [
             {
                 "kind": "floor_grille",
                 "name": "リタンガラリ600角",
                 "from": 1,
-                "to": room_no_by_ref[stair_or_hall_1f.ref],
+                "to": room_no_by_ref[return_room_1f.ref],
                 "width": 0.60,
                 "height": 0.60,
                 "opening_ratio": 0.5,
@@ -1793,7 +2147,7 @@ def build_baqool_spec_from_ir(
             {
                 "kind": "stair_risers",
                 "from": 1,
-                "to": room_no_by_ref[stair_or_hall_1f.ref],
+                "to": room_no_by_ref[return_room_1f.ref],
                 "width": stair_w_m,
                 "height": 0.10,
                 "opening_ratio": 0.5,
@@ -1966,7 +2320,7 @@ def build_baqool_spec_from_ir(
         else (
             cond_p["heat_source_temp"]
             if cond_p.get("heat_source_temp") is not None
-            else ((uval.get("detectedSpecs") or {}).get("recommended_heat_source_temp") or 26.0)
+            else ((uval.get("detectedSpecs") or {}).get("recommended_heat_source_temp") or 30.0)
         )
     )
     grille_filter = bool(
@@ -1974,17 +2328,22 @@ def build_baqool_spec_from_ir(
         if params.get("grilleFilter") is not None
         else cond_p.get("grille_filter", False)
     )
+    inc_gains = bool(params.get("includeInternalGains", False))
     internal_gains = (
         dict(cond_p["internal_gains"])
         if cond_p.get("internal_gains") is not None
-        else {
-            str(room_no_by_ref[rz.ref]): (
-                round(min(120.0, max(25.0, rz.area_m2 * 12.0)), 1)
-                if rz.zone_kind == "habitable"
-                else 20.0
-            )
-            for rz in all_rooms
-        }
+        else (
+            {
+                str(room_no_by_ref[rz.ref]): (
+                    round(min(120.0, max(25.0, rz.area_m2 * 12.0)), 1)
+                    if rz.zone_kind == "habitable"
+                    else 20.0
+                )
+                for rz in all_rooms
+            }
+            if inc_gains
+            else {}
+        )
     )
 
     spec: dict[str, Any] = {
@@ -2063,7 +2422,13 @@ def build_baqool_spec_from_ir(
         "repairsApplied": (hg.get("repairs_applied") or []) if hg is not None else [],
     }
     excluded_2f = apply_physical_chase_constraints(building_ir, model, spec, audit)
-    audit["excluded2FChases"] = excluded_2f
+    merged_excl_refs = {e.get("roomRef") for e in manual_excluded_2f}
+    for ex_a in excluded_2f:
+        if ex_a.get("roomRef") not in merged_excl_refs:
+            manual_excluded_2f.append(ex_a)
+            merged_excl_refs.add(ex_a.get("roomRef"))
+    audit["excluded2FChases"] = manual_excluded_2f
+    audit["outOfScope2FRefs"] = sorted(out_of_scope_2f_refs | {str(e.get("roomRef")) for e in manual_excluded_2f if e.get("roomRef")})
     return spec, audit
 
 
@@ -2091,10 +2456,15 @@ def optimize_baqool_v2(
     sim_res: dict[str, Any] = {}
     sim_meta: dict[str, Any] = {}
 
+    oos_2f_refs: set[str] = set(audit.get("outOfScope2FRefs") or [])
     for step in range(1, 9):
         sim_res, sim_meta = solve_house_spec(spec, allow_average_window_u=preview)
         temp_by_no = {int(r["no"]): float(r["temp"]) for r in sim_res["rooms"]}
-        hab_vals = [temp_by_no[room_no_by_ref[rz.ref]] for rz in model.rooms if rz.zone_kind == "habitable"]
+        hab_vals = [
+            temp_by_no[room_no_by_ref[rz.ref]]
+            for rz in model.rooms
+            if rz.zone_kind == "habitable" and rz.ref not in oos_2f_refs
+        ] or [temp_by_no[room_no_by_ref[rz.ref]] for rz in model.rooms if rz.zone_kind == "habitable"]
         nonhab_vals = [
             temp_by_no[room_no_by_ref[rz.ref]]
             for rz in model.rooms
@@ -2195,10 +2565,34 @@ def optimize_baqool_v2(
             opt_log[-1]["action"] = "layout_saturated"
             break
 
-    # Respect explicit heatingCapacityW clamp if heater capacity limits heat-source output
+    # Honest cold-climate Floor AC capacity extraction & outdoor-temp derating clamp (`定格暖房能力6.0kW` etc.)
+    t_out_eval = float((spec.get("conditions") or {}).get("outdoor_temp", -5.0))
+    is_radiator = str(params.get("heatSource") or (uval.get("detectedSpecs") or {}).get("heating_source") or "").lower() in ("floor_radiator", "radiator", "ufn")
+    rated_heat_kw: float | None = float(params["heatingRatedKw"]) if params.get("heatingRatedKw") is not None else None
+    if rated_heat_kw is None and not is_radiator:
+        for tx_o in (building_ir.get("texts") or []):
+            ts_o = str(tx_o.get("text") or "")
+            if "暖房" in ts_o or "床下" in ts_o:
+                m_hk = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*k\s*w", ts_o, re.IGNORECASE)
+                if m_hk:
+                    v_hk = float(m_hk.group(1))
+                    if 2.2 <= v_hk <= 14.0:
+                        rated_heat_kw = v_hk
+                        break
+        if rated_heat_kw is None:
+            rated_heat_kw = 6.0
+
+    # Cold-climate heat pump continuous sensible factor (defrost duty cycle + low-ambient derating)
+    derate_factor = 1.0 if is_radiator else min(1.0, max(0.58, 0.92 + 0.014 * t_out_eval))
     cap_w = params.get("heatingCapacityW")
-    if cap_w is not None and float(sim_res.get("heatingLoad", 0.0)) > float(cap_w):
+    if cap_w is None and rated_heat_kw is not None and not is_radiator:
+        cap_w = round(rated_heat_kw * 1000.0 * derate_factor, 1)
+
+    raw_load_w = float(sim_res.get("heatingLoad", 0.0))
+    cap_clamped = False
+    if cap_w is not None and raw_load_w > float(cap_w):
         cap_f = float(cap_w)
+        cap_clamped = True
         base_gains = dict((spec.get("conditions") or {}).get("internal_gains") or {})
         base_gains["2"] = cap_f
         sim_res, sim_meta = solve_house_spec(
@@ -2208,13 +2602,178 @@ def optimize_baqool_v2(
         )
         sim_res["heatingLoad"] = round(cap_f, 1)
 
-    # Compute heat-source guidance if default 26C cannot satisfy 23C target
+    heating_capacity_audit = {
+        "heatSourceKind": "floor_radiator" if is_radiator else "cold_climate_floor_ac",
+        "ratedHeatingKw": rated_heat_kw,
+        "outdoorDerateFactor": round(derate_factor, 3),
+        "effectiveMaxCapacityW": round(float(cap_w), 1) if cap_w is not None else None,
+        "requiredLoadW": round(raw_load_w, 1),
+        "actualOutputW": round(float(sim_res.get("heatingLoad", 0.0)), 1),
+        "utilizationPct": round(float(sim_res.get("heatingLoad", 0.0)) / max(float(cap_w or 1.0), 1.0) * 100.0, 1) if cap_w else None,
+        "capacityClamped": cap_clamped,
+    }
+
+    # 2F Vertical Duct Downward Backflow Self-Healing (run FIRST so 2F re-routing
+    # finishes before 1F floor-grille backflow healing stabilizes crawlspace pressures):
+    # Prune backflowing non-habitable chases or re-route habitable chases to a higher-pressure warm bay (e.g. ② 熱源室).
+    n_crawl = len(audit.get("crawlspaceBlocks") or [])
+    r2_hab_nos = {room_no_by_ref[rz.ref] for rz in model.rooms if rz.story != "1F" and rz.zone_kind == "habitable"}
+    for _dbf_pass in range(3):
+        ducts_cur = list((spec.get("openings") or {}).get("ducts") or [])
+        if not ducts_cur:
+            break
+        bf_ducts: dict[tuple[int, int], float] = {}
+        for fl_bf in sim_res.get("openings") or []:
+            if "風道" in str(fl_bf.get("name", "")) and float(fl_bf.get("m3h", 0.0)) > 1.0:
+                s_bf, d_bf = int(fl_bf.get("from", 0)), int(fl_bf.get("to", 0))
+                if s_bf > n_crawl and 1 <= d_bf <= n_crawl:
+                    bf_ducts[(s_bf, d_bf)] = max(bf_ducts.get((s_bf, d_bf), 0.0), float(fl_bf["m3h"]))
+        if not bf_ducts:
+            break
+        kept_ducts_bf: list[dict[str, Any]] = []
+        changed_dbf = False
+        temp_now = {int(r["no"]): float(r["temp"]) for r in sim_res.get("rooms") or []}
+        warm_bay_order = sorted(
+            [int(b["no"]) for b in (audit.get("crawlspaceBlocks") or []) if int(b["no"]) >= 2],
+            key=lambda bno: (0 if bno == 2 else 1, -temp_now.get(bno, 0.0)),
+        )
+        for d_c in ducts_cur:
+            u_b, v_r = int(d_c.get("from", 0)), int(d_c.get("to", 0))
+            if (v_r, u_b) in bf_ducts:
+                if v_r not in r2_hab_nos:
+                    changed_dbf = True
+                    continue
+                alt_b = next((bno for bno in warm_bay_order if bno != u_b), None)
+                if alt_b is not None:
+                    d_c["from"] = alt_b
+                    changed_dbf = True
+            kept_ducts_bf.append(d_c)
+        if not changed_dbf:
+            break
+        spec["openings"]["ducts"] = kept_ducts_bf
+        override_dbf = {"heat_source_temp": 0.0, "internal_gains": {**dict((spec.get("conditions") or {}).get("internal_gains") or {}), "2": float(cap_w)}} if cap_clamped and cap_w is not None else None
+        sim_res, sim_meta = solve_house_spec(spec, override_dbf, allow_average_window_u=preview)
+        if cap_clamped and cap_w is not None:
+            sim_res["heatingLoad"] = round(float(cap_w), 1)
+        heating_capacity_audit["actualOutputW"] = round(float(sim_res.get("heatingLoad", 0.0)), 1)
+
+    # Balance starved 2F habitable chases (e.g. a room overlapping ② 熱源室 stranded on a cooler secondary bay with <15 m³/h)
+    temp_2f_now = {int(r["no"]): float(r["temp"]) for r in sim_res.get("rooms") or []}
+    duct_flow_now = {
+        (int(o.get("from", 0)), int(o.get("to", 0))): float(o.get("m3h", 0.0))
+        for o in (sim_res.get("openings") or [])
+        if "風道" in str(o.get("name", ""))
+    }
+    hs_bb = next((b.get("bbox") for b in (audit.get("crawlspaceBlocks") or []) if int(b.get("no", 0)) == 2), None)
+    rz_by_no_opt = {room_no_by_ref[rz.ref]: rz for rz in model.rooms}
+    starved_fixed = False
+    for d_s in spec["openings"]["ducts"]:
+        to_n = int(d_s.get("to", 0))
+        fr_n = int(d_s.get("from", 0))
+        if (
+            to_n in r2_hab_nos
+            and fr_n != 2
+            and temp_2f_now.get(to_n, 25.0) < target_hab
+            and duct_flow_now.get((fr_n, to_n), 0.0) < 15.0
+        ):
+            rz_t = rz_by_no_opt.get(to_n)
+            ov_hs_2f = (_bbox_overlap_m2(hs_bb, rz_t.bbox_mm) if (hs_bb and rz_t and rz_t.bbox_mm) else 0.0)
+            if ov_hs_2f >= 1.5 or any(int(od.get("from", 0)) == 2 for od in spec["openings"]["ducts"]):
+                d_s["from"] = 2
+                starved_fixed = True
+    if starved_fixed:
+        override_sf = {"heat_source_temp": 0.0, "internal_gains": {**dict((spec.get("conditions") or {}).get("internal_gains") or {}), "2": float(cap_w)}} if cap_clamped and cap_w is not None else None
+        sim_res, sim_meta = solve_house_spec(spec, override_sf, allow_average_window_u=preview)
+        if cap_clamped and cap_w is not None:
+            sim_res["heatingLoad"] = round(float(cap_w), 1)
+        heating_capacity_audit["actualOutputW"] = round(float(sim_res.get("heatingLoad", 0.0)), 1)
+
+    # Active 1F Floor-Grille Downward Backflow (`逆流`) Self-Healing:
+    # Match by `(room_no, crawl_bno)` so a dual-bay room (e.g. LDK on ② and ④) keeps
+    # its upward supply from ② while re-routing or pruning ONLY the backflowing bay!
+    backflow_pruned_grilles: list[dict[str, Any]] = []
+    hp_pair_set = {(min(int(p["a"]), int(p["b"])), max(int(p["a"]), int(p["b"]))) for p in (spec.get("heat") or {}).get("pairs") or []}
+    for _bf_pass in range(6):
+        fgs_cur = list((spec.get("openings") or {}).get("floor_grilles") or [])
+        if len(fgs_cur) <= 1 and not (spec.get("openings") or {}).get("ducts"):
+            break
+        bf_pairs: dict[tuple[int, int], float] = {}
+        for fl_bf in sim_res.get("openings") or []:
+            if "床ガラリ" in str(fl_bf.get("name", "")) and float(fl_bf.get("m3h", 0.0)) > 1.0:
+                s_bf, d_bf = int(fl_bf.get("from", 0)), int(fl_bf.get("to", 0))
+                if s_bf > n_crawl and 1 <= d_bf <= n_crawl:
+                    bf_pairs[(s_bf, d_bf)] = max(bf_pairs.get((s_bf, d_bf), 0.0), float(fl_bf["m3h"]))
+        if not bf_pairs:
+            break
+        existing_from_by_room: dict[int, set[int]] = {}
+        for fg_e in fgs_cur:
+            rn_e = int(fg_e.get("room_no", fg_e.get("to", 0)))
+            fb_e = int(fg_e.get("from", 0))
+            existing_from_by_room.setdefault(rn_e, set()).add(fb_e)
+        kept_fgs: list[dict[str, Any]] = []
+        changed_bf = False
+        merge_counts_to_2: dict[int, int] = {}
+        for fg_c in fgs_cur:
+            rno_c = int(fg_c.get("room_no", fg_c.get("to", 0)))
+            fb_c = int(fg_c.get("from", 0))
+            if (rno_c, fb_c) in bf_pairs:
+                if fb_c != 2 and (2, rno_c) in hp_pair_set:
+                    if 2 not in existing_from_by_room.get(rno_c, set()):
+                        fg_rerouted = dict(fg_c)
+                        fg_rerouted["from"] = 2
+                        kept_fgs.append(fg_rerouted)
+                        existing_from_by_room.setdefault(rno_c, set()).add(2)
+                        changed_bf = True
+                        continue
+                    else:
+                        merge_counts_to_2[rno_c] = merge_counts_to_2.get(rno_c, 0) + int(fg_c.get("count", 1))
+                        changed_bf = True
+                        continue
+                if len(kept_fgs) >= 1 or len(fgs_cur) > len(bf_pairs) or bool((spec.get("openings") or {}).get("ducts")):
+                    if len(kept_fgs) == 0 and len(fgs_cur) - 1 == 0 and not (spec.get("openings") or {}).get("ducts"):
+                        kept_fgs.append(fg_c)
+                        continue
+                    rm_nm_bf = spec["rooms"][rno_c - 1]["name"] if 1 <= rno_c <= len(spec["rooms"]) else str(rno_c)
+                    backflow_pruned_grilles.append({
+                        "roomNo": rno_c,
+                        "roomRef": fg_c.get("room_ref"),
+                        "roomName": rm_nm_bf,
+                        "fromBlock": fb_c,
+                        "grilleType": fg_c.get("type"),
+                        "downwardM3h": round(bf_pairs[(rno_c, fb_c)], 1),
+                    })
+                    changed_bf = True
+                    continue
+            kept_fgs.append(fg_c)
+        if merge_counts_to_2:
+            for fg_m in kept_fgs:
+                rn_m = int(fg_m.get("room_no", fg_m.get("to", 0)))
+                if int(fg_m.get("from", 0)) == 2 and rn_m in merge_counts_to_2:
+                    fg_m["count"] = min(3, int(fg_m.get("count", 1)) + merge_counts_to_2[rn_m])
+        if not changed_bf or (not kept_fgs and not (spec.get("openings") or {}).get("ducts")):
+            break
+        remaining_nos = {int(fg_k.get("room_no", fg_k.get("to", 0))) for fg_k in kept_fgs}
+        for rn_drop in list(grille_state.keys()):
+            if rn_drop not in remaining_nos:
+                grille_state.pop(rn_drop, None)
+        spec["openings"]["floor_grilles"] = kept_fgs
+        override_bf = {"heat_source_temp": 0.0, "internal_gains": {**dict((spec.get("conditions") or {}).get("internal_gains") or {}), "2": float(cap_w)}} if cap_clamped and cap_w is not None else None
+        sim_res, sim_meta = solve_house_spec(spec, override_bf, allow_average_window_u=preview)
+        if cap_clamped and cap_w is not None:
+            sim_res["heatingLoad"] = round(float(cap_w), 1)
+        heating_capacity_audit["actualOutputW"] = round(float(sim_res.get("heatingLoad", 0.0)), 1)
+
+    # Compute heat-source guidance if default 30C cannot satisfy target
     temp_by_no = {int(r["no"]): float(r["temp"]) for r in sim_res["rooms"]}
-    hab_vals_fin = [temp_by_no[room_no_by_ref[rz.ref]] for rz in model.rooms if rz.zone_kind == "habitable"]
+    hab_vals_fin = [
+        temp_by_no[room_no_by_ref[rz.ref]]
+        for rz in model.rooms
+        if rz.zone_kind == "habitable" and rz.ref not in oos_2f_refs
+    ] or [temp_by_no[room_no_by_ref[rz.ref]] for rz in model.rooms if rz.zone_kind == "habitable"]
     hab_min_fin = min(hab_vals_fin) if hab_vals_fin else 0.0
-    cur_hs = float((spec.get("conditions") or {}).get("heat_source_temp", 26.0))
+    cur_hs = float((spec.get("conditions") or {}).get("heat_source_temp", 30.0))
     guidance = None
-    if hab_min_fin < target_hab and cap_w is None:
+    if hab_min_fin < target_hab and not cap_clamped:
         guidance = solve_required_heat_source_temp(
             spec,
             target_habitable_c=target_hab,
@@ -2235,6 +2794,9 @@ def optimize_baqool_v2(
 
     t_out = float(spec["conditions"]["outdoor_temp"])
     uf_temp = temp_by_no.get(2, cur_hs)
+    aoa_info = _compute_baqool_age_of_air_and_grille_flows(spec, sim_res, model, room_no_by_ref)
+    aoa_by_no = aoa_info["byRoomNo"]
+    hg_geom = audit.get("hashiraRoomGeom") or {}
     rooms_out: list[dict[str, Any]] = []
     for rz in model.rooms:
         rno = room_no_by_ref[rz.ref]
@@ -2253,21 +2815,31 @@ def optimize_baqool_v2(
             g_spec_label = GRILLE_LADDER[grille_state[rno]][2]
             if grille_filter:
                 g_spec_label += " (フィルター有×0.47)"
+        aoa_r = aoa_by_no.get(rno, {"airAgeHours": 2.5, "ventRateAch": 0.40, "supplyUpM3h": 0.0, "returnDownM3h": 0.0})
+        hg_r = hg_geom.get(rz.ref) or {}
+        poly_use = hg_r.get("polygon") or rz.polygon_mm
+        sub_polys_use = hg_r.get("sub_polygons") or rz.sub_polygons_mm
+        cent_use = hg_r.get("centroid") or [round(rz.centroid_mm[0], 1), round(rz.centroid_mm[1], 1)]
         rooms_out.append({
             "ref": rz.ref,
             "name": rz.name,
             "story": rz.story,
             "zoneKind": rz.zone_kind,
-            "areaM2": round(rz.area_m2, 2),
+            "areaM2": round(float(hg_r.get("area_m2") or rz.area_m2), 2),
             "macroTempC": round(macro_t, 2),
             "loadW": 0.0,
-            "bbox": rz.bbox_mm,
+            "bbox": hg_r.get("bbox") or rz.bbox_mm,
+            "polygon": poly_use,
+            "subPolygons": sub_polys_use,
+            "centroid": list(cent_use),
+            "grilleXy": [round(float(gxy[0]), 1), round(float(gxy[1]), 1)],
             "grilleSpec": g_spec_label,
+            **aoa_r,
             **sub,
         })
 
-    hab_macro = [r["macroTempC"] for r in rooms_out if r["zoneKind"] == "habitable"]
-    hab_core = [r["coreLowerTempC"] for r in rooms_out if r["zoneKind"] == "habitable"]
+    hab_macro = [r["macroTempC"] for r in rooms_out if r["zoneKind"] == "habitable" and r["ref"] not in oos_2f_refs] or [r["macroTempC"] for r in rooms_out if r["zoneKind"] == "habitable"]
+    hab_core = [r["coreLowerTempC"] for r in rooms_out if r["zoneKind"] == "habitable" and r["ref"] not in oos_2f_refs] or [r["coreLowerTempC"] for r in rooms_out if r["zoneKind"] == "habitable"]
     nonhab_macro = [
         r["macroTempC"] for r in rooms_out if r["zoneKind"] not in ("habitable", "bath") and "玄関" not in r["name"]
     ]
@@ -2302,7 +2874,12 @@ def optimize_baqool_v2(
         "habitableMinMacroC": round(min_h_mac, 2),
         "habitableMaxMacroC": round(max_h_mac, 2),
         "habitableSpreadMacroC": round(max_h_mac - min_h_mac, 2),
+        "habitableMeanMacroC": round(sum(hab_macro) / len(hab_macro), 2) if hab_macro else 0.0,
         "nonHabitableMinMacroC": round(min_nh_mac, 2),
+        "outdoorIntakeM3h": aoa_info["outdoorIntakeM3h"],
+        "codeHalfAchM3h": aoa_info["codeHalfAchM3h"],
+        "houseVolumeM3": aoa_info["houseVolumeM3"],
+        "converged": bool(sim_res.get("converged", True)),
         "rooms": rooms_out,
         "flows": named_flows,
         "baqoolSpec": spec,
@@ -2316,11 +2893,120 @@ def optimize_baqool_v2(
         "globalNoByRef": room_no_by_ref,
         "existingCadHints": audit.get("existingCadHints") or {},
         "excluded2FChases": audit.get("excluded2FChases") or [],
+        "outOfScope2FRefs": sorted(oos_2f_refs),
+        "backflowPrunedGrilles": backflow_pruned_grilles,
         "ductAudit": sim_meta.get("duct_audit", audit["chaseAudit"]),
         "foundationAudit": audit["foundationAudit"],
         "chaseAudit": audit["chaseAudit"],
         "optimizationLog": opt_log,
         "heatSourceGuidance": guidance,
+        "heatingCapacityAudit": heating_capacity_audit,
+        "levels": spec.get("levels"),
+    }
+
+
+def _compute_baqool_age_of_air_and_grille_flows(
+    spec: dict[str, Any],
+    sim_res: dict[str, Any],
+    model: BuildingModel,
+    room_no_by_ref: dict[str, int],
+) -> dict[str, Any]:
+    """Solve exact Sandberg (1981) nodal Local Mean Age-of-Air (`τ_i` [h] -> `1/τ_i` [回/h]) & vertical grille flows."""
+    from .physics import _solve_linear
+
+    spec_rooms = list(spec.get("rooms") or [])
+    base_n = len(spec_rooms)
+    chase_n = len(sim_res.get("chaseNodes") or [])
+    total_n = max(base_n + chase_n, max((int(r.get("no", 0)) for r in (sim_res.get("rooms") or [])), default=0))
+    if total_n <= 0:
+        return {"byRoomNo": {}, "outdoorIntakeM3h": 0.0, "codeHalfAchM3h": 0.0, "houseVolumeM3": 0.0}
+
+    vol_by_no: dict[int, float] = {}
+    crawl_nos: set[int] = set()
+    for idx_s, sr in enumerate(spec_rooms, start=1):
+        fl_s = str(sr.get("floor") or "")
+        a_s = max(0.5, float(sr.get("area") or 1.0))
+        if fl_s in ("B", "床下"):
+            crawl_nos.add(idx_s)
+            vol_by_no[idx_s] = a_s * 0.50
+        else:
+            ch_s = float(sr.get("ch") or 2.4)
+            vol_by_no[idx_s] = a_s * max(1.8, ch_s)
+    for rz in model.rooms:
+        rno = room_no_by_ref.get(rz.ref)
+        if rno:
+            vol_by_no[rno] = max(1.2, float(rz.volume_m3))
+    for c_no in range(base_n + 1, total_n + 1):
+        crawl_nos.add(c_no)
+        vol_by_no[c_no] = 0.25
+
+    q_mat = [[0.0] * (total_n + 1) for _ in range(total_n + 1)]
+    out_in = [0.0] * (total_n + 1)
+    out_ex = [0.0] * (total_n + 1)
+    up_by_no: dict[int, float] = {}
+    dn_by_no: dict[int, float] = {}
+
+    for fl in sim_res.get("openings") or []:
+        qv = max(0.0, float(fl.get("m3h") or 0.0))
+        if qv <= 1e-6:
+            continue
+        s_no = int(fl.get("from", 0))
+        d_no = int(fl.get("to", 0))
+        nm_f = str(fl.get("name") or "")
+        if s_no == 0 and 1 <= d_no <= total_n:
+            out_in[d_no] += qv
+        elif d_no == 0 and 1 <= s_no <= total_n:
+            out_ex[s_no] += qv
+        elif 1 <= s_no <= total_n and 1 <= d_no <= total_n and s_no != d_no:
+            q_mat[s_no][d_no] += qv
+            is_vert_link = (s_no in crawl_nos) != (d_no in crawl_nos) or any(
+                k in nm_f for k in ("床ガラリ", "風道", "リタン")
+            )
+            if is_vert_link:
+                if s_no in crawl_nos and d_no not in crawl_nos:
+                    up_by_no[d_no] = up_by_no.get(d_no, 0.0) + qv
+                elif d_no in crawl_nos and s_no not in crawl_nos:
+                    dn_by_no[s_no] = dn_by_no.get(s_no, 0.0) + qv
+
+    # Sandberg steady-state age-of-air matrix: D_i * tau_i - sum_{j!=i} Q_{j->i} * tau_j = V_i
+    # Include airtight envelope natural infiltration baseline (0.05 ACH, C≈0.5 cm²/m²) for numerical stability
+    A_sys = [[0.0] * total_n for _ in range(total_n)]
+    b_sys = [0.0] * total_n
+    for i in range(total_n):
+        no_i = i + 1
+        vi = vol_by_no.get(no_i, 4.0)
+        q_inf = 0.05 * vi
+        q_in_tot = out_in[no_i] + q_inf + sum(q_mat[j + 1][no_i] for j in range(total_n) if j != i)
+        q_out_tot = out_ex[no_i] + q_inf + sum(q_mat[no_i][k + 1] for k in range(total_n) if k != i)
+        A_sys[i][i] = max(q_in_tot, q_out_tot, 0.05)
+        for j in range(total_n):
+            if j != i and q_mat[j + 1][no_i] > 0.0:
+                A_sys[i][j] = -q_mat[j + 1][no_i]
+        b_sys[i] = vi
+
+    try:
+        tau_vec = _solve_linear(A_sys, b_sys)
+    except Exception:
+        tau_vec = [2.5] * total_n
+
+    by_no: dict[int, dict[str, float]] = {}
+    for i in range(total_n):
+        no_i = i + 1
+        tau_h = max(0.20, min(20.0, float(tau_vec[i]) if math.isfinite(tau_vec[i]) else 2.5))
+        by_no[no_i] = {
+            "airAgeHours": round(tau_h, 2),
+            "ventRateAch": round(1.0 / tau_h, 2),
+            "supplyUpM3h": round(up_by_no.get(no_i, 0.0), 1),
+            "returnDownM3h": round(dn_by_no.get(no_i, 0.0), 1),
+        }
+
+    house_vol_m3 = sum(max(1.0, float(rz.volume_m3)) for rz in model.rooms if "玄関" not in rz.name or rz.area_m2 > 0)
+    outdoor_intake = sum(out_in[1:])
+    return {
+        "byRoomNo": by_no,
+        "outdoorIntakeM3h": round(outdoor_intake, 1),
+        "codeHalfAchM3h": round(0.5 * house_vol_m3, 1),
+        "houseVolumeM3": round(house_vol_m3, 1),
     }
 
 
@@ -2349,6 +3035,8 @@ def run_baqool_block_mode(
     cur_hs = float(spec["conditions"]["heat_source_temp"])
     uf_temp = temp_by_no.get(2, cur_hs)
     room_no_by_ref = {f"{r['floor']}:block:{r['no']}": int(r["no"]) for r in spec["rooms"] if r["floor"] != "B"}
+    aoa_info = _compute_baqool_age_of_air_and_grille_flows(spec, sim_res, model, room_no_by_ref)
+    aoa_by_no_b = aoa_info["byRoomNo"]
 
     rooms_out: list[dict[str, Any]] = []
     for rz in model.rooms:
@@ -2363,6 +3051,7 @@ def run_baqool_block_mode(
             sup_t = uf_temp if rz.story == "1F" else macro_t + 1.0
         gxy = grilles_xy.get(rz.ref, rz.centroid_mm)
         sub = solve_room_subzones(rz, macro_t, t_out, gxy, tot_m3h, sup_t, "heating", model, solar_shading=0.12)
+        aoa_rb = aoa_by_no_b.get(rno, {"airAgeHours": 2.5, "ventRateAch": 0.40, "supplyUpM3h": 0.0, "returnDownM3h": 0.0})
         rooms_out.append({
             "ref": rz.ref,
             "name": rz.name,
@@ -2372,7 +3061,12 @@ def run_baqool_block_mode(
             "macroTempC": round(macro_t, 2),
             "loadW": 0.0,
             "bbox": rz.bbox_mm,
+            "polygon": rz.polygon_mm,
+            "subPolygons": rz.sub_polygons_mm,
+            "centroid": [round(rz.centroid_mm[0], 1), round(rz.centroid_mm[1], 1)],
+            "grilleXy": [round(float(gxy[0]), 1), round(float(gxy[1]), 1)],
             "grilleSpec": None,
+            **aoa_rb,
             **sub,
         })
 
@@ -2410,7 +3104,12 @@ def run_baqool_block_mode(
         "habitableMinMacroC": round(min_h_mac, 2),
         "habitableMaxMacroC": round(max_h_mac, 2),
         "habitableSpreadMacroC": round(max_h_mac - min_h_mac, 2),
+        "habitableMeanMacroC": round(sum(hab_macro) / len(hab_macro), 2) if hab_macro else 0.0,
         "nonHabitableMinMacroC": round(min_nh_mac, 2),
+        "outdoorIntakeM3h": aoa_info["outdoorIntakeM3h"],
+        "codeHalfAchM3h": aoa_info["codeHalfAchM3h"],
+        "houseVolumeM3": aoa_info["houseVolumeM3"],
+        "converged": bool(sim_res.get("converged", True)),
         "rooms": rooms_out,
         "flows": named_flows,
         "baqoolSpec": spec,

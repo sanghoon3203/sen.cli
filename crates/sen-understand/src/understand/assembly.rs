@@ -1020,10 +1020,54 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
     )
     .unwrap_or_else(|| shift_box(snaps[datum_idx].view.bbox, datum_offset[0], datum_offset[1]));
 
+    let datum_rbox_opt = super::prim::bbox(
+        snaps[datum_idx]
+            .plan
+            .rooms
+            .iter()
+            .filter(|r| r.zone_kind != "exterior")
+            .flat_map(|r| [[r.bbox[0], r.bbox[1]], [r.bbox[2], r.bbox[3]]]),
+    );
+    let datum_core_box = datum_rbox_opt.unwrap_or(snaps[datum_idx].view.bbox);
+    let snap_core_box = |s: &PlanSnapshot<'_>| -> B {
+        super::prim::bbox(
+            s.plan
+                .rooms
+                .iter()
+                .filter(|r| r.zone_kind != "exterior")
+                .flat_map(|r| [[r.bbox[0], r.bbox[1]], [r.bbox[2], r.bbox[3]]]),
+        )
+        .unwrap_or(s.view.bbox)
+    };
+    let collect_view_grid_labels = |s: &PlanSnapshot<'_>| -> (AxisLabelList, AxisLabelList) {
+        let mut xs: AxisLabelList = Vec::new();
+        let mut ys: AxisLabelList = Vec::new();
+        let rb = snap_core_box(s);
+        let pad_x = (rb[2] - rb[0]).max(3000.0) * 0.6;
+        let pad_y = (rb[3] - rb[1]).max(3000.0) * 0.6;
+        let search_bb = [rb[0] - pad_x, rb[1] - pad_y, rb[2] + pad_x, rb[3] + pad_y];
+        for &pi in &s.view.prims {
+            let Shape::Text { at, end, text, .. } = &s.model.flat.prims[pi].shape else { continue };
+            let mid = [(at[0] + end[0]) * 0.5, (at[1] + end[1]) * 0.5];
+            if !super::prim::inside(search_bb, mid) { continue; }
+            let up = text.trim().to_ascii_uppercase();
+            let b = up.as_bytes();
+            if up.len() >= 2 && up.len() <= 3 && b[1..].iter().all(|c| c.is_ascii_digit()) {
+                if b[0] == b'X' && (mid[1] > rb[3] - 200.0 || mid[1] < rb[1] + 200.0) && !xs.iter().any(|(l, _)| l == &up) {
+                    xs.push((up, mid[0]));
+                } else if b[0] == b'Y' && (mid[0] < rb[0] + 200.0 || mid[0] > rb[2] - 200.0) && !ys.iter().any(|(l, _)| l == &up) {
+                    ys.push((up, mid[1]));
+                }
+            }
+        }
+        (xs, ys)
+    };
+    let datum_view_labels = collect_view_grid_labels(&snaps[datum_idx]);
     let has_upper_floor = snaps.iter().any(|s| s.story_kind == "floor" && s.story_order >= 2);
     let mut foundation: Option<FoundationAnalysis> = None;
     let mut stories = Vec::with_capacity(snaps.len());
     for (idx, sn) in snaps.iter().enumerate() {
+        let cur_core_box = snap_core_box(sn);
         let reg = if idx == datum_idx {
             RegistrationInfo {
                 offset: datum_offset,
@@ -1033,7 +1077,7 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
             }
         } else if sn.source_file == snaps[datum_idx].source_file
             && (sn.view.scale - snaps[datum_idx].view.scale).abs() <= 0.5
-            && box_overlap_frac_min(sn.view.bbox, snaps[datum_idx].view.bbox) >= 0.20
+            && box_overlap_frac_min(cur_core_box, datum_core_box) >= 0.25
         {
             RegistrationInfo {
                 offset: datum_offset,
@@ -1101,29 +1145,54 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
                 _ => None,
             };
 
-            // Also check cross-group on-paper 通り芯 labels (for files whose grid bubbles live outside the plan view group)
+            // Also check per-view & cross-group 通り芯 labels (handles multi-sheet off-paper plans whose X1..Xn/Y1..Yn text labels sit beside the plan)
             let cross_grid_consensus = if grid_consensus.is_none() {
-                let d_labels = collect_on_paper_grid_labels(snaps[datum_idx].model, snaps[datum_idx].view.scale);
-                let c_labels = collect_on_paper_grid_labels(sn.model, sn.view.scale);
-                let mut x_ds = Vec::new();
-                let mut y_ds = Vec::new();
-                for (lbl, pos) in &d_labels.0 {
-                    if let Some((_, cpos)) = c_labels.0.iter().find(|(cl, _)| cl == lbl) {
-                        x_ds.push((pos + datum_offset[0]) - cpos);
+                let c_view_labels = collect_view_grid_labels(sn);
+                let mut vx_ds = Vec::new();
+                let mut vy_ds = Vec::new();
+                for (lbl, pos) in &datum_view_labels.0 {
+                    if let Some((_, cpos)) = c_view_labels.0.iter().find(|(cl, _)| cl == lbl) {
+                        vx_ds.push((pos + datum_offset[0]) - cpos);
                     }
                 }
-                for (lbl, pos) in &d_labels.1 {
-                    if let Some((_, cpos)) = c_labels.1.iter().find(|(cl, _)| cl == lbl) {
-                        y_ds.push((pos + datum_offset[1]) - cpos);
+                for (lbl, pos) in &datum_view_labels.1 {
+                    if let Some((_, cpos)) = c_view_labels.1.iter().find(|(cl, _)| cl == lbl) {
+                        vy_ds.push((pos + datum_offset[1]) - cpos);
                     }
                 }
-                match (consensus_offset(&x_ds, 50.0), consensus_offset(&y_ds, 50.0)) {
+                let view_hit = match (consensus_offset(&vx_ds, 60.0), consensus_offset(&vy_ds, 60.0)) {
                     (Some((dx, rx, ix)), Some((dy, ry, iy)))
-                        if ix >= 2 && iy >= 2 && rx.hypot(ry) <= 50.0 =>
+                        if ix >= 2 && iy >= 2 && rx.hypot(ry) <= 60.0 =>
                     {
                         Some((dx, dy, r2(rx.hypot(ry))))
                     }
                     _ => None,
+                };
+                if view_hit.is_some() {
+                    view_hit
+                } else {
+                    let d_labels = collect_on_paper_grid_labels(snaps[datum_idx].model, snaps[datum_idx].view.scale);
+                    let c_labels = collect_on_paper_grid_labels(sn.model, sn.view.scale);
+                    let mut x_ds = Vec::new();
+                    let mut y_ds = Vec::new();
+                    for (lbl, pos) in &d_labels.0 {
+                        if let Some((_, cpos)) = c_labels.0.iter().find(|(cl, _)| cl == lbl) {
+                            x_ds.push((pos + datum_offset[0]) - cpos);
+                        }
+                    }
+                    for (lbl, pos) in &d_labels.1 {
+                        if let Some((_, cpos)) = c_labels.1.iter().find(|(cl, _)| cl == lbl) {
+                            y_ds.push((pos + datum_offset[1]) - cpos);
+                        }
+                    }
+                    match (consensus_offset(&x_ds, 50.0), consensus_offset(&y_ds, 50.0)) {
+                        (Some((dx, rx, ix)), Some((dy, ry, iy)))
+                            if ix >= 2 && iy >= 2 && rx.hypot(ry) <= 50.0 =>
+                        {
+                            Some((dx, dy, r2(rx.hypot(ry))))
+                        }
+                        _ => None,
+                    }
                 }
             } else {
                 None
@@ -1958,6 +2027,9 @@ pub fn assemble_models(inputs: &[(Option<&str>, &Model)]) -> Option<BuildingAsse
 
         for o in &st.openings {
             if !o.exterior {
+                continue;
+            }
+            if rbox.is_some_and(|rb| !wall_near_box(o.at, o.at, rb, 900.0)) {
                 continue;
             }
             let ori = o

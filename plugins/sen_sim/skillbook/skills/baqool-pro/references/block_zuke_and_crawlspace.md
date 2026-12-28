@@ -6,7 +6,8 @@ This chapter documents the exact spatial zoning rules enforced across `crates/se
 
 Number crawlspace zones sequentially starting from `1` before assigning `1F` and `2F` rooms:
 
-### `① 給気室` (Supply / Return Chamber)
+### `① 給気室` (Supply / Return Chamber — Unconditionally Under `リタンガラリ`)
+- **Unconditional alignment rule (`給気室＝リタンガラリ直下 絶対原則`)**: `① 給気室` MUST ALWAYS sit **directly underneath `1F` `リタンガラリ`** (`returnGrille["xy"]` strictly inside `① 給気室` `bbox`). Never allow `touches_hs` or corner heuristics to pull `① 給気室` into an adjacent cell away from `リタンガラリ`; when `リタンガラリ` and `② 熱源室` are separated across `LDK`/`ホール`, air connects from `① 給気室` to `② 熱源室` via the underfloor supply duct/opening (`1 -> 2`).
 - **Exact standard size**: `910 × 910 mm` (`0.83 m²`), insulated with `FP板 t=100mm`.
 - **No exterior foundation heat loss**: set `ext = None` in the thermal model (matches official ground-truth cases).
 - **Zero-leak rule**: no direct airflow opening from `①` into general `③〜k 床下` bays; incoming outdoor air and stair return air route cleanly through `① -> ② 熱源室`.
@@ -23,10 +24,15 @@ Number crawlspace zones sequentially starting from `1` before assigning `1F` and
 - Move the remainder into adjacent `床下` bays connected by 2-level foundation openings (`ratio = 0.8`).
 - Crop C-shaped enclosing foundation bounding boxes away from inner bays so crawlspace zones never overlap.
 
-### `③〜k 床下` (General Heated Crawlspace Bays)
+### `③〜k 床下` (General Heated Crawlspace Bays & `布基礎` `人通口` Schedule)
 - Clip `footingWalls` and crawlspace bay extents to the `1F` enclosed building envelope.
-- Exclude `玄関` / `土間` / `ポーチ` / `浴室` / `UB` from heated crawlspace supply.
-- Connect adjacent bays via 2-level (`O6`/`O7`) openings (`ratio = 0.8`), and verify every bay `③〜k` reaches `② 熱源室` transitively via BFS **without bypassing through `①`**.
+- Exclude `玄関` / `土間` / `ポーチ` / `浴室` / `UB` from heated crawlspace supply (never exclude `ホール`).
+- Model interior foundation dividers as **concrete continuous footings (`布基礎`, `t=150mm`, `J=0.7`)** perforated strictly by the standard `人通口` (`H=150mm` crawlspace opening) span schedule (`nuno_jintsuko_for_span_m`):
+  - `3,640 mm` span (`4P`): **`910×150 × 2`** (`width = 1.82 m`)
+  - `2,730 mm` span (`3P`): **`600×150 × 1 + 910×150 × 1`** (`width = 1.51 m`)
+  - `1,820 mm` span (`2P`): **`910×150 × 1`** (`width = 0.91 m`)
+  - `910 mm` span (`1P`): **`600×150 × 1`** (`width = 0.60 m`)
+- Connect adjacent bays via 2-level (`O6`/`O7`) openings (`ratio = 0.7`, weighted by `床下AC` directional blow throw), and verify every bay `③〜k` reaches `② 熱源室` transitively via BFS **without bypassing through `①`**.
 
 ## 2. `1F` / `2F` Polygon `ブロック付け` Rules
 
@@ -48,13 +54,21 @@ Follow official BAQOOL `ブロック付け` practice (single isothermal blocks m
   - Connect split peers via **4-strip doorless `開放境界`** (`doorless_boundaries`, `strips = 4`, `ratio = 0.8`, `height = CH`).
   - Preserve confirmed window sashes across split children via `originRef` (assign each sash to the child closest to its `at` coordinate, fallback: largest child).
 
-### `玄関・ホール` & Absorbed Storage Alcoves
-- When merging `土間収納` / `SCL` / `SIC` / `玄関収納` into `玄関・ホール`, or `食品庫` / `パントリー` / `収納` into an adjacent lived-in room:
+### Strict `玄関` vs `ホール` Separation & Absorbed Storage Alcoves
+- **Never merge `1F` `玄関` and `ホール` into `玄関・ホール`**:
+  - Keep `玄関` (unheated `土間コンクリート`, carries `玄関ドア`, excluded from crawlspace & floor grilles) and `ホール` (heated floor over crawlspace, carries stair return / interior doors) as **two separate numbered blocks**, coupled across the `上がり框` step-up via `virtualOpenPeers` (**4-strip doorless `開放境界`**, `ratio = 0.8`).
+  - If CAD flood-fill or input IR combined `玄関` and `ホール` into one polygon, split orthogonally along the `455 mm` grid (`Step 1c` in `physics.py`) into `玄関` (exterior / entrance-door / `土間` side) and `ホール` (interior / stair side).
+- When merging `土間収納` / `SCL` / `SIC` into `玄関` (or `階段下収納` into `ホール`, or `食品庫` / `パントリー` / `収納` into an adjacent lived-in room):
   - Clear single `polygon = []` to signal a multi-polygon room.
   - Always preserve `subPolygons`, `subBboxes`, and `subEntries` (each holding `name`, `names`, `bbox`, `polygon`, `areaM2`, `zoneKind`).
 - **Marker placement**: compute `centroid_mm` as `_poly_interior_point` of the largest sub-polygon (shoelace centroid if inside, else midpoint of the longest horizontal interior chord) so circled room markers never sit in an L-shaped empty notch.
 - **Exterior wall & crawlspace overlap**: evaluate exterior-wall intervals and crawlspace overlap (`_room_crawl_overlap_m2`) per sub-bbox rather than the union bounding rectangle.
-- **Excluded shading in `床下区割図`**: draw grey X-hatching strictly from `subEntries` that are `bath` or `玄関`/`ポーチ`/`土間`; skip pure `ホール` sub-entries and skip any combined sub-entry overlapping `① 給気室`.
+- **Excluded shading in `床下区割図`**: draw grey X-hatching strictly over `玄関`/`ポーチ`/`土間` and `浴室`/`UB` (never over `ホール` or `① 給気室`).
+
+### Upper-Floor Setbacks & `1F下屋` Empty-Space Exclusion
+- On L-shaped or setback upper floors (`2F`), place structural grid columns (`columns`) strictly on/adjacent to actual indoor `2F` rooms — **never** populate phantom `2F` columns across the full `1F` rectangular bounding box.
+- Subdivide `2F` room boundary segments at grid vertices and test indoor-vs-outdoor adjacency on both sides (`in_left != in_right`) so step-back walls facing a `1F下屋` lower roof (such as the void directly above `1F 玄関`) are marked `exterior: True`.
+- Verify `hashira2FAreaM2` matches the actual `2F` architectural floor area and that `2F` rooms (`WIC`, `洋室`, `ホール`) never flood onto empty `1F下屋` space or appear tinted on `2F` overlays.
 
 ## 3. Bold Block-Border PDF Rendering (`SIM結果.pdf`)
 

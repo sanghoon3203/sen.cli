@@ -37,13 +37,20 @@ Do not finalize a simulation when critical inputs are missing. The strict gate c
 - Triangular `PS` dual-use is acceptable when labeled with the exact `pipeSpaceNote` from `baqool_standards.json`.
 - Hidden-zone preference order: `cupboard` → `ps` → `closet` → `exposed`.
 
-### Winter Heating vs Summer Cooling Rules
+### Winter Heating, Local Mean Age-of-Air (`1/τ`), and Summer Cooling Rules
 - **Underfloor heating (`床下AC` / `床下放熱器`)**:
-  - Cold-region Mitsubishi baseline: `>= 6.0 kW`, wired remote, fully concealed underfloor.
-  - Default design run checks `heatSourceTempC = 26.0℃`; if habitable rooms fall below `23.0℃`, emit `heatSourceGuidance` with required heat-source temperature (`solve_required_heat_source_temp`).
+  - Cold-region Mitsubishi baseline: `>= 6.0 kW`, wired remote, fully concealed underfloor, **zero internal heat gains (`0 W`)**, winter outdoor `-5.0℃` baseline, and cold-climate defrost/low-ambient capacity derating (`×0.85` at `-5.0℃`, i.e., `6.0 kW -> 5.10 kW` effective ceiling).
+  - Default design run sets `heatSourceTempC = 30.0℃` (`② 熱源室`); if habitable rooms fall below `20.0℃`, emit `heatSourceGuidance` with required heat-source temperature (`solve_required_heat_source_temp`).
+  - Apply directional AC blow weighting (`floorAcBlowDir`) to downstream crawlspace openings and wall-mounted exhaust height (`VB-GE150P`, `GL+5.5〜5.6 m`) for buoyancy stack pressure.
+- **Exact Local Mean Age-of-Air (`局所平均空気齢 τ_i` & `換気 1/τ_i [回/h]`)**:
+  - Solve the steady-state Sandberg nodal age-of-air linear system $D_i \tau_i - \sum_{j \ne i} Q_{j \to i} \tau_j = V_i$ across all crawlspace, chase, and room nodes using converged volumetric flows (`m³/h`) from outdoor intake (`τ_out = 0`).
+  - Report `airAgeHours` ($\tau_i$) and effective local ventilation rate `ventRateAch = 1 / τ_i` (`回/h`), plus net vertical grille/chase supply (`↑ m³/h`) and return (`↓ m³/h`) per room.
 - **Underfloor cooling / dry mode is strictly prohibited** (condensation guard: returns `totalLoadW = 0.0` when `coolingZone == "underfloor"`).
-- **Summer cooling**:
-  - `2F` main wall-mounted AC (`>= 2.8 kW` Hokkaido/Tohoku, `>= 4.0 kW` elsewhere).
+- **Summer cooling (Honest Building-Physics Baseline)**:
+  - Outdoor temperature defaults to **JMA 1991–2020 August mean daily maximum normal** (`DESIGN_SUMMER_TEMPS`, e.g., `札幌 = 26.5℃`).
+  - **Zero underground cooling bonus**: default `T_g = T_out` (`groundDeltaK = 0.0`) so foundation `Ueq` matches Japanese `省エネ基準` steady envelope heat gain without inventing unmeasured deep-soil cooling sinks.
+  - `2F` main wall-mounted AC (`>= 2.8 kW` Hokkaido/Tohoku, `>= 4.0 kW` elsewhere) with **adaptive closed-loop `2F` hall setpoint** (preventing mild-day overcooling) and L-polygon-safe exterior-wall placement (`_suggest_room_wall_ac_xy`).
+  - **Private bedroom closed-door cooling check**: run a secondary closed-door pass for every closable bedroom (`主寝室`, `洋室`, `寝室`, `和室`, `書斎`, `子供室`) modeling `欄間 W750×H50 + UC20` doorway buoyancy exchange (`~12.7 m³/h`), reporting `closedDoorMacroTempC` alongside open-door `macroTempC` and flagging `closedDoorOverheat = true` when `> 27.5℃`.
   - Recommend/apply `1F` auxiliary cooling AC (`>= 2.0 kW`) with thermostat clamping toward `coolingSetpointC` (`26.0℃`) for hall-stair LDKs, LDK `>= 25 m²`, or floor area `>= 132 m²` (`40坪`).
 
 ## 3. Designer Review Gate & Harsh-Condition Matrix

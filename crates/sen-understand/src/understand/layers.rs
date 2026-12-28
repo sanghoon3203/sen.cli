@@ -28,14 +28,14 @@ const NAMES: &[(&str, &[&str])] = &[
     ("insulation", &["ネオマ", "eps", "グラスウール", "断熱", "gw"]),
     ("window", &["窓", "サッシ"]),
     ("door", &["ドア", "引戸", "扉"]),
-    ("openings", &["建具", "開口"]),
+    ("openings", &["建具", "開口", "人通口"]),
     ("hatch", &["ハッチ", "目地", "タイル", "斜線"]),
     ("fill", &["色塗", "塗潰", "ベタ"]),
     ("furniture", &["家具"]),
     ("equipment", &["設備", "住設", "ガラリ", "機器", "記号", "衛生", "電気", "換気", "空調", "プロット", "火報", "点検口"]),
     ("aux", &["補助", "下書"]),
     ("column", &["柱", "スタッド", "荷重点"]),
-    ("structure", &["梁", "基礎", "土台", "構造", "スラブ"]),
+    ("structure", &["梁", "基礎", "土台", "構造", "布"]),
     ("wall", &["壁", "躯体", "間仕切", "仕上げ", "区画線", "内部造作"]),
     ("roof", &["屋根", "庇", "下屋", "外部造作"]),
     ("stair", &["階段"]),
@@ -71,14 +71,22 @@ pub fn convention(kind: &str, layer: u8) -> Option<&'static str> {
 
 pub fn roles(flat: &Flat, v: &View, layer_name: &dyn Fn(u8, u8) -> String) -> Vec<LayerRole> {
     struct Acc { count: usize, kinds: BTreeMap<&'static str, usize>, aux: usize, pattern: usize }
-    let mut out = Vec::new();
+    // Determine one representative drawing kind per group (largest confident part) so secondary
+    // legend fragments in the same group never overwrite a layer's role (e.g. `4:0` walls -> `hatch`).
+    let mut group_kind: BTreeMap<u8, (usize, &'static str)> = BTreeMap::new();
     for part in &v.parts {
-        // an underlay keeps the convention of its own drawing type (the plan under a foundation drawing)
-        let kind = if part.kind != "unknown" && part.confidence >= 0.5 { part.kind } else { v.kind };
-        let mut acc: BTreeMap<u8, Acc> = BTreeMap::new();
+        if part.kind != "unknown" && part.confidence >= 0.5 {
+            let entry = group_kind.entry(part.group).or_insert((0, v.kind));
+            if part.prims.len() >= entry.0 {
+                *entry = (part.prims.len(), part.kind);
+            }
+        }
+    }
+    let mut acc: BTreeMap<(u8, u8), Acc> = BTreeMap::new();
+    for part in &v.parts {
         for &i in &part.prims {
             let p = &flat.prims[i];
-            let a = acc.entry(p.layer).or_insert(Acc { count: 0, kinds: BTreeMap::new(), aux: 0, pattern: 0 });
+            let a = acc.entry((part.group, p.layer)).or_insert(Acc { count: 0, kinds: BTreeMap::new(), aux: 0, pattern: 0 });
             a.count += 1;
             *a.kinds.entry(p.kind()).or_default() += 1;
             if p.style == 9 || p.color == 9 { a.aux += 1; }
@@ -88,34 +96,37 @@ pub fn roles(flat: &Flat, v: &View, layer_name: &dyn Fn(u8, u8) -> String) -> Ve
                 _ => {}
             }
         }
-        for (layer, a) in acc {
-            let name = layer_name(part.group, layer);
-            let n = a.count.max(1) as f64;
-            let k = |x: &str| *a.kinds.get(x).unwrap_or(&0) as f64;
-            let pattern = a.pattern as f64 / n;
-            let content: Option<&'static str> = if k("dimension") >= 3.0 { Some("dimension") }
-                else if k("text") / n >= 0.6 { Some("text") }
-                else if k("solid") / n >= 0.6 { Some("fill") }
-                else if a.aux as f64 / n >= 0.7 { Some("aux") }
-                else if pattern >= 0.7 && a.count >= 50 { Some("hatch") }
-                else { None };
-            let conv = if kind == "sheet" {
-                None
-            } else {
-                match convention(kind, layer) {
-                    // In Jw_cad, layer 0 (`3:0`, `4:0`) is the default active layer of each group and frequently holds
-                    // the main solid architectural walls alongside color-9 aux lines. Do not ban it as `aux-grid` when dense.
-                    Some("aux-grid") if a.count.saturating_sub(a.aux) >= 80 && pattern < 0.45 => Some("wall-core"),
-                    other => other,
-                }
-            };
-            let (role, source) = if kind == "sheet" { ("frame", "content") }
-                else if let Some(r) = role_of_name(&name) { (r, "name") }
-                else if let Some(r) = content { (r, "content") }
-                else if let Some(r) = conv { (r, "convention") }
-                else { ("unknown", "none") };
-            out.push(LayerRole { group: part.group, layer, name, role, source, convention: conv, count: a.count, kinds: a.kinds, pattern: (pattern * 100.0).round() / 100.0 });
-        }
+    }
+    let mut out = Vec::new();
+    for ((group, layer), a) in acc {
+        let kind = group_kind.get(&group).map(|x| x.1).unwrap_or(v.kind);
+        let name = layer_name(group, layer);
+        let n = a.count.max(1) as f64;
+        let k = |x: &str| *a.kinds.get(x).unwrap_or(&0) as f64;
+        let pattern = a.pattern as f64 / n;
+        let content: Option<&'static str> = if k("dimension") >= 3.0 { Some("dimension") }
+            else if k("text") / n >= 0.6 { Some("text") }
+            else if k("solid") / n >= 0.6 { Some("fill") }
+            else if a.aux as f64 / n >= 0.7 { Some("aux") }
+            else if (pattern >= 0.7 && a.count >= 50) || (pattern >= 0.65 && a.count >= 20 && (sen_core::roles::norm(&name).contains("スラブ") || name.contains("土間"))) { Some("hatch") }
+            else { None };
+        let conv = if kind == "sheet" {
+            None
+        } else {
+            match convention(kind, layer) {
+                // In Jw_cad, layer 0 (`3:0`, `4:0`) is the default active layer of each group and frequently holds
+                // the main solid architectural walls alongside color-9 aux lines. Do not ban it as `aux-grid` when dense.
+                Some("aux-grid") if a.count.saturating_sub(a.aux) >= 80 && pattern < 0.45 => Some("wall-core"),
+                Some("grid") if kind == "foundation" && a.count.saturating_sub(a.aux) >= 80 && pattern < 0.45 => Some("riser"),
+                other => other,
+            }
+        };
+        let (role, source) = if kind == "sheet" { ("frame", "content") }
+            else if let Some(r) = role_of_name(&name) { (r, "name") }
+            else if let Some(r) = content { (r, "content") }
+            else if let Some(r) = conv { (r, "convention") }
+            else { ("unknown", "none") };
+        out.push(LayerRole { group, layer, name, role, source, convention: conv, count: a.count, kinds: a.kinds, pattern: (pattern * 100.0).round() / 100.0 });
     }
     out
 }

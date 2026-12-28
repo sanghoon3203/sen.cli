@@ -22,10 +22,13 @@ rendered both directly on the floorplans and in a dedicated Official BAQOOL Visu
 from __future__ import annotations
 
 from collections import defaultdict
+import json
 import math
 import os
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 from typing import Any
 import unicodedata
 import zlib
@@ -561,6 +564,7 @@ class _VectorPage:
 
     def __init__(self) -> None:
         self.ops: list[str] = ["1 j 1 J"]
+        self.text_records: list[dict[str, Any]] = []
         self._cur_gs = "GS0"
         self.rect(0.0, 0.0, float(PAGE_W), float(PAGE_H), fill_rgb=INK_TOKENS["page_bg"])
 
@@ -814,6 +818,15 @@ class _VectorPage:
                 tj_parts.append(f"/{f_cjk} {sz_pt:.2f} Tf <{hx}> Tj")
 
         self._set_alpha(alpha)
+        self.text_records.append({
+            "x_pt": self._px(draw_x),
+            "y_pt": base_y * PX_TO_PT,
+            "text": s,
+            "size_pt": sz_pt,
+            "rgb": rgb,
+            "bold": bold,
+            "alpha": alpha,
+        })
         self.ops.append(
             f"BT {self._rgb_str(rgb)} rg {self._px(draw_x):.2f} {self._py(base_y):.2f} Td {' '.join(tj_parts)} ET"
         )
@@ -1145,7 +1158,111 @@ class _VectorPage:
         return _VectorPage.measure_room_thermal_card(10, room_name, 20.0, None)
 
 
-def _write_vector_pdf(out_path: Path, pages: list[_VectorPage]) -> None:
+def _try_import_fitz_for_embed():
+    try:
+        import fitz  # type: ignore
+
+        return fitz
+    except Exception:
+        pass
+    import sys
+
+    py_tag = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    here = Path(__file__).resolve()
+    roots = [
+        Path(os.environ["BAQOOL_PDF_TOOLS_DIR"]) if os.environ.get("BAQOOL_PDF_TOOLS_DIR") else None,
+        Path.cwd(),
+        here.parents[2],
+        here.parents[3] / "simul full auto",
+    ]
+    for r in roots:
+        if not r or not r.exists():
+            continue
+        cands = [
+            r / "tools" / "pdf-evidence",
+            r / ".venv" / "lib" / py_tag / "site-packages",
+            r / ".venv" / "Lib" / "site-packages",
+        ]
+        for d in cands:
+            if d.is_dir() and ((d / "fitz").exists() or (d / "pymupdf").exists()):
+                ds = str(d)
+                added = ds not in sys.path
+                if added:
+                    sys.path.insert(0, ds)
+                try:
+                    import fitz  # type: ignore
+
+                    return fitz
+                except Exception:
+                    if added and ds in sys.path:
+                        sys.path.remove(ds)
+                    continue
+    return None
+
+
+_FITZ_PYTHON_CACHE: list[str | None] = []
+
+_SUBPROCESS_EMBED_SCRIPT = r"""
+import json, sys, fitz
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    cfg = json.load(fh)
+doc = fitz.open(cfg["in_pdf"])
+reg_fp = cfg["reg_fp"]
+bold_fp = cfg["bold_fp"]
+for pidx, recs in enumerate(cfg["pages"]):
+    f_page = doc[pidx]
+    for rec in recs:
+        fp_use = bold_fp if rec["bold"] else reg_fp
+        fn_use = "baqool_jp_b" if rec["bold"] else "baqool_jp_r"
+        r_c, g_c, b_c = rec["rgb"]
+        kw_ins = {
+            "fontsize": rec["size_pt"],
+            "fontname": fn_use,
+            "fontfile": fp_use,
+            "color": (r_c / 255.0, g_c / 255.0, b_c / 255.0),
+        }
+        if rec["alpha"] < 0.99:
+            kw_ins["fill_opacity"] = rec["alpha"]
+        f_page.insert_text(fitz.Point(rec["x_pt"], rec["y_pt"]), rec["text"], **kw_ins)
+doc.subset_fonts()
+pdf_bytes = doc.tobytes(garbage=4, deflate=True)
+doc.close()
+if pdf_bytes.startswith(b"%PDF-1."):
+    pdf_bytes = b"%PDF-1.5" + pdf_bytes[8:]
+with open(cfg["out_pdf"], "wb") as out_fh:
+    out_fh.write(pdf_bytes)
+"""
+
+
+def _find_fitz_python() -> str | None:
+    if _FITZ_PYTHON_CACHE:
+        return _FITZ_PYTHON_CACHE[0]
+    here = Path(__file__).resolve()
+    cands: list[Path] = []
+    env_py = os.environ.get("BAQOOL_FITZ_PYTHON")
+    if env_py:
+        cands.append(Path(env_py))
+    for root in (Path.cwd(), here.parents[2], here.parents[3] / "simul full auto"):
+        cands.append(root / ".venv" / "bin" / "python")
+        cands.append(root / ".venv" / "Scripts" / "python.exe")
+    seen: set[str] = set()
+    for cand in cands:
+        cs = str(cand)
+        if cs in seen or not cand.is_file() or not os.access(cs, os.X_OK):
+            continue
+        seen.add(cs)
+        try:
+            proc = subprocess.run([cs, "-W", "ignore", "-c", "import fitz"], capture_output=True, timeout=5)
+            if proc.returncode == 0:
+                _FITZ_PYTHON_CACHE.append(cs)
+                return cs
+        except Exception:
+            continue
+    _FITZ_PYTHON_CACHE.append(None)
+    return None
+
+
+def _build_pdf_bytes(pages: list[_VectorPage], *, strip_bt: bool) -> bytes:
     objs: list[bytes] = []
 
     def add_obj(body: bytes) -> int:
@@ -1195,7 +1312,8 @@ def _write_vector_pdf(out_path: Path, pages: list[_VectorPage]) -> None:
     pages_tree_id = add_obj(b"")
     page_ids: list[int] = []
     for pg in pages:
-        raw_stream = ("\n".join(pg.ops)).encode("latin1")
+        ops_use = [op for op in pg.ops if not op.startswith("BT ")] if strip_bt else pg.ops
+        raw_stream = ("\n".join(ops_use)).encode("latin1")
         comp = zlib.compress(raw_stream, level=6)
         c_id = add_obj(
             f"<< /Length {len(comp)} /Filter /FlateDecode >>\nstream\n".encode("ascii")
@@ -1228,7 +1346,70 @@ def _write_vector_pdf(out_path: Path, pages: list[_VectorPage]) -> None:
     buf.extend(
         f"trailer\n<< /Size {len(offsets)} /Root {cat_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
     )
-    out_path.write_bytes(bytes(buf))
+    return bytes(buf)
+
+
+def _write_vector_pdf(out_path: Path, pages: list[_VectorPage]) -> None:
+    fitz_mod = _try_import_fitz_for_embed()
+    fitz_py = None if fitz_mod is not None else _find_fitz_python()
+    reg_fp = _discover_font_path(False)
+    bold_fp = _discover_font_path(True) or reg_fp
+    use_embedded_fonts = bool(reg_fp and (fitz_mod is not None or fitz_py is not None))
+
+    pdf_raw = _build_pdf_bytes(pages, strip_bt=use_embedded_fonts)
+
+    if fitz_mod is not None and reg_fp:
+        try:
+            doc = fitz_mod.open("pdf", pdf_raw)
+            for pidx, pg in enumerate(pages):
+                f_page = doc[pidx]
+                for rec in pg.text_records:
+                    fp_use = bold_fp if rec["bold"] else reg_fp
+                    fn_use = "baqool_jp_b" if rec["bold"] else "baqool_jp_r"
+                    r_c, g_c, b_c = rec["rgb"]
+                    kw_ins: dict[str, Any] = {
+                        "fontsize": rec["size_pt"],
+                        "fontname": fn_use,
+                        "fontfile": fp_use,
+                        "color": (r_c / 255.0, g_c / 255.0, b_c / 255.0),
+                    }
+                    if rec["alpha"] < 0.99:
+                        kw_ins["fill_opacity"] = rec["alpha"]
+                    f_page.insert_text(fitz_mod.Point(rec["x_pt"], rec["y_pt"]), rec["text"], **kw_ins)
+            doc.subset_fonts()
+            pdf_bytes = doc.tobytes(garbage=4, deflate=True)
+            doc.close()
+            if pdf_bytes.startswith(b"%PDF-1."):
+                pdf_bytes = b"%PDF-1.5" + pdf_bytes[8:]
+            out_path.write_bytes(pdf_bytes)
+            return
+        except Exception:
+            pdf_raw = _build_pdf_bytes(pages, strip_bt=False)
+    elif fitz_py is not None and reg_fp:
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                in_pdf_p = Path(td) / "base.pdf"
+                cfg_p = Path(td) / "embed.json"
+                in_pdf_p.write_bytes(pdf_raw)
+                payload = {
+                    "in_pdf": str(in_pdf_p),
+                    "out_pdf": str(out_path),
+                    "reg_fp": reg_fp,
+                    "bold_fp": bold_fp,
+                    "pages": [pg.text_records for pg in pages],
+                }
+                cfg_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                subprocess.run(
+                    [fitz_py, "-W", "ignore", "-c", _SUBPROCESS_EMBED_SCRIPT, str(cfg_p)],
+                    check=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+            return
+        except Exception:
+            pdf_raw = _build_pdf_bytes(pages, strip_bt=False)
+
+    out_path.write_bytes(pdf_raw)
 
 
 # =============================================================================
@@ -1462,6 +1643,7 @@ def _draw_vec_sheet_frame(
     pg.rect(0.0, 0.0, float(PAGE_W), 80.0, fill_rgb=INK_TOKENS["surface"])
     pg.line((0.0, 80.0), (float(PAGE_W), 80.0), INK_TOKENS["mono_ink"], width_px=2.6)
     tw_t, _ = pg.text(44.0, 22.0, title, 30.0, INK_TOKENS["text_primary"], bold=True)
+    left_used_x = 44.0 + tw_t
     if subtitle_tag:
         p_txt, p_col = subtitle_tag
         is_alert = p_col == INK_TOKENS["warning"] or p_col == INK_TOKENS["bq_red"]
@@ -1474,8 +1656,16 @@ def _draw_vec_sheet_frame(
             border_w=2.0,
             pad_x=10.0, pad_y=4.0, radius_px=4.0, fill_alpha=1.0,
         )
+        left_used_x = 44.0 + tw_t + _measure_vec_text(p_txt, 13.5, bold=True)[0] + 44.0
     if right_note:
-        pg.text(PAGE_W - 44.0, 30.0, right_note, 14.5, INK_TOKENS["text_primary"], bold=True, align="right")
+        right_x = PAGE_W - 58.0
+        avail_w = max(120.0, right_x - (left_used_x + 28.0))
+        r_sz = 11.0
+        for cand_sz in (14.5, 13.2, 12.0, 11.0):
+            if _measure_vec_text(right_note, cand_sz, bold=True)[0] * 1.08 <= avail_w:
+                r_sz = cand_sz
+                break
+        pg.text(right_x, 30.0 + (14.5 - r_sz) * 0.45, right_note, r_sz, INK_TOKENS["text_primary"], bold=True, align="right")
 
 
 def _auto_build_notes_lines(
@@ -1510,7 +1700,12 @@ def _auto_build_notes_lines(
 
     if uf_rec:
         cmp_note = f"（次点比 {uf_rec['minHabitableC'] - uf_cands[1]['minHabitableC']:+.1f}°C）" if len(uf_cands) >= 2 else ""
-        lines.append(f"2. 床下暖房AC推奨: {uf_rec['label']}[区画{uf_rec['crawlBlockNo']}] 居室 {uf_rec['minHabitableC']:.1f}〜{uf_rec['maxHabitableC']:.1f}°C{cmp_note}")
+        is_rad_note = (
+            str(((winter_res or {}).get("heatingCapacityAudit") or {}).get("heatSourceKind") or "") == "floor_radiator"
+            or str(((uvalue_res.get("detectedSpecs") or {}).get("heating_source")) or "") in ("floor_radiator", "radiator", "ufn")
+        )
+        uf_pfx = "床下放熱器推奨" if is_rad_note else "床下暖房AC推奨"
+        lines.append(f"2. {uf_pfx}: {uf_rec['label']}[区画{uf_rec['crawlBlockNo']}] 居室 {uf_rec['minHabitableC']:.1f}〜{uf_rec['maxHabitableC']:.1f}°C{cmp_note}")
     if cool_rec:
         aux_msg = (
             f"＋1F補助AC({aux_v.get('recommendedKw', 2.0):.1f}kW)併用推奨({aux_v.get('ldkTempWithoutAuxC')}→{aux_v.get('ldkTempWithAuxC')}°C)"
@@ -1548,6 +1743,10 @@ def _generate_twotrack_vector_pdf(
     grade = uvalue_res.get("insulationGrade", "-")
     city = uvalue_res.get("city", "東京")
     region_no = uvalue_res.get("region", 6)
+    is_radiator_pdf = (
+        str(((winter_res or {}).get("heatingCapacityAudit") or {}).get("heatSourceKind") or "") == "floor_radiator"
+        or str(((uvalue_res.get("detectedSpecs") or {}).get("heating_source")) or "") in ("floor_radiator", "radiator", "ufn")
+    )
     gate_tag = "基準適合" if review_gate.get("passed") else "設計確認推奨"
     right_hdr = f"{fname}  |  {city}(地域{region_no}) UA {ua}({grade}) ηAC {eta}%  |  {gate_tag}  |  風量: m³/h"
 
@@ -1637,8 +1836,11 @@ def _generate_twotrack_vector_pdf(
     pp_fnd = pp.get("foundation") or {}
     n_duct = 1 if (pp_fnd.get("ductPath") or has_crawl_panel) else 0
     n_fp = max(len(pp_fnd.get("fpBoardBboxes") or []), (1 if pp_fnd.get("fpBoardBbox") or has_crawl_panel else 0))
+    spec_fnd_ops = ((((winter_res or {}).get("baqoolSpec") or {}).get("openings") or {}).get("foundation") or [])
+    n_spec_jintsuko = sum(len(fo.get("jintsukoBoxesMm") or [1]) for fo in spec_fnd_ops)
     n_jintsuko = max(
         len(pp_fnd.get("footingOpenings") or []),
+        n_spec_jintsuko,
         len(placement_adv.get("recommendedJintsuko") or []),
         sum(1 for s in installed_syms if "人通口" in str(s.get("rawText") or "")),
     )
@@ -1839,7 +2041,15 @@ def _generate_twotrack_vector_pdf(
                     pts_rg = [(rx_p - rs, ry_p - rs), (rx_p + rs, ry_p - rs), (rx_p + rs, ry_p + rs), (rx_p - rs, ry_p + rs)]
                     p1.polyline(pts_rg, (255, 255, 255), width_px=2.6, closed=True)
                     p1.polygon(pts_rg, fill_rgb=(255, 245, 245), stroke_rgb=INK_TOKENS["bq_red"], width_px=2.2, hatch_rgb=INK_TOKENS["bq_red"], hatch_step_px=6.5, hatch_width_px=1.5)
-            ht = (pp.get("underfloorAc") or {}).get("hatch")
+            uac_1f = pp.get("underfloorAc") or {}
+            if uac_1f.get("xy"):
+                ux_1, uy_1 = map_pt(uac_1f["xy"])
+                ws_1 = str(uac_1f.get("wallSide") or "W")
+                uw_1, uh_1 = (19.0, 7.5) if ws_1 in ("N", "S") else (7.5, 19.0)
+                if _register_icon_box((ux_1 - uw_1 - 1.5, uy_1 - uh_1 - 1.5, ux_1 + uw_1 + 1.5, uy_1 + uh_1 + 1.5)):
+                    p1.rect(ux_1 - uw_1, uy_1 - uh_1, ux_1 + uw_1, uy_1 + uh_1, fill_rgb=(255, 240, 240), stroke_rgb=INK_TOKENS["bq_red"], width_px=2.2, radius_px=2.0, halo_px=1.5)
+                    p1.line((ux_1 - uw_1, uy_1 + uh_1), (ux_1 + uw_1, uy_1 - uh_1), INK_TOKENS["bq_red"], width_px=1.8)
+            ht = uac_1f.get("hatch")
             if ht and ht.get("xy"):
                 hx_p, hy_p = map_pt(ht["xy"])
                 hs = max(9.5, 290.0 * scale)
@@ -1891,10 +2101,12 @@ def _generate_twotrack_vector_pdf(
         if not any("冷房AC" in t for t, *_ in ac_draw_items):
             rec_m = cool_adv_vp.get("recommendedMain")
             if rec_m and rec_m.get("story") == sid and rec_m.get("xy"):
-                ac_draw_items.append(("冷房AC 2.8kW", list(rec_m["xy"]), "N", "S"))
-        aux_vd = cool_adv_vp.get("aux1FCoolingVerdict") or {}
-        if sid == "1F" and aux_vd.get("needed") and aux_vd.get("xy") and not any("補助AC" in t for t, *_ in ac_draw_items):
-            ac_draw_items.append((f"1F補助AC {aux_vd.get('recommendedKw', 2.0):.1f}kW", list(aux_vd["xy"]), "E", "W"))
+                ac_draw_items.append((
+                    "冷房AC 2.8kW",
+                    list(rec_m["xy"]),
+                    str(rec_m.get("wallSide") or "N"),
+                    str(rec_m.get("blowDir") or "S"),
+                ))
 
         ac_tags_pending: list[tuple[float, float, str]] = []
         for ac_tag, ac_xy, wside, bdir in ac_draw_items:
@@ -1928,10 +2140,13 @@ def _generate_twotrack_vector_pdf(
             key = (fa, fb) if fa < fb else (fb, fa)
             rev = pair_flows.get((fb, fa), 0.0)
             if fa < fb or (fb, fa) not in pair_flows:
+                net_mv = abs(mv - rev)
+                if net_mv < 4.0:
+                    continue
                 if mv >= rev:
-                    undirected_pairs[key] = (fa, fb, mv - rev if rev < mv * 0.4 else mv)
+                    undirected_pairs[key] = (fa, fb, net_mv)
                 else:
-                    undirected_pairs[key] = (fb, fa, rev - mv if mv < rev * 0.4 else rev)
+                    undirected_pairs[key] = (fb, fa, net_mv)
 
         flow_labels_pending: list[tuple[float, float, str, tuple[int, int, int]]] = []
         edge_slot_counter: dict[tuple[str, str], int] = defaultdict(int)
@@ -2157,23 +2372,35 @@ def _generate_twotrack_vector_pdf(
             p1.line((jx - jw, jy + jh), (jx + jw, jy - jh), INK_TOKENS["bq_red"], width_px=1.7)
             occ.rects.append(j_box)
 
-        # `床下暖房用エアコン [／]` + `床下点検口 600角 [☒]`
+        # `床下暖房用エアコン [／]` + `床下点検口 600角 [☒]` — unified single source of truth (`pp["underfloorAc"]`)!
         uf_adv_b = placement_adv.get("underfloorAcPlacement") or {}
         uf_rec_tag_pending: tuple[float, float, str] | None = None
-        for cand_uf in reversed((uf_adv_b.get("candidates") or [])[:2]):
-            uxy = cand_uf.get("xy")
-            if not uxy or len(uxy) < 2:
-                continue
-            ux, uy = map_b(uxy)
-            if not (b_bounds[0] + 10.0 <= ux <= b_bounds[2] - 10.0 and b_bounds[1] + 10.0 <= uy <= b_bounds[3] - 10.0):
-                continue
-            if int(cand_uf.get("rank", 1)) == 1:
+        uac_b_actual = pp.get("underfloorAc") or {}
+        if uac_b_actual.get("xy"):
+            ux, uy = map_b(uac_b_actual["xy"])
+            ws_b = str(uac_b_actual.get("wallSide") or "W")
+            uw_b, uh_b = (19.0, 8.0) if ws_b in ("N", "S") else (8.0, 19.0)
+            if b_bounds[0] + 8.0 <= ux <= b_bounds[2] - 8.0 and b_bounds[1] + 8.0 <= uy <= b_bounds[3] - 8.0:
+                u_box = (ux - uw_b - 1.5, uy - uh_b - 1.5, ux + uw_b + 1.5, uy + uh_b + 1.5)
+                p1.rect(ux - uw_b, uy - uh_b, ux + uw_b, uy + uh_b, fill_rgb=(255, 240, 240), stroke_rgb=INK_TOKENS["bq_red"], width_px=2.4, radius_px=2.0, halo_px=1.8)
+                p1.line((ux - uw_b, uy + uh_b), (ux + uw_b, uy - uh_b), INK_TOKENS["bq_red"], width_px=2.0)
+                if not any(occ._intersects(u_box, pr, pad=0.0) for pr in occ.rects):
+                    occ.rects.append(u_box)
+                uf_rec_tag_pending = (ux, uy, "床下放熱器" if is_radiator_pdf else "床下暖房AC 6.0kW")
+        else:
+            for cand_uf in reversed((uf_adv_b.get("candidates") or [])[:1]):
+                uxy = cand_uf.get("xy")
+                if not uxy or len(uxy) < 2:
+                    continue
+                ux, uy = map_b(uxy)
+                if not (b_bounds[0] + 10.0 <= ux <= b_bounds[2] - 10.0 and b_bounds[1] + 10.0 <= uy <= b_bounds[3] - 10.0):
+                    continue
                 u_box = (ux - 20.0, uy - 10.0, ux + 20.0, uy + 10.0)
                 p1.rect(ux - 19.0, uy - 9.0, ux + 19.0, uy + 9.0, fill_rgb=(255, 240, 240), stroke_rgb=INK_TOKENS["bq_red"], width_px=2.4, radius_px=2.0, halo_px=1.8)
                 p1.line((ux - 19.0, uy + 9.0), (ux + 19.0, uy - 9.0), INK_TOKENS["bq_red"], width_px=2.0)
                 if not any(occ._intersects(u_box, pr, pad=0.0) for pr in occ.rects):
                     occ.rects.append(u_box)
-                uf_rec_tag_pending = (ux, uy, f"床下暖房AC 6.0kW ({cand_uf['minHabitableC']:.1f}°C〜)")
+                uf_rec_tag_pending = (ux, uy, "床下放熱器" if is_radiator_pdf else "床下暖房AC 6.0kW")
 
         ht_b = (pp.get("underfloorAc") or {}).get("hatch")
         if ht_b and ht_b.get("xy"):
@@ -2259,6 +2486,9 @@ def _generate_twotrack_vector_pdf(
         avail_h = (sy0 + leg_card_h - 32.0) - gy_start
         row_h = max(36.0, min(80.0, avail_h / 5.0))
         for idx_l, (sym_k, title_l, desc_l) in enumerate(OFFICIAL_BAQOOL_LEGEND):
+            if sym_k == "uf_ac" and is_radiator_pdf:
+                title_l = "床下放熱器 (温水FC)"
+                desc_l = "温水ファンコンベクター・放熱器"
             col_i = idx_l % cols_g
             row_i = idx_l // cols_g
             gx_c = sx0 + 18.0 + col_i * cell_w
@@ -2344,7 +2574,11 @@ def _generate_twotrack_vector_pdf(
         by_ref_s = winter_by_ref if is_winter else summer_by_ref
         acc_c = INK_TOKENS["bq_red"] if is_winter else INK_TOKENS["bq_blue"]
         hdr_bg = INK_TOKENS["raised_warm"] if is_winter else INK_TOKENS["raised_cool"]
-        mode_lbl = "冬季暖房モード (床下暖房エアコン稼働)" if is_winter else "夏季冷房モード (上部冷房エアコン稼働)"
+        mode_lbl = (
+            ("冬季暖房モード (床下放熱器稼働)" if is_radiator_pdf else "冬季暖房モード (床下暖房エアコン稼働)")
+            if is_winter
+            else "夏季冷房モード (上部冷房エアコン稼働)"
+        )
         short_tag = "暖" if is_winter else "冷"
         out_t = t_out_w if is_winter else t_out_c
         ld_kw = w_load_kw if is_winter else c_load_kw
@@ -2436,9 +2670,13 @@ def _generate_twotrack_vector_pdf(
                     if rec_ms and rec_ms.get("story") == sid_s and rec_ms.get("xy"):
                         ax2, ay2 = map_s(rec_ms["xy"])
                         if vp_bs[0] <= ax2 <= vp_bs[2] and vp_bs[1] <= ay2 <= vp_bs[3]:
-                            p2.rect(ax2 - 18.0, ay2 - 7.0, ax2 + 18.0, ay2 + 7.0, fill_rgb=(228, 240, 255), stroke_rgb=INK_TOKENS["bq_blue"], width_px=2.2, radius_px=2.0)
-                            p2.line((ax2 - 18.0, ay2 + 7.0), (ax2 + 18.0, ay2 - 7.0), INK_TOKENS["bq_blue"], width_px=1.8)
-                            occ2.rects.append(p2.text_tag(ax2, ay2 - 19.0, "冷房AC 2.8kW", 11.5, INK_TOKENS["bq_blue"], bold=True, fill_rgb=(255, 255, 255), border_rgb=INK_TOKENS["bq_blue"], border_w=1.8, pad_x=6.0, pad_y=2.0, radius_px=4.0))
+                            ws2 = str(rec_ms.get("wallSide") or "N")
+                            bw2, bh2 = (18.0, 7.0) if ws2 in ("N", "S") else (7.0, 18.0)
+                            p2.rect(ax2 - bw2, ay2 - bh2, ax2 + bw2, ay2 + bh2, fill_rgb=(228, 240, 255), stroke_rgb=INK_TOKENS["bq_blue"], width_px=2.2, radius_px=2.0)
+                            p2.line((ax2 - bw2, ay2 + bh2), (ax2 + bw2, ay2 - bh2), INK_TOKENS["bq_blue"], width_px=1.8)
+                            tx2 = max(vp_bs[0] + 46.0, min(vp_bs[2] - 46.0, ax2 + (36.0 if ws2 == "W" else (-36.0 if ws2 == "E" else 0.0))))
+                            ty2 = ay2 - (19.0 if ws2 in ("N", "S") else 16.0)
+                            occ2.rects.append(p2.text_tag(tx2, ty2, "冷房AC 2.8kW", 11.5, INK_TOKENS["bq_blue"], bold=True, fill_rgb=(255, 255, 255), border_rgb=INK_TOKENS["bq_blue"], border_w=1.8, pad_x=6.0, pad_y=2.0, radius_px=4.0))
 
                 rm_map_s = {r.ref: r for r in s_rms}
                 pf_s: dict[tuple[str, str], float] = defaultdict(float)
@@ -2497,7 +2735,7 @@ def _generate_twotrack_vector_pdf(
                         occ2.rects.append(p2.room_thermal_card(lx_cb, ly_cb, bno, "B", nm, bt, None, compact=True))
             else:
                 p2.text(vx0 + 28.0, vy0 + 64.0, "平屋 夏季冷房 気流計画のポイント", 18.0, INK_TOKENS["text_primary"], bold=True)
-                p2.text(vx0 + 28.0, vy0 + 104.0, "・床下暖房エアコンは夏季停止し、壁掛冷房エアコン主体で除湿・冷房を行います。", 14.5, INK_TOKENS["text_secondary"], bold=True)
+                p2.text(vx0 + 28.0, vy0 + 104.0, "・床下熱源は夏季停止し、壁掛冷房エアコン主体で除湿・冷房を行います。" if is_radiator_pdf else "・床下暖房エアコンは夏季停止し、壁掛冷房エアコン主体で除湿・冷房を行います。", 14.5, INK_TOKENS["text_secondary"], bold=True)
                 p2.text(vx0 + 28.0, vy0 + 138.0, "・第3種24時間換気によりLDKの冷気が廊下・水回り・各洋室へ緩やかに循環します。", 14.5, INK_TOKENS["text_secondary"], bold=True)
 
     _draw_season_band(100.0, 868.0, is_winter=True)
@@ -2524,7 +2762,7 @@ def _generate_twotrack_vector_pdf(
         ("外皮断熱性能", f"UA {ua} W/m²K", f"{grade} │ {city}(地域{region_no}) ηAC {eta}%", INK_TOKENS["text_primary"]),
         ("冬季暖房 居室室温レンジ", w_range, w_avg_s, INK_TOKENS["bq_red"]),
         ("夏季冷房 居室室温レンジ", c_range, c_avg_s, INK_TOKENS["bq_blue"]),
-        ("推奨空調構成", "床下 6.0kW + 冷房 2.8kW", f"暖房: {uf_rec_card} │ 冷房: {cool_rec_card}", INK_TOKENS["text_primary"]),
+        ("推奨空調構成", "床下放熱器 + 冷房 2.8kW" if is_radiator_pdf else "床下 6.0kW + 冷房 2.8kW", f"暖房: {uf_rec_card} │ 冷房: {cool_rec_card}", INK_TOKENS["text_primary"]),
     ]
     ky0 = 1876.0
     kh = 196.0
@@ -2579,7 +2817,7 @@ def _generate_twotrack_vector_pdf(
     p3.text(margin_x + 4.0, y, f"2. 季節別 室温確認表 (冬季暖房 / 夏季冷房)     暖房負荷: {w_tot}  │  冷房負荷: {c_tot}", 19.5, INK_TOKENS["text_primary"], bold=True)
     y += 32.0
     cols_x = [margin_x + 20.0, margin_x + 88.0, margin_x + 380.0, margin_x + 505.0, margin_x + 690.0, margin_x + 890.0, margin_x + 1090.0, margin_x + 1280.0, margin_x + 1465.0, margin_x + 1675.0, margin_x + 1885.0, margin_x + 2085.0]
-    headers = ["No", "室名 (階)", "面積 m²", "種別", "冬季暖房 平均", "冬季暖房 最小", "暖房水平差", "SC率", "夏季冷房 平均", "夏季冷房 最大", "快適度", "供給熱量 (暖 / 冷 W)"]
+    headers = ["No", "室名 (階)", "面積 m²", "種別", "冬季暖房 平均", "冬季暖房 最小", "暖房水平差", "SC率", "夏季(開放)", "夏ドア閉/最大", "快適度", "供給熱量 (暖 / 冷 W)"]
     tbl_top = y
     p3.rect(margin_x, y, W - margin_x, y + 36.0, fill_rgb=INK_TOKENS["raised"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.0)
     for ci, (cx_t, htxt) in enumerate(zip(cols_x, headers)):
@@ -2613,6 +2851,8 @@ def _generate_twotrack_vector_pdf(
         cr = summer_by_ref.get(r.ref, {})
         wt_v = float(wr.get("macroTempC", wr.get("coreLowerTempC", 99))) if wr else 99.0
         ct_v = float(cr.get("coreLowerTempC", 0)) if cr else 0.0
+        cd_v = cr.get("closedDoorMacroTempC") if cr else None
+        cd_hot_row = bool(cd_v is not None and float(cd_v) > 27.5)
         cold_row = bool(wr and r.zone_kind == "habitable" and wt_v < 20.0)
         hot_row = bool(cr and r.zone_kind == "habitable" and ct_v > 27.0)
         zfill = (255, 240, 240) if (cold_row or hot_row) else ((246, 249, 253) if idx % 2 == 0 else INK_TOKENS["surface"])
@@ -2621,6 +2861,7 @@ def _generate_twotrack_vector_pdf(
         c_sup = cr.get("netSupplyW", cr.get("loadW", 0.0)) if cr else 0.0
         g_no = global_no.get(r.ref, idx + len(crawl_blocks))
         zk_ja = "居室" if r.zone_kind == "habitable" else "非居室"
+        c_col9_str = (f"閉 {float(cd_v):.1f}°C" if cd_v is not None else f"{cr.get('perimeterTempC', 0):.1f}°C") if cr else "-"
         vals = [
             str(g_no), f"{r.name} ({r.story})", f"{r.area_m2:.1f}", zk_ja,
             f"{wt_v:.1f}°C" if wr else "-",
@@ -2628,7 +2869,7 @@ def _generate_twotrack_vector_pdf(
             f"{wr.get('horizontalSpreadC', 0):.1f}°C" if wr else "-",
             f"{wr.get('shortCircuitPct', 0):.1f}%" if wr else "-",
             f"{ct_v:.1f}°C" if cr else "-",
-            f"{cr.get('perimeterTempC', 0):.1f}°C" if cr else "-",
+            c_col9_str,
             f"{wr.get('comfortScore', cr.get('comfortScore', '-'))}",
             f"暖 {w_sup:+.0f}  /  冷 {c_sup:+.0f}",
         ]
@@ -2637,13 +2878,15 @@ def _generate_twotrack_vector_pdf(
                 rgb_t = INK_TOKENS["warning"]
             elif hot_row and ci in (8, 9):
                 rgb_t = INK_TOKENS["warning"]
+            elif cd_hot_row and ci == 9:
+                rgb_t = INK_TOKENS["warning"]
             elif ci == 4:
                 rgb_t = INK_TOKENS["bq_red"]
-            elif ci == 8:
+            elif ci == 8 or (ci == 9 and cd_v is not None):
                 rgb_t = INK_TOKENS["bq_blue"]
             else:
                 rgb_t = INK_TOKENS["text_primary"]
-            p3.text(cx_t, y + 6.0, val, 14.0, rgb_t, bold=(ci in (0, 1, 4, 8)))
+            p3.text(cx_t, y + 6.0, val, 14.0, rgb_t, bold=(ci in (0, 1, 4, 8) or (ci == 9 and cd_v is not None)))
         y += 28.0
         rows_drawn += 1
     p3.rect(margin_x, tbl_top, W - margin_x, y, stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.2)
@@ -2656,7 +2899,7 @@ def _generate_twotrack_vector_pdf(
     p3.rect(margin_x, y, mid_x - 12.0, y + box34_h, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.2, radius_px=8.0)
     p3.rect(mid_x + 12.0, y, W - margin_x, y + box34_h, fill_rgb=INK_TOKENS["surface"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=2.2, radius_px=8.0)
 
-    p3.text(margin_x + 20.0, y + 12.0, f"3. BAQOOL標準凡例 器具集計・抽出提案 (形式: {str(proposal.get('sourceFormat', 'jww')).upper()} / 信頼度 {proposal.get('confidenceScore', 96.0)}%)", 16.5, INK_TOKENS["text_primary"], bold=True)
+    p3.text(margin_x + 20.0, y + 12.0, "3. BAQOOL 換気・冷暖房器具 数量集計表", 16.5, INK_TOKENS["text_primary"], bold=True)
     # Compact 3-column × 5-row visual icon + count matrix inside Section 3 (all 15 official BAQOOL items)
     ix_s = margin_x + 20.0
     iy_s = y + 44.0
@@ -2669,7 +2912,7 @@ def _generate_twotrack_vector_pdf(
         "fukashi": "ふかし壁 60/105",
         "exhaust_vb": "排気グリル VB-GE150P",
         "ceil_grille": "天井通気ガラリ 60×910",
-        "uf_ac": "床下暖房AC 6.0kW",
+        "uf_ac": "床下放熱器 (温水FC)" if is_radiator_pdf else "床下暖房AC 6.0kW",
         "cool_ac": "冷房メインAC 2.8kW",
         "supply_150": "給気口 150Φ×2",
         "pipe_fan": "高気密パイプファン",
@@ -2733,12 +2976,14 @@ def _generate_twotrack_vector_pdf(
         col5_w = (W - 2.0 * margin_x - 20.0 * (n_cols5 - 1)) / n_cols5
         max_r5 = max(1, int((H - 36.0 - y5 - 28.0) // 24.0))
         for c_i in range(n_cols5):
+            chunk_ops = active_ops[c_i * max_r5 : (c_i + 1) * max_r5]
+            if not chunk_ops:
+                break
             cx5 = margin_x + c_i * (col5_w + 20.0)
             p3.rect(cx5, y5, cx5 + col5_w, y5 + 28.0, fill_rgb=INK_TOKENS["raised"], stroke_rgb=INK_TOKENS["mono_ink"], width_px=1.8)
             p3.text(cx5 + 12.0, y5 + 6.0, "開口種別", 13.0, INK_TOKENS["text_primary"], bold=True)
             p3.text(cx5 + 190.0, y5 + 6.0, "経路 (流出 → 流入)", 13.0, INK_TOKENS["text_primary"], bold=True)
             p3.text(cx5 + col5_w - 14.0, y5 + 6.0, "風量 m³/h", 13.0, INK_TOKENS["text_primary"], bold=True, align="right")
-            chunk_ops = active_ops[c_i * max_r5 : (c_i + 1) * max_r5]
             ry5 = y5 + 28.0
             for r_idx, op_i in enumerate(chunk_ops):
                 mv5 = float(op_i.get("m3h", 0.0))
@@ -2869,7 +3114,7 @@ def render_baqool_spec_pdf(
         occ.rects.append(p1.text_tag(px_f, py_f, txt, 13.5, col, bold=True, border_rgb=col, border_w=1.8, pad_x=4.5, pad_y=2.0, radius_px=4.0))
 
     cond = (meta or {}).get("conditions_used") or spec.get("conditions") or {}
-    heat_t = next((float(r["temp"]) for r in rooms_res if r.get("heated")), float(cond.get("heat_source_temp", 32.0)))
+    heat_t = next((float(r["temp"]) for r in rooms_res if r.get("heated")), float(cond.get("heat_source_temp", 30.0)))
     load_kw = float(sim_result["heatingLoad"]) / 1000.0
     p1.text(52.0, H - 92.0, f"冬季暖房条件: 外気温 {float(sim_result['outdoorTemp']):g}°C  │  熱源室設定 {heat_t:g}°C  │  暖房負荷 {load_kw:.3f} kW", 17.0, INK_TOKENS["text_primary"], bold=True)
 

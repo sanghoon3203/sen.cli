@@ -479,7 +479,7 @@ pub fn analyze_plan_grid(
                 }
             }
         }
-        if let Some(first) = ex.first() {
+        if let Some(first) = ex.iter().find(|g| g.label.is_some()).or_else(|| ex.first()) {
             return first.pos;
         }
         nearest_phase(wb_min, phase, half_mod)
@@ -518,17 +518,20 @@ pub fn analyze_plan_grid(
             .iter()
             .filter(|g| g.axis == axis)
             .enumerate()
-            .map(|(k, g)| GridAxis {
-                axis,
-                pos: g.pos,
-                label: g
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| format!("{}{}", axis, k + 1)),
-                source: "explicit",
-                a: g.a,
-                b: g.b,
-                prim: Some(g.prim),
+            .map(|(k, g)| {
+                let (label, source) = match &g.label {
+                    Some(lbl) => (lbl.clone(), "explicit"),
+                    None => (format!("_{}{}", axis, k + 1), "grid-line"),
+                };
+                GridAxis {
+                    axis,
+                    pos: g.pos,
+                    label,
+                    source,
+                    a: g.a,
+                    b: g.b,
+                    prim: Some(g.prim),
+                }
             })
             .collect();
 

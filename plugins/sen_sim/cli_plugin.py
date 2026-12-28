@@ -19,6 +19,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sen_sim.block_extract import build_model_from_block_spec, extract_block_plot
+from sen_sim.crosscheck import run_three_stage_crosscheck
 from sen_sim.equipment_symbols import extract_equipment_and_proposal
 from sen_sim.excel_export import export_sen_sim_xlsx
 from sen_sim.manifest import evaluate_input_manifest
@@ -171,13 +172,17 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
                 cp["coolingMainRoomRef"] = m_ac["roomRef"]
             if m_ac.get("overVoid"):
                 cp["coolingOverVoid"] = True
+            if m_ac.get("blowDir") and "coolingMainBlowDir" not in cp:
+                cp["coolingMainBlowDir"] = m_ac["blowDir"]
+            if (m_ac.get("snappedWallXy") or m_ac.get("xy")) and "coolingMainXy" not in cp:
+                cp["coolingMainXy"] = m_ac.get("snappedWallXy") or m_ac.get("xy")
             if "coolingCapacityW" not in cp and m_ac.get("ratedCoolingKw"):
-                cp["coolingCapacityW"] = max(3400.0, float(m_ac["ratedCoolingKw"]) * 1000.0)
+                cp["coolingCapacityW"] = float(m_ac["ratedCoolingKw"]) * 1000.0
         if a_ac and a_ac.get("detected"):
             if a_ac.get("roomRef") and "coolingAux1FRoomRef" not in cp:
                 cp["coolingAux1FRoomRef"] = a_ac["roomRef"]
             if "auxCooling1FW" not in cp:
-                cp["auxCooling1FW"] = float(a_ac.get("ratedCoolingKw") or 2.2) * 1000.0
+                cp["auxCooling1FW"] = float(a_ac.get("ratedCoolingKw") or 2.0) * 1000.0
         return cp
 
     cool_params = _build_cooling_params()
@@ -307,7 +312,10 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
     if review_gate["requiresDesignerReview"]:
         diagnostics.append({"level": "warning", "code": "DESIGN_REVIEW_GATE", "message": "; ".join(review_gate["reasons"])})
 
-    plot_plan = plan_baqool_plot(building_ir, uval, model, winter_final, summer_final, recs, params)
+    plot_params = dict(params)
+    if not plot_params.get("heatSource") and (uval.get("detectedSpecs") or {}).get("heating_source"):
+        plot_params["heatSource"] = (uval.get("detectedSpecs") or {})["heating_source"]
+    plot_plan = plan_baqool_plot(building_ir, uval, model, winter_final, summer_final, recs, plot_params)
     plot_qa = plot_plan.get("qa") or {}
     if not plot_qa.get("passed"):
         diagnostics.append({
@@ -374,6 +382,23 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             input_gate=manifest,
         )
 
+    cross_check = run_three_stage_crosscheck(
+        building_ir,
+        uval,
+        model,
+        winter_final,
+        summer_final,
+        plot_plan,
+        pdf_path=pdf_written,
+        params=params,
+    )
+    if not cross_check["passed"]:
+        diagnostics.append({
+            "level": "warning",
+            "code": "THREE_STAGE_CROSSCHECK",
+            "message": "; ".join(cross_check["errors"]),
+        })
+
     resp: dict[str, Any] = {
         "schema": "sen-plugin-response/1",
         "converged": converged,
@@ -401,6 +426,7 @@ def run_plugin(req: dict[str, Any]) -> dict[str, Any]:
             "placementAdvisor": placement_advice,
             "heatSourceGuidance": (winter_final or {}).get("heatSourceGuidance"),
             "reviewGate": review_gate,
+            "threeStageCrossCheck": cross_check,
             "plotPlan": plot_plan,
             "plotPdfReport": plot_pdf_written,
             "proofPdfReport": proof_written,

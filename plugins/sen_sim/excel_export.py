@@ -342,7 +342,7 @@ def export_baqool_spec_xlsx(
         ["BAQOOL 室温確認表", "", "案件名", spec.get("project_name", "")],
         ["項目", "値", "単位", "備考"],
         ["外気温", sim_result.get("outdoorTemp"), "℃", ""],
-        ["熱源室温度", cond.get("heat_source_temp", 32.0), "℃", ""],
+        ["熱源室温度", cond.get("heat_source_temp", 30.0), "℃", ""],
         ["フィルター有無", "有り" if cond.get("grille_filter") else "無し", "", ""],
         ["暖房負荷", sim_result.get("heatingLoad"), "W", f"{float(sim_result.get('heatingLoad', 0.0)) / 1000.0:.3f} kW"],
         ["収束パス数", sim_result.get("passes"), "回", f"converged={sim_result.get('converged')}"],
