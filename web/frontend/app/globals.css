@@ -1,0 +1,65 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 43 20% 96%;      /* #F7F6F2 Warm architectural paper */
+    --foreground: 222 24% 11%;     /* #151922 Deep sumi ink */
+    --surface: 0 0% 100%;          /* #FFFFFF Pure studio surface */
+    --subtle: 42 15% 93%;          /* #F0EEE8 Recessed hairline surface */
+    --border: 40 12% 88%;          /* #E4E2DA Precision 1px divider */
+    --muted-foreground: 218 11% 45%;
+  }
+
+  .dark {
+    --background: 225 11% 6%;      /* #0D0E11 Obsidian studio */
+    --foreground: 220 14% 94%;     /* #EEF0F3 */
+    --surface: 225 10% 9%;         /* #14161B */
+    --subtle: 225 10% 13%;         /* #1D2027 */
+    --border: 225 9% 18%;          /* #2A2E37 */
+    --muted-foreground: 218 10% 58%;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body {
+    @apply bg-background text-foreground antialiased selection:bg-accent/15;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11", "palt";
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: hsl(var(--border));
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: hsl(var(--muted-foreground) / 0.45);
+}
+
+@keyframes skeleton-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.animate-skeleton-sweep {
+  animation: skeleton-sweep 1.6s ease-in-out infinite;
+}
